@@ -1,7 +1,13 @@
 //! Tab completion: commands, files, directories and variables; programmable
 //! completion registered with `complete`; and built-in argument completion
-//! for `cd`/`pushd`, `git`, `make`, the ssh family, job specs, `~user` and
-//! `--long-options`.
+//! for `cd`/`pushd`, `git`, `make`, the ssh family, job specs, `~user`,
+//! processes and signals, man pages, package scripts, subcommands and
+//! options with their descriptions.
+//!
+//! When the typed word matches nothing as a prefix, completion tries again
+//! without case, then as a substring, then as a fuzzy subsequence, as fish
+//! does. A path with abbreviated directories (`/u/l/b`) expands one unique
+//! match for each directory, as zsh does.
 //!
 //! External helpers (`git`, `cmd --help`) run with stdin and stderr on
 //! /dev/null and a one-second timeout, so a slow or hung program never
@@ -24,6 +30,7 @@ const bindings = @import("bindings.zig");
 const set_builtin = @import("../builtins/set.zig");
 const shopt_builtin = @import("../builtins/shopt.zig");
 const type_builtin = @import("../builtins/describe.zig");
+const fuzzy = @import("../fuzzy.zig");
 
 const Shell = shellmod.Shell;
 const Allocator = std.mem.Allocator;
@@ -36,7 +43,62 @@ pub const Result = struct {
     items: []const []const u8,
     /// Where the words came from, which tells `describe` what they are.
     kind: Kind = .other,
+    /// Descriptions the source supplied, parallel to `items` (empty text
+    /// for none), or empty when it supplied none. `describe` prefers them.
+    descriptions: []const []const u8 = &.{},
 };
+
+/// Descriptions by candidate text, filled by the sources that know them
+/// (options from `--help`, subcommands, git refs, processes, ...).
+const Notes = std.StringHashMapUnmanaged([]const u8);
+
+fn note(arena: Allocator, notes: *Notes, text: []const u8, description: []const u8) !void {
+    if (description.len == 0) return;
+    const gop = try notes.getOrPut(arena, text);
+    if (!gop.found_existing) gop.value_ptr.* = description;
+}
+
+/// How the built-in sources compare a name with the typed word. `complete`
+/// widens it pass by pass when the word matches nothing.
+const MatchMode = enum { prefix, prefix_icase, substring, subsequence };
+var match_mode: MatchMode = .prefix;
+/// False while `suggest` works out an inline hint on a key press: no helper
+/// process, no completion function and nothing slower than a directory read.
+var helpers_allowed = true;
+
+fn wordMatches(name: []const u8, typed: []const u8) bool {
+    return switch (match_mode) {
+        .prefix => std.mem.startsWith(u8, name, typed),
+        .prefix_icase => startsWithIgnoreCase(name, typed),
+        .substring => containsIgnoreCase(name, typed),
+        .subsequence => isSubsequenceIgnoreCase(name, typed),
+    };
+}
+
+/// `matches` for file names, which match without case even on the first pass.
+fn pathMatches(name: []const u8, typed: []const u8) bool {
+    return if (match_mode == .prefix) startsWithIgnoreCase(name, typed) else wordMatches(name, typed);
+}
+
+fn containsIgnoreCase(text: []const u8, part: []const u8) bool {
+    if (part.len > text.len) return false;
+    var i: usize = 0;
+    while (i + part.len <= text.len) : (i += 1) {
+        if (startsWithIgnoreCase(text[i..], part)) return true;
+    }
+    return false;
+}
+
+/// A fuzzy match must also start with the same character, which keeps
+/// the list short enough to read.
+fn isSubsequenceIgnoreCase(text: []const u8, pattern: []const u8) bool {
+    if (pattern.len > 0 and (text.len == 0 or std.ascii.toLower(text[0]) != std.ascii.toLower(pattern[0]))) return false;
+    var at: usize = 0;
+    for (pattern) |wanted| {
+        at = (fuzzy.indexOfFolded(text, at, std.ascii.toLower(wanted)) orelse return false) + 1;
+    }
+    return true;
+}
 
 /// The completion source behind a `Result`.
 pub const Kind = enum {
@@ -315,16 +377,57 @@ pub fn parseLine(arena: Allocator, line: []const u8, cursor: usize) Allocator.Er
 // --- entry point ----------------------------------------------------------------------
 
 pub fn complete(sh: *Shell, arena: Allocator, line: []const u8, cursor: usize) !Result {
+    var pass = try completePass(sh, arena, line, cursor);
+    if (pass.result.items.len > 0 or !pass.widen) return pass.result;
+    // Nothing starts with the word: try it without case, then anywhere in
+    // a name, then as a subsequence, as fish does.
+    defer match_mode = .prefix;
+    for ([_]MatchMode{ .prefix_icase, .substring, .subsequence }) |mode| {
+        match_mode = mode;
+        pass = try completePass(sh, arena, line, cursor);
+        if (pass.result.items.len == 0) continue;
+        if (mode == .subsequence) try rankFuzzy(arena, &pass.result, try parseLine(arena, line, cursor));
+        return pass.result;
+    }
+    return pass.result;
+}
+
+/// An inline hint for the line as typed, fish-style: what Tab would insert
+/// when that is unambiguous, without the trailing space. Only cheap sources
+/// take part (paths, commands, variables); nothing runs.
+pub fn suggest(sh: *Shell, arena: Allocator, line: []const u8) !?[]const u8 {
+    if (line.len == 0 or isBlankByte(line[line.len - 1]) or line[line.len - 1] == '\n') return null;
+    helpers_allowed = false;
+    defer helpers_allowed = true;
+    const result = (try completePass(sh, arena, line, line.len)).result;
+    if (result.items.len == 0) return null;
+    const typed = line[result.start..];
+    const len = commonPrefix(result.items);
+    const first = result.items[0];
+    if (len <= typed.len or !std.mem.startsWith(u8, first, typed)) return null;
+    const hint = std.mem.trimEnd(u8, first[typed.len..len], " ");
+    return if (hint.len == 0) null else hint;
+}
+
+const Pass = struct {
+    result: Result,
+    /// Whether a wider match may try again when this pass found nothing.
+    widen: bool,
+};
+
+fn completePass(sh: *Shell, arena: Allocator, line: []const u8, cursor: usize) !Pass {
     const ctx = try parseLine(arena, line, cursor);
     var items: std.ArrayList([]const u8) = .empty;
+    var notes: Notes = .empty;
     var sort = true;
     var kind: Kind = .other;
+    var widen = ctx.word.len > 0 and helpers_allowed;
 
     if (variableReference(ctx.raw)) |dollar| {
         const at_start = dollar == 0;
         try completeVariables(sh, arena, ctx.raw[dollar + 1 ..], if (at_start) " " else "", &items);
         sortItems(items.items);
-        return .{ .start = ctx.start + dollar, .items = try dedupe(arena, items.items), .kind = .variables };
+        return .{ .result = .{ .start = ctx.start + dollar, .items = try dedupe(arena, items.items), .kind = .variables }, .widen = widen };
     }
 
     // `complete -E` covers an empty line, `complete -I` an initial word.
@@ -334,27 +437,73 @@ pub fn complete(sh: *Shell, arena: Allocator, line: []const u8, cursor: usize) !
         null;
 
     if (initial_spec) |spec| {
+        widen = false;
         sort = try programmable(sh, arena, line, cursor, ctx, spec, &items);
+    } else if (ctx.command_index == null and !ctx.redirect and isAssignment(ctx.word)) {
+        // `NAME=value` before a command: the value is usually a path.
+        kind = .paths;
+        try completeValue(sh, arena, ctx.raw, &items);
     } else if (ctx.command_index == null and !ctx.redirect) {
         kind = .commands;
         const word = ctx.raw;
-        const command_count = items.items.len;
-        try completeCommands(sh, arena, word, &items);
-        if (items.items.len == command_count and word.len >= 2 and std.mem.indexOfScalar(u8, word, '/') == null) {
+        if (match_mode != .subsequence) {
+            try completeCommands(sh, arena, word, &items);
+        } else if (word.len >= 2 and std.mem.indexOfScalar(u8, word, '/') == null) {
+            // Typo corrections stand in for a fuzzy match of every name on
+            // PATH, which would offer too much.
             if (sh.command_cache.lookup(word)) |cached| {
                 for (cached.matches) |match| try items.append(arena, try std.fmt.allocPrint(arena, "{s} ", .{match.name}));
             } else {
-                const matches = try command_suggest.find(sh, arena, word);
-                for (matches) |match| try items.append(arena, try std.fmt.allocPrint(arena, "{s} ", .{match.name}));
+                const matches_found = try command_suggest.find(sh, arena, word);
+                for (matches_found) |match| try items.append(arena, try std.fmt.allocPrint(arena, "{s} ", .{match.name}));
             }
         }
         try completePaths(sh, arena, ctx.raw, .runnable, &items);
     } else {
-        sort = try completeArgument(sh, arena, line, cursor, ctx, &items, &kind);
+        sort = try completeArgument(sh, arena, line, cursor, ctx, &items, &notes, &kind, &widen);
     }
 
     if (sort) sortItems(items.items);
-    return .{ .start = ctx.start, .items = try dedupe(arena, items.items), .kind = kind };
+    const final = try dedupe(arena, items.items);
+    var descriptions: []const []const u8 = &.{};
+    if (notes.count() > 0) {
+        const list = try arena.alloc([]const u8, final.len);
+        for (final, list) |item, *description| description.* = notes.get(item) orelse "";
+        descriptions = list;
+    }
+    return .{ .result = .{ .start = ctx.start, .items = final, .kind = kind, .descriptions = descriptions }, .widen = widen };
+}
+
+/// Orders fuzzy matches best first, by how well the typed word matches the
+/// name each candidate shows.
+fn rankFuzzy(arena: Allocator, result: *Result, ctx: Context) !void {
+    const pattern = try std.ascii.allocLowerString(arena, basename(ctx.word));
+    if (pattern.len == 0) return;
+    var matcher = fuzzy.Matcher.init(arena);
+    const Scored = struct { item: []const u8, description: []const u8, score: i32 };
+    const scored = try arena.alloc(Scored, result.items.len);
+    for (result.items, scored, 0..) |item, *slot, index| {
+        const shown = basename(std.mem.trimEnd(u8, item, " /"));
+        slot.* = .{
+            .item = item,
+            .description = if (result.descriptions.len > 0) result.descriptions[index] else "",
+            .score = (try matcher.match(shown, pattern, false, null)) orelse std.math.minInt(i32),
+        };
+    }
+    std.mem.sort(Scored, scored, {}, struct {
+        fn lt(_: void, a: Scored, b: Scored) bool {
+            if (a.score != b.score) return a.score > b.score;
+            return std.mem.lessThan(u8, a.item, b.item);
+        }
+    }.lt);
+    const items = try arena.alloc([]const u8, scored.len);
+    for (scored, items) |slot, *item| item.* = slot.item;
+    result.items = items;
+    if (result.descriptions.len > 0) {
+        const descriptions = try arena.alloc([]const u8, scored.len);
+        for (scored, descriptions) |slot, *description| description.* = slot.description;
+        result.descriptions = descriptions;
+    }
 }
 
 /// Index of a trailing `$name` reference in `raw`, if the word ends in one.
@@ -442,7 +591,7 @@ fn variableNames(sh: *Shell, arena: Allocator, prefix: []const u8, out: *std.Arr
     try sh.varNames(&names);
     try sh.envNames(&names);
     for (names.items) |name| {
-        if (std.mem.startsWith(u8, name, prefix)) try out.append(arena, try arena.dupe(u8, name));
+        if (wordMatches(name, prefix)) try out.append(arena, try arena.dupe(u8, name));
     }
 }
 
@@ -453,21 +602,21 @@ fn commandNames(sh: *Shell, arena: Allocator, prefix: []const u8, out: *std.Arra
     defer seen.deinit();
 
     for (builtins.all()) |b| {
-        if (!std.mem.startsWith(u8, b.name, prefix)) continue;
+        if (!wordMatches(b.name, prefix)) continue;
         try seen.put(b.name, {});
         try out.append(arena, b.name);
     }
 
     var func_it = sh.funcs.keyIterator();
     while (func_it.next()) |name| {
-        if (!std.mem.startsWith(u8, name.*, prefix) or seen.contains(name.*)) continue;
+        if (!wordMatches(name.*, prefix) or seen.contains(name.*)) continue;
         try seen.put(name.*, {});
         try out.append(arena, try arena.dupe(u8, name.*));
     }
 
     var alias_it = sh.aliases.keyIterator();
     while (alias_it.next()) |name| {
-        if (!std.mem.startsWith(u8, name.*, prefix) or seen.contains(name.*)) continue;
+        if (!wordMatches(name.*, prefix) or seen.contains(name.*)) continue;
         try seen.put(name.*, {});
         try out.append(arena, try arena.dupe(u8, name.*));
     }
@@ -476,7 +625,7 @@ fn commandNames(sh: *Shell, arena: Allocator, prefix: []const u8, out: *std.Arra
     // punctuation ones (`[[`, `{`, `!`) are left out.
     for (type_builtin.keywords) |word| {
         if (!std.ascii.isAlphabetic(word[0])) continue;
-        if (!std.mem.startsWith(u8, word, prefix) or seen.contains(word)) continue;
+        if (!wordMatches(word, prefix) or seen.contains(word)) continue;
         try seen.put(word, {});
         try out.append(arena, word);
     }
@@ -493,7 +642,7 @@ fn commandNames(sh: *Shell, arena: Allocator, prefix: []const u8, out: *std.Arra
         defer handle.close();
 
         while (handle.next()) |entry| {
-            if (!std.mem.startsWith(u8, entry.name, prefix)) continue;
+            if (!wordMatches(entry.name, prefix)) continue;
             if (entry.kind != .file and entry.kind != .unknown and entry.kind != .symlink) continue;
             if (seen.contains(entry.name)) continue;
             const full = try std.fmt.allocPrintSentinel(arena, "{s}/{s}", .{ dir, entry.name }, 0);
@@ -526,9 +675,14 @@ const description_max = 120;
 /// variable's value, and `directory` / `link` / `executable` for paths (a
 /// plain file gets none). Only the menu calls this, once it opens.
 pub fn describe(sh: *Shell, arena: Allocator, result: Result) Allocator.Error![]const []const u8 {
-    if (result.kind == .other) return &.{};
+    const supplied = result.descriptions.len == result.items.len;
+    if (result.kind == .other and !supplied) return &.{};
     const out = try arena.alloc([]const u8, result.items.len);
     for (result.items, out, 0..) |item, *description, index| {
+        if (supplied and result.descriptions[index].len > 0) {
+            description.* = try visible(arena, result.descriptions[index]);
+            continue;
+        }
         description.* = if (index >= describe_limit) "" else switch (result.kind) {
             .other => "",
             .variables => try describeVariable(sh, arena, item),
@@ -542,7 +696,11 @@ pub fn describe(sh: *Shell, arena: Allocator, result: Result) Allocator.Error![]
 fn describeVariable(sh: *Shell, arena: Allocator, item: []const u8) Allocator.Error![]const u8 {
     const reference = std.mem.trimEnd(u8, item, " ");
     if (reference.len < 2 or reference[0] != '$') return "";
-    const name = reference[1..];
+    return variableValue(sh, arena, reference[1..]);
+}
+
+/// The value of variable `name` as one visible line, cut to fit.
+fn variableValue(sh: *Shell, arena: Allocator, name: []const u8) Allocator.Error![]const u8 {
     // Rendered into a bounded buffer: a huge array costs no more than a
     // short string. A full buffer just means the value is cut.
     var buf: [description_max * 2]u8 = undefined;
@@ -636,7 +794,9 @@ fn entryIsDir(arena: Allocator, dir: []const u8, entry: fs.Entry) bool {
 }
 
 /// Completes the path in `raw` (as typed) against the filesystem. Matching is
-/// case-insensitive; the replacement keeps the quoting the word started.
+/// case-insensitive; the replacement keeps the quoting the word started. A
+/// directory part that does not exist is read as abbreviations, as zsh
+/// does: `/u/lo/b` lists `/usr/local/bin/`.
 fn completePaths(sh: *Shell, arena: Allocator, raw: []const u8, kind: PathKind, items: *std.ArrayList([]const u8)) !void {
     const word = try dequote(arena, raw);
     const quote_char = openQuote(raw);
@@ -648,27 +808,101 @@ fn completePaths(sh: *Shell, arena: Allocator, raw: []const u8, kind: PathKind, 
     const base = if (slash) |s| word[s + 1 ..] else word;
 
     const dir = if (dir_part.len == 0) "." else try sh.tildeExpand(arena, dir_part);
-    const dir_z = try arena.dupeZ(u8, dir);
-    var handle = fs.openDir(dir_z) orelse return;
+    if (fs.isDir(try arena.dupeZ(u8, dir)) or dir_part.len == 0 or quote_char != null) {
+        return listPaths(arena, raw_dir, dir, base, quote_char, kind, slash != null, items);
+    }
+    for (try expandAbbreviated(sh, arena, dir_part)) |expanded| {
+        try listPaths(arena, expanded.shown, expanded.real, base, null, kind, true, items);
+    }
+}
+
+/// Adds the entries of `dir` that match `base` to `items`, each as
+/// `shown_dir` plus the quoted name and a `/` or closing suffix.
+fn listPaths(arena: Allocator, shown_dir: []const u8, dir: []const u8, base: []const u8, quote_char: ?u8, kind: PathKind, in_dir: bool, items: *std.ArrayList([]const u8)) !void {
+    var handle = fs.openDir(try arena.dupeZ(u8, dir)) orelse return;
     defer handle.close();
 
     const allow_hidden = base.len > 0 and base[0] == '.';
     while (handle.next()) |entry| {
         if (!allow_hidden and entry.name.len > 0 and entry.name[0] == '.') continue;
         if (std.mem.eql(u8, entry.name, ".") or std.mem.eql(u8, entry.name, "..")) continue;
-        if (!startsWithIgnoreCase(entry.name, base)) continue;
+        if (!pathMatches(entry.name, base)) continue;
         const is_dir = entryIsDir(arena, dir, entry);
         if (kind == .dirs and !is_dir) continue;
         if (kind == .runnable and !is_dir) {
-            if (slash == null) continue;
+            if (!in_dir) continue;
             const full = try std.fmt.allocPrintSentinel(arena, "{s}/{s}", .{ dir, entry.name }, 0);
             if (!fs.isExecutable(full)) continue;
         }
 
         const name = if (quote_char) |q| try quoteInside(arena, entry.name, q) else try quote(arena, entry.name);
         const suffix: []const u8 = if (is_dir) "/" else if (quote_char) |q| (if (q == '"') "\" " else "' ") else " ";
-        try items.append(arena, try std.mem.concat(arena, u8, &.{ raw_dir, name, suffix }));
+        try items.append(arena, try std.mem.concat(arena, u8, &.{ shown_dir, name, suffix }));
     }
+}
+
+const Expanded = struct {
+    /// The directory as it goes into the line, quoted, ending in `/`.
+    shown: []const u8,
+    /// The directory to read.
+    real: []const u8,
+};
+
+/// Most directories an abbreviated path may stand for.
+const abbreviation_limit = 32;
+
+/// The directories an abbreviated `dir_part` (ending in `/`) stands for:
+/// each component that is not a directory as typed matches the directories
+/// whose names start with it, ignoring case. A leading `/`, `~` or `~user`
+/// stays as typed.
+fn expandAbbreviated(sh: *Shell, arena: Allocator, dir_part: []const u8) ![]const Expanded {
+    var head_shown: []const u8 = "";
+    var head_real: []const u8 = "";
+    var rest = dir_part;
+    if (rest[0] == '/') {
+        head_shown = "/";
+        head_real = "/";
+    } else if (rest[0] == '~') {
+        const end = std.mem.indexOfScalar(u8, rest, '/') orelse rest.len;
+        head_shown = rest[0..end];
+        head_real = try sh.tildeExpand(arena, rest[0..end]);
+        rest = rest[end..];
+    }
+    var current: std.ArrayList(Expanded) = .empty;
+    try current.append(arena, .{ .shown = head_shown, .real = head_real });
+
+    var parts = std.mem.tokenizeScalar(u8, rest, '/');
+    while (parts.next()) |part| {
+        var next: std.ArrayList(Expanded) = .empty;
+        for (current.items) |at| {
+            const sep: []const u8 = if (at.real.len == 0 or at.real[at.real.len - 1] == '/') "" else "/";
+            const exact = try std.mem.concat(arena, u8, &.{ at.real, sep, part });
+            if (eql(part, ".") or eql(part, "..") or fs.isDir(try arena.dupeZ(u8, exact))) {
+                try next.append(arena, .{ .shown = try std.mem.concat(arena, u8, &.{ at.shown, sep, try quote(arena, part) }), .real = exact });
+                continue;
+            }
+            const listing = if (at.real.len == 0) "." else at.real;
+            var handle = fs.openDir(try arena.dupeZ(u8, listing)) orelse continue;
+            defer handle.close();
+            while (handle.next()) |entry| {
+                if (next.items.len >= abbreviation_limit) break;
+                if (entry.name[0] == '.' and part[0] != '.') continue;
+                if (!startsWithIgnoreCase(entry.name, part) or !entryIsDir(arena, listing, entry)) continue;
+                try next.append(arena, .{
+                    .shown = try std.mem.concat(arena, u8, &.{ at.shown, sep, try quote(arena, entry.name) }),
+                    .real = try std.mem.concat(arena, u8, &.{ at.real, sep, entry.name }),
+                });
+            }
+        }
+        if (next.items.len == 0) return &.{};
+        current = next;
+    }
+    for (current.items) |*expanded| {
+        if (expanded.shown.len == 0 or expanded.shown[expanded.shown.len - 1] != '/') {
+            expanded.shown = try std.mem.concat(arena, u8, &.{ expanded.shown, "/" });
+        }
+    }
+    return current.items;
 }
 
 /// Plain path names for `-f`/`-d` actions: unquoted, no suffixes.
@@ -703,14 +937,15 @@ fn eql(a: []const u8, b: []const u8) bool {
 
 fn appendWithSuffix(arena: Allocator, items: *std.ArrayList([]const u8), names: []const []const u8, prefix: []const u8, suffix: []const u8) !void {
     for (names) |name| {
-        if (!std.mem.startsWith(u8, name, prefix)) continue;
+        if (!wordMatches(name, prefix)) continue;
         try items.append(arena, try std.mem.concat(arena, u8, &.{ name, suffix }));
     }
 }
 
 /// Completes a word in argument position. Returns false when the candidates
-/// must keep their generated order (`-o nosort`).
-fn completeArgument(sh: *Shell, arena: Allocator, line: []const u8, cursor: usize, ctx: Context, items: *std.ArrayList([]const u8), kind: *Kind) !bool {
+/// must keep their generated order (`-o nosort`). Clears `widen` for sources
+/// that must not match more loosely (programmable completion).
+fn completeArgument(sh: *Shell, arena: Allocator, line: []const u8, cursor: usize, ctx: Context, items: *std.ArrayList([]const u8), notes: *Notes, kind: *Kind, widen: *bool) !bool {
     if (ctx.redirect) {
         kind.* = .paths;
         try completePaths(sh, arena, ctx.raw, .all, items);
@@ -719,6 +954,7 @@ fn completeArgument(sh: *Shell, arena: Allocator, line: []const u8, cursor: usiz
     const command = ctx.words[ctx.command_index.?];
     const name = basename(command);
     const word = ctx.word;
+    const previous = if (ctx.cword > 0) ctx.words[ctx.cword - 1] else "";
 
     if (word.len > 0 and word[0] == '~' and std.mem.indexOfScalar(u8, word, '/') == null) {
         var users: std.ArrayList([]const u8) = .empty;
@@ -728,21 +964,70 @@ fn completeArgument(sh: *Shell, arena: Allocator, line: []const u8, cursor: usiz
     }
 
     if (compspec.lookup(command) orelse compspec.lookup(name)) |spec| {
+        widen.* = false;
         return programmable(sh, arena, line, cursor, ctx, spec, items);
     }
     // `complete -D`: the default for commands without a specification of their own.
-    if (compspec.lookup("-D")) |spec| return programmable(sh, arena, line, cursor, ctx, spec, items);
+    if (compspec.lookup("-D")) |spec| {
+        widen.* = false;
+        return programmable(sh, arena, line, cursor, ctx, spec, items);
+    }
 
     if (eql(name, "cd") or eql(name, "pushd")) {
         kind.* = .paths;
         try completePaths(sh, arena, ctx.raw, .dirs, items);
+        try completeCdpath(sh, arena, ctx, items, notes);
         return true;
     }
+    // Everything below may run a helper or read more than a directory.
+    if (helpers_allowed) {
+        if (try completeKnownCommand(sh, arena, ctx, name, previous, items, notes, kind)) |sort| return sort;
+    }
+    // `--name=value`, `if=value`: the value is usually a path.
+    if (word.len > 1 and std.mem.indexOfScalar(u8, word, '=') != null and (word[0] == '-' or isAssignment(word))) {
+        kind.* = .paths;
+        try completeValue(sh, arena, ctx.raw, items);
+        if (items.items.len > 0 or word[0] == '-') return true;
+    }
+    if (helpers_allowed and word.len > 0 and word[0] == '-' and std.mem.indexOfScalar(u8, command, '/') == null and isExternal(sh, command)) {
+        const options = try commandOptions(sh, arena, command, &.{ command, "--help" });
+        try appendOptions(arena, items, notes, options, word);
+        // In the order the help lists them, so `-a` stays beside `--all`.
+        if (items.items.len > 0) return false;
+    }
+    kind.* = .paths;
+    try completePaths(sh, arena, ctx.raw, .all, items);
+    return true;
+}
+
+/// Commands with completion of their own arguments. Returns null to fall
+/// back to options and paths, else whether to sort the candidates: options
+/// and signals keep the order they come in.
+fn completeKnownCommand(sh: *Shell, arena: Allocator, ctx: Context, name: []const u8, previous: []const u8, items: *std.ArrayList([]const u8), notes: *Notes, kind: *Kind) !?bool {
+    const word = ctx.word;
+    const dash = word.len > 0 and word[0] == '-';
+    if (eql(name, "kill") and !std.mem.startsWith(u8, word, "%")) {
+        if (eql(previous, "-s") or eql(previous, "-n")) {
+            try completeSignals(arena, word, "", items, notes);
+        } else if (dash) {
+            try completeSignals(arena, word, "-", items, notes);
+        } else {
+            // In process id order, as /proc lists them.
+            try completeProcesses(arena, word, .pids, items, notes);
+        }
+        return false;
+    }
+    return if (try completeKnownSorted(sh, arena, ctx, name, previous, items, notes, kind)) !dash else null;
+}
+
+fn completeKnownSorted(sh: *Shell, arena: Allocator, ctx: Context, name: []const u8, previous: []const u8, items: *std.ArrayList([]const u8), notes: *Notes, kind: *Kind) !bool {
+    const word = ctx.word;
+    const dash = word.len > 0 and word[0] == '-';
     if (eql(name, "git")) {
-        try completeGit(sh, arena, ctx, items);
+        try completeGit(sh, arena, ctx, items, notes);
         return true;
     }
-    if ((eql(name, "make") or eql(name, "gmake")) and !std.mem.startsWith(u8, word, "-")) {
+    if ((eql(name, "make") or eql(name, "gmake")) and !dash) {
         var targets: std.ArrayList([]const u8) = .empty;
         try makeTargets(sh, arena, ctx, &targets);
         try appendWithSuffix(arena, items, targets.items, word, " ");
@@ -752,26 +1037,85 @@ fn completeArgument(sh: *Shell, arena: Allocator, line: []const u8, cursor: usiz
         }
         return true;
     }
-    if (eql(name, "ssh") or eql(name, "sftp") or eql(name, "scp") or eql(name, "rsync")) {
-        if (!std.mem.startsWith(u8, word, "-")) {
-            try completeHosts(sh, arena, ctx, name, items);
-            return true;
-        }
+    if ((eql(name, "ssh") or eql(name, "sftp") or eql(name, "scp") or eql(name, "rsync")) and !dash) {
+        try completeHosts(sh, arena, ctx, name, items);
+        return true;
     }
-    if (eql(name, "fg") or eql(name, "bg") or eql(name, "wait") or eql(name, "disown") or
-        (eql(name, "kill") and std.mem.startsWith(u8, word, "%")))
-    {
+    if (eql(name, "fg") or eql(name, "bg") or eql(name, "wait") or eql(name, "disown")) {
         try completeJobs(sh, arena, word, items);
         return true;
     }
-    if (std.mem.startsWith(u8, word, "--") and std.mem.indexOfScalar(u8, command, '/') == null and isExternal(sh, command)) {
-        const options = try longOptions(sh, arena, command, &.{ command, "--help" });
-        try appendOptions(arena, items, options, word);
-        if (items.items.len > 0) return true;
+    if (eql(name, "kill")) {
+        try completeJobs(sh, arena, word, items);
+        return true;
     }
-    kind.* = .paths;
-    try completePaths(sh, arena, ctx.raw, .all, items);
-    return true;
+    if ((eql(name, "pkill") or eql(name, "killall") or eql(name, "pgrep") or eql(name, "pidof")) and !dash) {
+        try completeProcesses(arena, word, .names, items, notes);
+        return true;
+    }
+    if (isVariableCommand(name) and !dash and std.mem.indexOfScalar(u8, word, '=') == null) {
+        var names: std.ArrayList([]const u8) = .empty;
+        try variableNames(sh, arena, word, &names);
+        for (names.items) |variable| {
+            const text = try std.mem.concat(arena, u8, &.{ variable, " " });
+            try items.append(arena, text);
+            try note(arena, notes, text, try variableValue(sh, arena, variable));
+        }
+        return true;
+    }
+    if ((eql(name, "alias") or eql(name, "unalias")) and !dash and std.mem.indexOfScalar(u8, word, '=') == null) {
+        var it = sh.aliases.iterator();
+        while (it.next()) |entry| {
+            if (!wordMatches(entry.key_ptr.*, word)) continue;
+            const suffix: []const u8 = if (eql(name, "alias")) "=" else " ";
+            const text = try std.mem.concat(arena, u8, &.{ entry.key_ptr.*, suffix });
+            try items.append(arena, text);
+            try note(arena, notes, text, try visible(arena, entry.value_ptr.*));
+        }
+        return true;
+    }
+    if (eql(name, "help") and !dash) {
+        for (builtins.all()) |b| {
+            if (!wordMatches(b.name, word)) continue;
+            const text = try std.mem.concat(arena, u8, &.{ b.name, " " });
+            try items.append(arena, text);
+            try note(arena, notes, text, b.summary);
+        }
+        return true;
+    }
+    if ((eql(name, "which") or eql(name, "type") or eql(name, "whereis") or eql(name, "hash")) and !dash) {
+        kind.* = .commands;
+        try completeCommands(sh, arena, ctx.raw, items);
+        return true;
+    }
+    if (eql(name, "man") and !dash) {
+        const section = if (previous.len > 0 and std.ascii.isDigit(previous[0]) and previous.len <= 3) previous else "";
+        try completeManPages(sh, arena, word, section, items, notes);
+        return true;
+    }
+    if (eql(name, "npm") or eql(name, "pnpm") or eql(name, "yarn") or eql(name, "bun")) {
+        if (!dash) return completePackageManager(sh, arena, ctx, name, items, notes);
+        return false;
+    }
+    if (eql(name, "cargo") or eql(name, "zig")) return completeSubcommandTool(sh, arena, ctx, name, items, notes);
+    if (eql(name, "systemctl")) return completeSystemctl(sh, arena, ctx, items, notes);
+    return false;
+}
+
+fn isVariableCommand(name: []const u8) bool {
+    for ([_][]const u8{ "unset", "export", "declare", "typeset", "readonly", "local", "let" }) |command| {
+        if (eql(name, command)) return true;
+    }
+    return false;
+}
+
+/// Completes the path after the first `=` of `raw` (`--file=src/`,
+/// `PREFIX=~/lo`), keeping what comes before it.
+fn completeValue(sh: *Shell, arena: Allocator, raw: []const u8, items: *std.ArrayList([]const u8)) !void {
+    const eq = std.mem.indexOfScalar(u8, raw, '=') orelse return;
+    var values: std.ArrayList([]const u8) = .empty;
+    try completePaths(sh, arena, raw[eq + 1 ..], .all, &values);
+    for (values.items) |value_text| try items.append(arena, try std.mem.concat(arena, u8, &.{ raw[0 .. eq + 1], value_text }));
 }
 
 fn isExternal(sh: *Shell, name: []const u8) bool {
@@ -782,13 +1126,16 @@ fn isExternal(sh: *Shell, name: []const u8) bool {
     return resolved != null;
 }
 
-/// Adds `--option` candidates; ones that take a value (`--file=`) get no
-/// trailing space.
-fn appendOptions(arena: Allocator, items: *std.ArrayList([]const u8), options: []const []const u8, word: []const u8) !void {
+/// Adds option candidates with their descriptions; ones that take a value
+/// (`--file=`) get no trailing space. A word of `-` offers every option,
+/// `--` only the long ones.
+fn appendOptions(arena: Allocator, items: *std.ArrayList([]const u8), notes: *Notes, options: []const Option, word: []const u8) !void {
     for (options) |option| {
-        if (!std.mem.startsWith(u8, option, word)) continue;
-        const suffix: []const u8 = if (std.mem.endsWith(u8, option, "=")) "" else " ";
-        try items.append(arena, try std.mem.concat(arena, u8, &.{ option, suffix }));
+        if (!wordMatches(option.name, word)) continue;
+        const suffix: []const u8 = if (std.mem.endsWith(u8, option.name, "=")) "" else " ";
+        const text = try std.mem.concat(arena, u8, &.{ option.name, suffix });
+        try items.append(arena, text);
+        try note(arena, notes, text, option.description);
     }
 }
 
@@ -805,6 +1152,7 @@ pub const Request = struct {
 };
 
 fn programmable(sh: *Shell, arena: Allocator, line: []const u8, cursor: usize, ctx: Context, spec: Spec, items: *std.ArrayList([]const u8)) !bool {
+    if (!helpers_allowed) return true;
     // No command index: the word being completed is the command name itself,
     // so the function sees every word of the line.
     const first = ctx.command_index orelse 0;
@@ -1111,6 +1459,7 @@ fn nowMs() i64 {
 /// when it cannot start or runs past `timeout_ms` (it is killed then).
 /// stderr goes to /dev/null unless `merge_stderr` sends it to the output.
 fn runHelper(sh: *Shell, arena: Allocator, argv: []const []const u8, timeout_ms: i64, merge_stderr: bool) ?[]const u8 {
+    if (!helpers_allowed) return null;
     const path = (proc.resolve(arena, argv[0], sh.pathEnv()) catch return null) orelse return null;
     const null_fd = sys.openRead("/dev/null") orelse return null;
     defer sys.closeFd(null_fd);
@@ -1168,10 +1517,18 @@ fn runHelper(sh: *Shell, arena: Allocator, argv: []const []const u8, timeout_ms:
     return output.items;
 }
 
-/// Caches that live for the session, owned by `cache_gpa`.
+/// A name with a one-line description: an option, a subcommand, a ref.
+pub const Option = struct {
+    name: []const u8,
+    description: []const u8 = "",
+};
+
+/// Caches that live for the session, owned by `cache_gpa`: git
+/// subcommands, and the options and subcommands read from helper output,
+/// keyed by what ran (`ls`, `git commit`, `cargo --list`).
 var cache_gpa: ?Allocator = null;
 var git_commands: ?[]const []const u8 = null;
-var option_cache: std.StringHashMapUnmanaged([]const []const u8) = .empty;
+var option_cache: std.StringHashMapUnmanaged([]const Option) = .empty;
 
 fn ownLines(gpa: Allocator, names: []const []const u8) ![]const []const u8 {
     const owned = try gpa.alloc([]const u8, names.len);
@@ -1184,7 +1541,21 @@ fn freeLines(gpa: Allocator, names: []const []const u8) void {
     gpa.free(names);
 }
 
-/// Frees the session caches (git subcommands, parsed `--help` output).
+fn ownOptions(gpa: Allocator, options: []const Option) ![]const Option {
+    const owned = try gpa.alloc(Option, options.len);
+    for (options, owned) |option, *slot| slot.* = .{ .name = try gpa.dupe(u8, option.name), .description = try gpa.dupe(u8, option.description) };
+    return owned;
+}
+
+fn freeOptions(gpa: Allocator, options: []const Option) void {
+    for (options) |option| {
+        gpa.free(option.name);
+        gpa.free(option.description);
+    }
+    gpa.free(options);
+}
+
+/// Frees the session caches (git subcommands, parsed helper output).
 pub fn resetCaches() void {
     const gpa = cache_gpa orelse return;
     if (git_commands) |names| freeLines(gpa, names);
@@ -1192,24 +1563,143 @@ pub fn resetCaches() void {
     var it = option_cache.iterator();
     while (it.next()) |entry| {
         gpa.free(entry.key_ptr.*);
-        freeLines(gpa, entry.value_ptr.*);
+        freeOptions(gpa, entry.value_ptr.*);
     }
     option_cache.deinit(gpa);
     option_cache = .empty;
     cache_gpa = null;
 }
 
-/// `--long-options` from `argv`'s help output, run once per `key`.
-fn longOptions(sh: *Shell, arena: Allocator, key: []const u8, argv: []const []const u8) ![]const []const u8 {
+/// Runs `argv` once per `key` and keeps what `parse` makes of its output
+/// (stderr included) for the session. A run that yields nothing is not
+/// kept, so a timeout is retried next time.
+fn cachedHelper(sh: *Shell, arena: Allocator, key: []const u8, argv: []const []const u8, parse: *const fn (Allocator, []const u8) Allocator.Error![]const Option) ![]const Option {
     if (option_cache.get(key)) |cached| return cached;
-    const output = runHelper(sh, arena, argv, helper_timeout_ms, true) orelse "";
-    const options = try parseLongOptions(arena, output);
+    const output = runHelper(sh, arena, argv, helper_timeout_ms, true) orelse return &.{};
+    const parsed = try parse(arena, output);
     if (cache_gpa == null) cache_gpa = sh.gpa;
     const gpa = cache_gpa.?;
-    const owned = try ownLines(gpa, options);
+    const owned = try ownOptions(gpa, parsed);
+    errdefer freeOptions(gpa, owned);
     const owned_key = try gpa.dupe(u8, key);
+    errdefer gpa.free(owned_key);
     try option_cache.put(gpa, owned_key, owned);
     return owned;
+}
+
+/// The options in `argv`'s help output, read once per `key`.
+fn commandOptions(sh: *Shell, arena: Allocator, key: []const u8, argv: []const []const u8) ![]const Option {
+    return cachedHelper(sh, arena, key, argv, parseOptions);
+}
+
+/// Options with descriptions from help text, as fish reads them: each line
+/// that starts with an option lists its spellings (`-a, --all`,
+/// `--size=SIZE`, `--color[=WHEN]`) and then, after a gap of two blanks,
+/// the description, or the description starts on the next line. Long
+/// options that the text only mentions elsewhere follow, without one.
+pub fn parseOptions(arena: Allocator, help: []const u8) Allocator.Error![]const Option {
+    const text = try stripEscapes(arena, help);
+    var options: std.ArrayList(Option) = .empty;
+    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    // Options of the last option line that still wait for a description.
+    var waiting: std.ArrayList(usize) = .empty;
+    var waiting_indent: usize = 0;
+
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    while (lines.next()) |raw_line| {
+        const line = std.mem.trimEnd(u8, raw_line, " \t\r");
+        const body = std.mem.trimStart(u8, line, " \t");
+        const indent = line.len - body.len;
+        if (body.len == 0) {
+            waiting.clearRetainingCapacity();
+            continue;
+        }
+        if (!startsOption(body)) {
+            if (waiting.items.len > 0 and indent > waiting_indent) {
+                for (waiting.items) |index| options.items[index].description = body;
+            }
+            waiting.clearRetainingCapacity();
+            continue;
+        }
+        const gap = descriptionGap(body);
+        const spec = body[0 .. gap orelse body.len];
+        const description = if (gap) |at| std.mem.trimStart(u8, body[at..], " \t") else "";
+        waiting.clearRetainingCapacity();
+        waiting_indent = indent;
+        var tokens = std.mem.tokenizeAny(u8, spec, " ,|");
+        while (tokens.next()) |token| {
+            const name = optionName(token) orelse continue;
+            const gop = try seen.getOrPut(arena, name);
+            if (gop.found_existing) continue;
+            try options.append(arena, .{ .name = name, .description = description });
+            if (description.len == 0) try waiting.append(arena, options.items.len - 1);
+        }
+    }
+    for (try parseLongOptions(arena, text)) |name| {
+        // `--color=auto` in prose is the `--color[=WHEN]` already listed.
+        const bare = std.mem.trimEnd(u8, name, "=");
+        if (seen.contains(bare) or seen.contains(try std.mem.concat(arena, u8, &.{ bare, "=" }))) continue;
+        try seen.put(arena, name, {});
+        try options.append(arena, .{ .name = name });
+    }
+    return options.items;
+}
+
+fn startsOption(body: []const u8) bool {
+    if (body.len < 2 or body[0] != '-') return false;
+    const after = if (body[1] == '-') @as(usize, 2) else 1;
+    return after < body.len and (std.ascii.isAlphanumeric(body[after]) or body[after] == '?');
+}
+
+/// Where the description starts on an option line: after the first run of
+/// two blanks or a tab, or null when the line holds only options.
+fn descriptionGap(body: []const u8) ?usize {
+    var i: usize = 0;
+    while (i < body.len) : (i += 1) {
+        if (body[i] == '\t') return i;
+        if (body[i] == ' ' and i + 1 < body.len and body[i + 1] == ' ') return i;
+    }
+    return null;
+}
+
+/// The option an option-list token names: `--size=SIZE` is `--size=`,
+/// `--color[=WHEN]` is `--color`, `-I<dir>` is `-I`. Null for a token
+/// that is not an option (`SIZE`, `-`).
+fn optionName(token: []const u8) ?[]const u8 {
+    if (token.len < 2 or token[0] != '-') return null;
+    var end: usize = if (token[1] == '-') 2 else 1;
+    const name_start = end;
+    while (end < token.len and (std.ascii.isAlphanumeric(token[end]) or token[end] == '-' or token[end] == '_' or token[end] == '?')) end += 1;
+    if (end == name_start) return null;
+    if (end < token.len and token[end] == '=') return token[0 .. end + 1];
+    return token[0..end];
+}
+
+/// Names with descriptions from a two-column list (`cargo --list`,
+/// `zig help`, `git help -a`): an indented line of a name, a gap, and the
+/// description. Lines whose first word starts with `-` are options, not
+/// names, and are left out.
+pub fn parseNameList(arena: Allocator, text: []const u8) Allocator.Error![]const Option {
+    var out: std.ArrayList(Option) = .empty;
+    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    while (lines.next()) |raw_line| {
+        const line = std.mem.trimEnd(u8, raw_line, " \t\r");
+        const body = std.mem.trimStart(u8, line, " \t");
+        if (body.len == 0 or body.len == line.len or body[0] == '-') continue;
+        const name_end = std.mem.indexOfAny(u8, body, " \t") orelse body.len;
+        const name = body[0..name_end];
+        if (std.mem.indexOfNone(u8, name, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_.:") != null) continue;
+        const rest = std.mem.trimStart(u8, body[name_end..], " \t");
+        // One blank after the name is prose, not a column, unless a note
+        // in parentheses follows (`install (default)`).
+        const column = name_end + 1 < body.len and (body[name_end] == '\t' or body[name_end + 1] == ' ' or body[name_end + 1] == '(');
+        if (rest.len > 0 and !column) continue;
+        const gop = try seen.getOrPut(arena, name);
+        if (gop.found_existing) continue;
+        try out.append(arena, .{ .name = name, .description = rest });
+    }
+    return out.items;
 }
 
 /// Removes CSI and OSC escape sequences; some programs style `--help` even
@@ -1302,7 +1792,7 @@ fn gitSubcommands(sh: *Shell, arena: Allocator) ![]const []const u8 {
     return git_commands.?;
 }
 
-fn completeGit(sh: *Shell, arena: Allocator, ctx: Context, items: *std.ArrayList([]const u8)) !void {
+fn completeGit(sh: *Shell, arena: Allocator, ctx: Context, items: *std.ArrayList([]const u8), notes: *Notes) !void {
     const words = ctx.words;
     const word = ctx.word;
     var subcommand_index: ?usize = null;
@@ -1320,17 +1810,25 @@ fn completeGit(sh: *Shell, arena: Allocator, ctx: Context, items: *std.ArrayList
 
     const sub_index = subcommand_index orelse {
         if (std.mem.startsWith(u8, word, "-")) return;
-        try appendWithSuffix(arena, items, try gitSubcommands(sh, arena), word, " ");
+        const descriptions = try cachedHelper(sh, arena, "git help -a", &.{ "git", "help", "-a" }, parseNameList);
+        for (try gitSubcommands(sh, arena)) |name| {
+            if (!wordMatches(name, word)) continue;
+            const text = try std.mem.concat(arena, u8, &.{ name, " " });
+            try items.append(arena, text);
+            for (descriptions) |entry| {
+                if (eql(entry.name, name)) try note(arena, notes, text, entry.description);
+            }
+        }
         return;
     };
     const subcommand = words[sub_index];
     for (words[sub_index + 1 .. ctx.cword]) |arg| {
         if (eql(arg, "--")) return completePaths(sh, arena, ctx.raw, .all, items);
     }
-    if (std.mem.startsWith(u8, word, "--")) {
+    if (std.mem.startsWith(u8, word, "-")) {
         const key = try std.fmt.allocPrint(arena, "git {s}", .{subcommand});
-        const options = try longOptions(sh, arena, key, &.{ "git", subcommand, "-h" });
-        try appendOptions(arena, items, options, word);
+        const options = try commandOptions(sh, arena, key, &.{ "git", subcommand, "-h" });
+        try appendOptions(arena, items, notes, options, word);
         return;
     }
 
@@ -1340,21 +1838,432 @@ fn completeGit(sh: *Shell, arena: Allocator, ctx: Context, items: *std.ArrayList
             if (arg.len > 0 and arg[0] != '-') positional += 1;
         }
         if (positional == 0) {
-            try appendWithSuffix(arena, items, try gitLines(sh, arena, &.{ "git", "remote" }), word, " ");
+            for (try gitLines(sh, arena, &.{ "git", "remote" })) |remote| {
+                if (!wordMatches(remote, word)) continue;
+                const text = try std.mem.concat(arena, u8, &.{ remote, " " });
+                try items.append(arena, text);
+                try note(arena, notes, text, "remote");
+            }
         } else {
-            try appendWithSuffix(arena, items, try gitRefs(sh, arena), word, " ");
+            try appendRefs(sh, arena, word, items, notes);
         }
         return;
     }
+    if (eql(subcommand, "add") or eql(subcommand, "restore") or eql(subcommand, "stage")) {
+        // The files git would act on, as fish offers them.
+        try appendChangedFiles(sh, arena, word, !eql(subcommand, "restore"), items, notes);
+        if (items.items.len > 0) return;
+    }
     if (contains(&ref_subcommands, subcommand)) {
-        try appendWithSuffix(arena, items, try gitRefs(sh, arena), word, " ");
+        try appendRefs(sh, arena, word, items, notes);
         if (items.items.len > 0) return;
     }
     try completePaths(sh, arena, ctx.raw, .all, items);
 }
 
-fn gitRefs(sh: *Shell, arena: Allocator) ![]const []const u8 {
-    return gitLines(sh, arena, &.{ "git", "for-each-ref", "--format=%(refname:short)", "refs/heads", "refs/tags", "refs/remotes" });
+/// Branches, tags and remote branches, each described as such.
+fn appendRefs(sh: *Shell, arena: Allocator, word: []const u8, items: *std.ArrayList([]const u8), notes: *Notes) !void {
+    const kinds = [_]struct { prefix: []const u8, description: []const u8 }{
+        .{ .prefix = "refs/heads/", .description = "branch" },
+        .{ .prefix = "refs/tags/", .description = "tag" },
+        .{ .prefix = "refs/remotes/", .description = "remote branch" },
+    };
+    for (try gitLines(sh, arena, &.{ "git", "for-each-ref", "--format=%(refname)", "refs/heads", "refs/tags", "refs/remotes" })) |ref| {
+        for (kinds) |ref_kind| {
+            if (!std.mem.startsWith(u8, ref, ref_kind.prefix)) continue;
+            const name = ref[ref_kind.prefix.len..];
+            if (std.mem.endsWith(u8, name, "/HEAD") or !wordMatches(name, word)) break;
+            const text = try std.mem.concat(arena, u8, &.{ name, " " });
+            try items.append(arena, text);
+            try note(arena, notes, text, ref_kind.description);
+            break;
+        }
+    }
+}
+
+/// Modified and deleted files, and untracked ones when `untracked` is set,
+/// relative to the current directory, from `git ls-files -t`.
+fn appendChangedFiles(sh: *Shell, arena: Allocator, word: []const u8, untracked: bool, items: *std.ArrayList([]const u8), notes: *Notes) !void {
+    const argv: []const []const u8 = if (untracked)
+        &.{ "git", "ls-files", "-t", "-z", "--modified", "--deleted", "--others", "--exclude-standard" }
+    else
+        &.{ "git", "ls-files", "-t", "-z", "--modified", "--deleted" };
+    const output = runHelper(sh, arena, argv, helper_timeout_ms, false) orelse return;
+    var entries = std.mem.tokenizeScalar(u8, output, 0);
+    while (entries.next()) |entry| {
+        if (entry.len < 3 or entry[1] != ' ') continue;
+        const path = entry[2..];
+        if (!pathMatches(path, word)) continue;
+        const description: []const u8 = switch (entry[0]) {
+            'C' => "modified",
+            'R' => "deleted",
+            '?' => "untracked",
+            else => "",
+        };
+        const text = try std.mem.concat(arena, u8, &.{ try quote(arena, path), " " });
+        try items.append(arena, text);
+        // A deleted file is listed as changed too; the later, more exact
+        // tag wins.
+        if (description.len > 0) try notes.put(arena, text, description);
+    }
+}
+
+// --- cd, processes, signals, man pages ------------------------------------------------------
+
+/// Directories under each `CDPATH` entry, for a relative word, as zsh offers
+/// them. Each is described by the entry it comes from.
+fn completeCdpath(sh: *Shell, arena: Allocator, ctx: Context, items: *std.ArrayList([]const u8), notes: *Notes) !void {
+    const word = ctx.word;
+    if (word.len > 0 and (word[0] == '/' or word[0] == '.' or word[0] == '~')) return;
+    if (openQuote(ctx.raw) != null) return;
+    const text = sh.getEnv("CDPATH") orelse switch (sh.getVar("CDPATH") orelse return) {
+        .string => |t| t,
+        else => return,
+    };
+    const slash = std.mem.lastIndexOfScalar(u8, word, '/');
+    const sub = if (slash) |at| word[0 .. at + 1] else "";
+    const base = if (slash) |at| word[at + 1 ..] else word;
+    var entries = std.mem.splitScalar(u8, text, ':');
+    while (entries.next()) |entry| {
+        if (entry.len == 0 or eql(entry, ".")) continue;
+        const dir = try std.mem.concat(arena, u8, &.{ try sh.tildeExpand(arena, entry), "/", sub });
+        var found: std.ArrayList([]const u8) = .empty;
+        try listPaths(arena, try quote(arena, sub), dir, base, null, .dirs, true, &found);
+        for (found.items) |candidate| {
+            try items.append(arena, candidate);
+            try note(arena, notes, candidate, entry);
+        }
+    }
+}
+
+/// Signal names, as `-TERM` after `kill` (`prefix` "-") or `TERM` after
+/// `kill -s`, described by their numbers.
+fn completeSignals(arena: Allocator, word: []const u8, prefix: []const u8, items: *std.ArrayList([]const u8), notes: *Notes) !void {
+    var number: u32 = 1;
+    while (number < 32) : (number += 1) {
+        const signal_name = proc.signalName(number);
+        if (signal_name.len == 0 or std.ascii.isDigit(signal_name[0]) or eql(signal_name, "SIG")) continue;
+        const text = try std.fmt.allocPrint(arena, "{s}{s} ", .{ prefix, signal_name });
+        if (!wordMatches(std.mem.trimEnd(u8, text, " "), word)) continue;
+        try items.append(arena, text);
+        try note(arena, notes, text, try std.fmt.allocPrint(arena, "signal {d}", .{number}));
+    }
+}
+
+pub const Process = struct { pid: []const u8, name: []const u8 };
+
+/// The `Name:` and real `Uid:` fields of a `/proc/PID/status` file.
+pub fn parseProcStatus(text: []const u8) struct { name: []const u8, uid: ?u32, kernel: bool } {
+    var name: []const u8 = "";
+    var uid: ?u32 = null;
+    var kernel = false;
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    while (lines.next()) |line| {
+        if (std.mem.startsWith(u8, line, "Name:")) {
+            name = std.mem.trim(u8, line["Name:".len..], " \t");
+        } else if (std.mem.startsWith(u8, line, "Uid:")) {
+            var fields = std.mem.tokenizeAny(u8, line["Uid:".len..], " \t");
+            uid = std.fmt.parseInt(u32, fields.next() orelse "", 10) catch null;
+        } else if (std.mem.startsWith(u8, line, "PPid:")) {
+            // Kernel threads are children of kthreadd, process 2.
+            kernel = eql(std.mem.trim(u8, line["PPid:".len..], " \t"), "2");
+        } else if (std.mem.startsWith(u8, line, "Kthread:")) {
+            kernel = eql(std.mem.trim(u8, line["Kthread:".len..], " \t"), "1");
+        }
+    }
+    return .{ .name = name, .uid = uid, .kernel = kernel };
+}
+
+/// The processes of the current user, from /proc, without kernel threads.
+fn ownProcesses(arena: Allocator) ![]const Process {
+    var dir = fs.openDir("/proc") orelse return &.{};
+    defer dir.close();
+    const me = linux.getuid();
+    var out: std.ArrayList(Process) = .empty;
+    while (dir.next()) |entry| {
+        if (std.mem.indexOfNone(u8, entry.name, "0123456789") != null) continue;
+        const path = try std.fmt.allocPrintSentinel(arena, "/proc/{s}/status", .{entry.name}, 0);
+        const text = (fs.readFileAlloc(arena, path, 4096) catch null) orelse continue;
+        const status = parseProcStatus(text);
+        if (status.uid != me or status.name.len == 0 or status.kernel or eql(entry.name, "2")) continue;
+        try out.append(arena, .{ .pid = try arena.dupe(u8, entry.name), .name = status.name });
+    }
+    return out.items;
+}
+
+/// `kill` takes process ids, described by their names, as fish shows them;
+/// `pkill` and the like take the names.
+fn completeProcesses(arena: Allocator, word: []const u8, what: enum { pids, names }, items: *std.ArrayList([]const u8), notes: *Notes) !void {
+    for (try ownProcesses(arena)) |process| {
+        switch (what) {
+            .pids => {
+                if (!wordMatches(process.pid, word) and !(match_mode != .prefix and wordMatches(process.name, word))) continue;
+                const text = try std.mem.concat(arena, u8, &.{ process.pid, " " });
+                try items.append(arena, text);
+                try note(arena, notes, text, process.name);
+            },
+            .names => {
+                if (!wordMatches(process.name, word)) continue;
+                try items.append(arena, try std.mem.concat(arena, u8, &.{ try quote(arena, process.name), " " }));
+            },
+        }
+    }
+}
+
+const man_sections = [_]struct { section: u8, description: []const u8 }{
+    .{ .section = '1', .description = "user command" },
+    .{ .section = '2', .description = "system call" },
+    .{ .section = '3', .description = "library function" },
+    .{ .section = '4', .description = "special file" },
+    .{ .section = '5', .description = "file format" },
+    .{ .section = '6', .description = "game" },
+    .{ .section = '7', .description = "overview" },
+    .{ .section = '8', .description = "admin command" },
+};
+
+/// The page name and section of a man page file name: `ls.1.gz` is `ls`
+/// in section `1`, `printf.3p` is `printf` in `3p`.
+pub fn manPageName(file: []const u8) ?struct { name: []const u8, section: []const u8 } {
+    var rest = file;
+    for ([_][]const u8{ ".gz", ".bz2", ".xz", ".zst", ".lzma", ".Z" }) |extension| {
+        if (std.mem.endsWith(u8, rest, extension)) {
+            rest = rest[0 .. rest.len - extension.len];
+            break;
+        }
+    }
+    const dot = std.mem.lastIndexOfScalar(u8, rest, '.') orelse return null;
+    const section = rest[dot + 1 ..];
+    if (dot == 0 or section.len == 0 or !(std.ascii.isDigit(section[0]) or section[0] == 'n')) return null;
+    return .{ .name = rest[0..dot], .section = section };
+}
+
+/// Man page names from MANPATH (or the usual directories), described by
+/// their section; `section` keeps only the pages of `man 3 ...`.
+fn completeManPages(sh: *Shell, arena: Allocator, word: []const u8, section: []const u8, items: *std.ArrayList([]const u8), notes: *Notes) !void {
+    const defaults = "/usr/share/man:/usr/local/share/man:/usr/local/man";
+    const manpath = sh.getEnv("MANPATH") orelse defaults;
+    var roots = std.mem.splitScalar(u8, manpath, ':');
+    while (roots.next()) |configured| {
+        // An empty MANPATH entry stands for the defaults.
+        var root_list = std.mem.splitScalar(u8, if (configured.len == 0) defaults else configured, ':');
+        while (root_list.next()) |root| {
+            if (root.len == 0) continue;
+            var top = fs.openDir(try arena.dupeZ(u8, root)) orelse continue;
+            defer top.close();
+            while (top.next()) |sub| {
+                if (!std.mem.startsWith(u8, sub.name, "man") or sub.name.len < 4) continue;
+                if (section.len > 0 and !std.mem.startsWith(u8, sub.name[3..], section)) continue;
+                const dir = try std.fmt.allocPrintSentinel(arena, "{s}/{s}", .{ root, sub.name }, 0);
+                var pages = fs.openDir(dir) orelse continue;
+                defer pages.close();
+                while (pages.next()) |page| {
+                    const parsed = manPageName(page.name) orelse continue;
+                    if (!wordMatches(parsed.name, word)) continue;
+                    const text = try std.mem.concat(arena, u8, &.{ try quote(arena, parsed.name), " " });
+                    try items.append(arena, text);
+                    var description: []const u8 = "";
+                    for (man_sections) |entry| {
+                        if (entry.section == parsed.section[0]) description = entry.description;
+                    }
+                    try note(arena, notes, text, if (description.len > 0)
+                        try std.fmt.allocPrint(arena, "{s} ({s})", .{ description, parsed.section })
+                    else
+                        try std.fmt.allocPrint(arena, "section {s}", .{parsed.section}));
+                }
+            }
+        }
+    }
+}
+
+// --- package managers, cargo, zig, systemctl ---------------------------------------------------
+
+const npm_subcommands = [_][]const u8{
+    "access",  "audit",   "cache", "ci",     "config", "dedupe", "exec",     "explain",   "init",
+    "install", "link",    "list",  "login",  "logout", "ls",     "outdated", "pack",      "prune",
+    "publish", "rebuild", "run",   "search", "start",  "stop",   "test",     "uninstall", "unpublish",
+    "update",  "version", "view",  "why",
+};
+const pnpm_subcommands = [_][]const u8{ "add", "create", "dlx", "exec", "init", "install", "list", "outdated", "publish", "remove", "run", "start", "store", "test", "update", "why" };
+const yarn_subcommands = [_][]const u8{ "add", "create", "dlx", "exec", "info", "init", "install", "list", "outdated", "publish", "remove", "run", "upgrade", "why" };
+const bun_subcommands = [_][]const u8{ "add", "build", "create", "init", "install", "pm", "remove", "run", "test", "update", "upgrade", "x" };
+
+/// The `scripts` of the nearest package.json at or above the current
+/// directory, each with its command as the description.
+fn packageScripts(sh: *Shell, arena: Allocator) ![]const Option {
+    var dir: []const u8 = sh.cwd;
+    while (true) {
+        const path = try std.fmt.allocPrintSentinel(arena, "{s}/package.json", .{if (eql(dir, "/")) "" else dir}, 0);
+        if (fs.readFileAlloc(arena, path, helper_output_max) catch null) |text| return parsePackageScripts(arena, text);
+        if (dir.len <= 1) return &.{};
+        const slash = std.mem.lastIndexOfScalar(u8, dir, '/') orelse return &.{};
+        dir = if (slash == 0) "/" else dir[0..slash];
+    }
+}
+
+pub fn parsePackageScripts(arena: Allocator, text: []const u8) Allocator.Error![]const Option {
+    const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, text, .{}) catch return &.{};
+    const root = switch (parsed) {
+        .object => |object| object,
+        else => return &.{},
+    };
+    const scripts = switch (root.get("scripts") orelse return &.{}) {
+        .object => |object| object,
+        else => return &.{},
+    };
+    var out: std.ArrayList(Option) = .empty;
+    var it = scripts.iterator();
+    while (it.next()) |entry| {
+        const command = switch (entry.value_ptr.*) {
+            .string => |t| t,
+            else => "",
+        };
+        try out.append(arena, .{ .name = entry.key_ptr.*, .description = command });
+    }
+    return out.items;
+}
+
+fn appendNamed(arena: Allocator, items: *std.ArrayList([]const u8), notes: *Notes, entries: []const Option, word: []const u8) !void {
+    for (entries) |entry| {
+        if (!wordMatches(entry.name, word)) continue;
+        const text = try std.mem.concat(arena, u8, &.{ try quote(arena, entry.name), " " });
+        try items.append(arena, text);
+        try note(arena, notes, text, entry.description);
+    }
+}
+
+/// The words of a command after its name that are not options.
+fn positionals(ctx: Context) []const []const u8 {
+    return ctx.words[ctx.command_index.? + 1 .. ctx.cword];
+}
+
+fn firstPositional(ctx: Context) ?[]const u8 {
+    for (positionals(ctx)) |arg| {
+        if (arg.len > 0 and arg[0] != '-') return arg;
+    }
+    return null;
+}
+
+/// `npm run <script>`, and the subcommands; yarn, pnpm and bun also run a
+/// script named in place of a subcommand.
+fn completePackageManager(sh: *Shell, arena: Allocator, ctx: Context, name: []const u8, items: *std.ArrayList([]const u8), notes: *Notes) !bool {
+    const word = ctx.word;
+    const sub = firstPositional(ctx) orelse {
+        const list: []const []const u8 = if (eql(name, "npm")) &npm_subcommands else if (eql(name, "pnpm")) &pnpm_subcommands else if (eql(name, "yarn")) &yarn_subcommands else &bun_subcommands;
+        try appendWithSuffix(arena, items, list, word, " ");
+        if (!eql(name, "npm")) try appendNamed(arena, items, notes, try packageScripts(sh, arena), word);
+        return true;
+    };
+    if (eql(sub, "run") or eql(sub, "run-script")) {
+        var count: usize = 0;
+        for (positionals(ctx)) |arg| {
+            if (arg.len > 0 and arg[0] != '-') count += 1;
+        }
+        if (count == 1) {
+            try appendNamed(arena, items, notes, try packageScripts(sh, arena), word);
+            return true;
+        }
+    }
+    return false;
+}
+
+/// `cargo <subcommand>` from `cargo --list` and `zig <subcommand>` from
+/// `zig help`, with descriptions; `zig build <step>` from `zig build -l`;
+/// and the options of a subcommand from its `--help`.
+fn completeSubcommandTool(sh: *Shell, arena: Allocator, ctx: Context, name: []const u8, items: *std.ArrayList([]const u8), notes: *Notes) !bool {
+    const word = ctx.word;
+    const dash = word.len > 0 and word[0] == '-';
+    const sub = firstPositional(ctx) orelse {
+        if (dash) return false;
+        const argv: []const []const u8 = if (eql(name, "cargo")) &.{ "cargo", "--list" } else &.{ "zig", "help" };
+        const key = try std.mem.join(arena, " ", argv);
+        try appendNamed(arena, items, notes, try cachedHelper(sh, arena, key, argv, parseNameList), word);
+        return true;
+    };
+    if (dash) {
+        const key = try std.fmt.allocPrint(arena, "{s} {s}", .{ name, sub });
+        try appendOptions(arena, items, notes, try commandOptions(sh, arena, key, &.{ name, sub, "--help" }), word);
+        return items.items.len > 0;
+    }
+    if (eql(name, "zig") and eql(sub, "build")) {
+        // Steps belong to the project here, so they are not cached.
+        const output = runHelper(sh, arena, &.{ "zig", "build", "-l" }, command_spec_timeout_ms, false) orelse return false;
+        try appendNamed(arena, items, notes, try parseNameList(arena, output), word);
+        return items.items.len > 0;
+    }
+    return false;
+}
+
+const systemctl_subcommands = [_]Option{
+    .{ .name = "status", .description = "Show runtime status of units" },
+    .{ .name = "start", .description = "Start units" },
+    .{ .name = "stop", .description = "Stop units" },
+    .{ .name = "restart", .description = "Restart units" },
+    .{ .name = "reload", .description = "Reload units" },
+    .{ .name = "try-restart", .description = "Restart units if running" },
+    .{ .name = "enable", .description = "Enable unit files" },
+    .{ .name = "disable", .description = "Disable unit files" },
+    .{ .name = "reenable", .description = "Reenable unit files" },
+    .{ .name = "is-active", .description = "Check whether units are active" },
+    .{ .name = "is-enabled", .description = "Check whether unit files are enabled" },
+    .{ .name = "is-failed", .description = "Check whether units are failed" },
+    .{ .name = "mask", .description = "Mask unit files" },
+    .{ .name = "unmask", .description = "Unmask unit files" },
+    .{ .name = "cat", .description = "Show unit files" },
+    .{ .name = "edit", .description = "Edit unit files" },
+    .{ .name = "show", .description = "Show unit properties" },
+    .{ .name = "kill", .description = "Send a signal to the processes of units" },
+    .{ .name = "reset-failed", .description = "Reset the failed state of units" },
+    .{ .name = "list-units", .description = "List loaded units" },
+    .{ .name = "list-unit-files", .description = "List installed unit files" },
+    .{ .name = "list-timers", .description = "List timer units" },
+    .{ .name = "daemon-reload", .description = "Reload the systemd manager configuration" },
+    .{ .name = "reboot", .description = "Shut down and reboot the system" },
+    .{ .name = "poweroff", .description = "Shut down and power off the system" },
+    .{ .name = "suspend", .description = "Suspend the system" },
+};
+
+/// Unit names with descriptions from `systemctl list-units --plain` output
+/// (unit, load, active, sub, description) or names alone from
+/// `list-unit-files` output (unit, state, preset).
+pub fn parseUnits(arena: Allocator, text: []const u8, described: bool) Allocator.Error![]const Option {
+    var out: std.ArrayList(Option) = .empty;
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    while (lines.next()) |line| {
+        var fields = std.mem.tokenizeAny(u8, line, " \t");
+        const unit = fields.next() orelse continue;
+        if (std.mem.indexOfScalar(u8, unit, '.') == null) continue;
+        var description: []const u8 = "";
+        if (described) {
+            var skipped: usize = 0;
+            while (skipped < 3) : (skipped += 1) _ = fields.next();
+            description = std.mem.trim(u8, fields.rest(), " \t");
+        }
+        try out.append(arena, .{ .name = unit, .description = description });
+    }
+    return out.items;
+}
+
+fn completeSystemctl(sh: *Shell, arena: Allocator, ctx: Context, items: *std.ArrayList([]const u8), notes: *Notes) !bool {
+    const word = ctx.word;
+    if (word.len > 0 and word[0] == '-') return false;
+    const sub = firstPositional(ctx) orelse {
+        try appendNamed(arena, items, notes, &systemctl_subcommands, word);
+        return true;
+    };
+    const user = contains(positionals(ctx), "--user");
+    const files_only = eql(sub, "enable") or eql(sub, "disable") or eql(sub, "reenable") or eql(sub, "mask") or
+        eql(sub, "unmask") or eql(sub, "is-enabled") or eql(sub, "edit");
+    var argv: std.ArrayList([]const u8) = .empty;
+    try argv.append(arena, "systemctl");
+    if (user) try argv.append(arena, "--user");
+    if (files_only) {
+        try argv.appendSlice(arena, &.{ "list-unit-files", "--no-legend", "--no-pager" });
+    } else {
+        try argv.appendSlice(arena, &.{ "list-units", "--all", "--plain", "--no-legend", "--no-pager" });
+    }
+    const output = runHelper(sh, arena, argv.items, helper_timeout_ms, false) orelse return true;
+    try appendNamed(arena, items, notes, try parseUnits(arena, output, !files_only), word);
+    return true;
 }
 
 // --- make, hosts, jobs, users ---------------------------------------------------------------
@@ -1851,4 +2760,206 @@ test "menu descriptions mark directories, links and executables" {
     // Sources without descriptions of their own get none.
     const other: Result = .{ .start = 0, .kind = .other, .items = &.{ "alpha ", "beta " } };
     try testing.expectEqual(@as(usize, 0), (try describe(&sh, arena, other)).len);
+}
+
+test "options come with their descriptions, short and long" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const options = try parseOptions(arena_state.allocator(),
+        \\Usage: ls [OPTION]... [FILE]...
+        \\  -a, --all                  do not ignore entries starting with .
+        \\      --block-size=SIZE      with -l, scale sizes by SIZE
+        \\      --color[=WHEN]         color the output WHEN
+        \\  -I, --ignore=PATTERN
+        \\                             do not list entries matching PATTERN
+        \\  -w COLS                    set output width to COLS
+        \\    -n, --dry-run         dry run
+        \\See also --version for the version.
+        \\
+    );
+    const expected = [_]Option{
+        .{ .name = "-a", .description = "do not ignore entries starting with ." },
+        .{ .name = "--all", .description = "do not ignore entries starting with ." },
+        .{ .name = "--block-size=", .description = "with -l, scale sizes by SIZE" },
+        .{ .name = "--color", .description = "color the output WHEN" },
+        .{ .name = "-I", .description = "do not list entries matching PATTERN" },
+        .{ .name = "--ignore=", .description = "do not list entries matching PATTERN" },
+        .{ .name = "-w", .description = "set output width to COLS" },
+        .{ .name = "-n", .description = "dry run" },
+        .{ .name = "--dry-run", .description = "dry run" },
+        .{ .name = "--version", .description = "" },
+    };
+    try testing.expectEqual(expected.len, options.len);
+    for (expected, options) |want, got| {
+        try testing.expectEqualStrings(want.name, got.name);
+        try testing.expectEqualStrings(want.description, got.description);
+    }
+}
+
+test "two-column name lists are read with their descriptions" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const names = try parseNameList(arena_state.allocator(),
+        \\Installed Commands:
+        \\    build                Compile a local package
+        \\    b                    alias: build
+        \\  install (default)            Copy build artifacts
+        \\  -h, --help       Print usage
+        \\   lfs
+        \\  see the manual for more
+        \\
+    );
+    const expected = [_]Option{
+        .{ .name = "build", .description = "Compile a local package" },
+        .{ .name = "b", .description = "alias: build" },
+        .{ .name = "install", .description = "(default)            Copy build artifacts" },
+        .{ .name = "lfs", .description = "" },
+    };
+    try testing.expectEqual(expected.len, names.len);
+    for (expected, names) |want, got| {
+        try testing.expectEqualStrings(want.name, got.name);
+        try testing.expectEqualStrings(want.description, got.description);
+    }
+}
+
+test "a word that is no prefix matches without case, then inside, then fuzzily" {
+    var sh = try Shell.initBare(testing.allocator);
+    defer sh.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // A substring of one file name.
+    var res = try complete(&sh, arena, "cat src/xer", 11);
+    try testing.expectEqual(@as(usize, 1), res.items.len);
+    try testing.expectEqualStrings("src/lexer.zig ", res.items[0]);
+    // A subsequence, best match first.
+    res = try complete(&sh, arena, "cat src/lxr", 11);
+    try testing.expect(res.items.len >= 1);
+    try testing.expectEqualStrings("src/lexer.zig ", res.items[0]);
+    // A variable without case.
+    try sh.setVar("greeting", .{ .string = "hi" });
+    res = try complete(&sh, arena, "echo $GREE", 10);
+    try testing.expectEqualStrings("$greeting ", res.items[0]);
+    // The match mode is back to prefixes afterwards.
+    try testing.expectEqual(MatchMode.prefix, match_mode);
+}
+
+test "abbreviated directories expand, as in zsh" {
+    var sh = try Shell.initBare(testing.allocator);
+    defer sh.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const res = try complete(&sh, arena, "cat s/inter/edi", 15);
+    try testing.expectEqual(@as(usize, 1), res.items.len);
+    try testing.expectEqualStrings("src/interactive/editor.zig ", res.items[0]);
+    const dirs = try complete(&sh, arena, "cd s/bui", 8);
+    try testing.expectEqual(@as(usize, 1), dirs.items.len);
+    try testing.expectEqualStrings("src/builtins/", dirs.items[0]);
+}
+
+test "the value after = completes as a path" {
+    var sh = try Shell.initBare(testing.allocator);
+    defer sh.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var res = try complete(&sh, arena, "tool --config=src/lex", 21);
+    try testing.expectEqualStrings("--config=src/lexer.zig ", res.items[0]);
+    res = try complete(&sh, arena, "dd if=READ", 10);
+    try testing.expectEqualStrings("if=README.md ", res.items[0]);
+    res = try complete(&sh, arena, "PREFIX=src/lex", 14);
+    try testing.expectEqualStrings("PREFIX=src/lexer.zig ", res.items[0]);
+}
+
+test "unset offers variable names with their values" {
+    var sh = try Shell.initBare(testing.allocator);
+    defer sh.deinit();
+    try sh.setVar("my_setting", .{ .string = "on" });
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const res = try complete(&sh, arena, "unset my_se", 11);
+    try testing.expectEqual(@as(usize, 1), res.items.len);
+    try testing.expectEqualStrings("my_setting ", res.items[0]);
+    const descriptions = try describe(&sh, arena, res);
+    try testing.expectEqualStrings("on", descriptions[0]);
+}
+
+test "kill offers signals after a dash" {
+    var sh = try Shell.initBare(testing.allocator);
+    defer sh.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const res = try complete(&sh, arena, "kill -TE", 8);
+    try testing.expectEqual(@as(usize, 1), res.items.len);
+    try testing.expectEqualStrings("-TERM ", res.items[0]);
+    try testing.expectEqualStrings("signal 15", (try describe(&sh, arena, res))[0]);
+    const named = try complete(&sh, arena, "kill -s KI", 10);
+    try testing.expectEqualStrings("KILL ", named.items[0]);
+}
+
+test "process status, man page names, scripts and units are parsed" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const status = parseProcStatus("Name:\tzig build\nUmask:\t0022\nPPid:\t1\nUid:\t1000\t1000\t1000\t1000\n");
+    try testing.expectEqualStrings("zig build", status.name);
+    try testing.expectEqual(@as(?u32, 1000), status.uid);
+    try testing.expect(!status.kernel);
+    try testing.expect(parseProcStatus("Name:\tkworker/0:1\nPPid:\t2\nUid:\t0\n").kernel);
+
+    const page = manPageName("ls.1.gz").?;
+    try testing.expectEqualStrings("ls", page.name);
+    try testing.expectEqualStrings("1", page.section);
+    try testing.expectEqualStrings("3p", manPageName("printf.3p").?.section);
+    try testing.expectEqualStrings("git-add", manPageName("git-add.1").?.name);
+    try testing.expect(manPageName("README") == null);
+
+    const scripts = try parsePackageScripts(arena, "{\"name\":\"x\",\"scripts\":{\"build\":\"tsc -b\",\"test\":\"vitest\"}}");
+    try testing.expectEqual(@as(usize, 2), scripts.len);
+    try testing.expectEqualStrings("build", scripts[0].name);
+    try testing.expectEqualStrings("tsc -b", scripts[0].description);
+    try testing.expectEqual(@as(usize, 0), (try parsePackageScripts(arena, "not json")).len);
+
+    const units = try parseUnits(arena, "ssh.service loaded active running OpenBSD Secure Shell server\n", true);
+    try testing.expectEqualStrings("ssh.service", units[0].name);
+    try testing.expectEqualStrings("OpenBSD Secure Shell server", units[0].description);
+}
+
+test "inline hints come from unambiguous completions" {
+    var sh = try Shell.initBare(testing.allocator);
+    defer sh.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    try testing.expectEqualStrings("er.zig", (try suggest(&sh, arena, "cat src/lex")).?);
+    try testing.expectEqualStrings("c/", (try suggest(&sh, arena, "cd sr")).?);
+    // Ambiguous, after a blank, or matched without case: no hint.
+    try testing.expect((try suggest(&sh, arena, "cat src/")) == null);
+    try testing.expect((try suggest(&sh, arena, "cat ")) == null);
+    try testing.expect((try suggest(&sh, arena, "cat readme")) == null);
+    try testing.expect(helpers_allowed);
+}
+
+test "cd offers the directories under CDPATH" {
+    var sh = try Shell.initBare(testing.allocator);
+    defer sh.deinit();
+    try sh.setVar("CDPATH", .{ .string = "src" });
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const res = try complete(&sh, arena, "cd interac", 10);
+    try testing.expectEqual(@as(usize, 1), res.items.len);
+    try testing.expectEqualStrings("interactive/", res.items[0]);
+    try testing.expectEqualStrings("src", (try describe(&sh, arena, res))[0]);
 }

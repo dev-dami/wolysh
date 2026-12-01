@@ -26,7 +26,10 @@ The release archive includes the shell, examples, license, and checksum.
 - Run familiar commands, pipes, redirects, and globs.
 - Merge stderr with stdout, feed commands with here-documents, and isolate work in subshells.
 - Write scripts with expressions, `if`, loops, and functions.
-- Use built-in completion, syntax highlighting, history suggestions, and `Ctrl-R`.
+- Use fish- and zsh-style completion: option descriptions from `--help`,
+  fuzzy and substring matching, abbreviated paths (`/u/lo/b`), git, process,
+  man page and package script completion, and inline hints.
+- Use syntax highlighting, history suggestions, and `Ctrl-R`.
 - Get typo suggestions with a Bloom-style prefilter; normal command lookup
   skips fuzzy work.
 - Cache recent misses for fast inline corrections on the next attempt.

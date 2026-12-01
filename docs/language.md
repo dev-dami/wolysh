@@ -151,6 +151,11 @@ current directory; failing that, the newest anywhere. A command whose latest
 run exited non-zero is suggested only when no successful command matches.
 `let suggest = "recent"` always takes the newest match instead.
 
+When no history entry matches, the suggestion is what Tab would insert, if
+that is unambiguous: the rest of a file, directory, command or variable name,
+as fish shows it. Only names that the shell can find without running a
+program are suggested, and a completion function never runs for a hint.
+
 | Key | Action |
 | --- | --- |
 | Up / Down | Move up or down a screen row, keeping the column; browse history from the first or last row |
@@ -158,6 +163,7 @@ run exited non-zero is suggested only when no successful command matches.
 | `Ctrl-R` | Search history (Esc or an arrow key keeps the match for editing) |
 | Tab | Complete commands, paths, and variables; open the completion menu |
 | Right | Accept suggestion or move right |
+| Alt-F / `Ctrl-Right` | Move a word right; at the end of the line, accept the next word of the suggestion |
 | Home / End, `Ctrl-A` / `Ctrl-E` | Start / end of the current line; End and `Ctrl-E` at the end accept the suggestion |
 | `Ctrl-U` / `Ctrl-K` | Kill to the start / end of the current line |
 | Alt-Enter | Insert a new line without running the command |
@@ -195,12 +201,49 @@ parentheses, lined up after the names:
 | Variable (`$HO<Tab>`) | Its value, cut to fit, with control characters shown as `^X` |
 | Directory / symlink / executable file | `directory` / `link` / `executable` (a plain file has none) |
 
+| Option (`ls -<Tab>`) | Its text from the command's `--help` |
+| Subcommand, git ref, process, man page, script | See the table below |
+
 Descriptions use fewer columns, so the menu may need more rows. When the
 terminal is too narrow for them, they are dropped before any name is cut.
-Words from `complete` / `compgen` specs and the other argument completers
-have no descriptions. Only the menu shows them; a single match or a common
-prefix is inserted as before. Command completion also offers reserved words
-such as `while` and `done`, as Bash's does.
+Words from `complete` / `compgen` specs have no descriptions. Only the menu
+shows them; a single match or a common prefix is inserted as before. Command
+completion also offers reserved words such as `while` and `done`, as Bash's
+does.
+
+When no candidate starts with the word, completion tries again: first
+without case, then for names that hold the word anywhere (`cat ocad` finds
+`avocado`), then for names with the letters of the word in order that also
+start with its first letter (`cat aprct` finds `apricot`). The best fuzzy
+matches come first. In command position, typo corrections take the place of
+the fuzzy pass. A `complete` / `compgen` specification is never widened.
+
+A path whose directories do not exist as typed is read as abbreviations, as
+in zsh: `cat /u/lo/b<Tab>` completes in `/usr/local/bin/`, and
+`cd s/int<Tab>` gives `src/interactive/`. Each abbreviated directory matches
+the directories whose names start with it, ignoring case. After `=` in
+`--file=src/ma`, `if=/dev/` or `PREFIX=~/lo`, the value completes as a path.
+
+Commands without a `complete` specification get these completions:
+
+| Command | Completes |
+| --- | --- |
+| Any program, word starting with `-` | Options from its `--help`, with their descriptions, in the order the help lists them |
+| `cd`, `pushd` | Directories, and the directories under each `CDPATH` entry (described by the entry) |
+| `git` | Subcommands with their descriptions, options, remotes, branches / tags / remote branches (described as such); for `git add` and `git restore`, the modified, deleted and untracked files |
+| `make` | Targets of the makefile |
+| `ssh`, `scp`, `sftp`, `rsync` | Hosts from `~/.ssh/config` and `~/.ssh/known_hosts` |
+| `kill` | Your process ids, described by their names; signals after `-` or `-s`; job specs after `%` |
+| `pkill`, `killall`, `pgrep`, `pidof` | The names of your processes |
+| `fg`, `bg`, `wait`, `disown` | Job specs |
+| `unset`, `export`, `declare`, `local`, `readonly`, `let` | Variable names, described by their values |
+| `alias`, `unalias` | Alias names, described by their text |
+| `help` | Builtins, described by their summaries |
+| `which`, `type`, `whereis`, `hash` | Command names |
+| `man` | Page names from `MANPATH`, described by their section; `man 3 <Tab>` keeps section 3 |
+| `npm`, `pnpm`, `yarn`, `bun` | Subcommands, and the `scripts` of the nearest `package.json` for `run` (and in place of a subcommand for all but npm) |
+| `cargo`, `zig` | Subcommands from `cargo --list` / `zig help`, the options of a subcommand, and `zig build` steps |
+| `systemctl` | Subcommands, and units with their descriptions (`--user` is honoured) |
 
 `jobs`, `fg`, `bg`, and `wait` support `%1`, `%+`, and command prefixes.
 Foreground jobs receive the terminal and run in their own process groups.

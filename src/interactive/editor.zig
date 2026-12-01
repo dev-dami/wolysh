@@ -408,6 +408,11 @@ pub const Editor = struct {
     vi: vi.State = .{},
     /// The completion menu an ambiguous Tab opened, drawn below the line.
     menu: ?pager.Menu = null,
+    /// The last completion hint and the line it was worked out for, so a
+    /// redraw of the same line reads no directory again.
+    hint_line: std.ArrayList(u8) = .empty,
+    hint_text: std.ArrayList(u8) = .empty,
+    hint_known: bool = false,
 
     const Snapshot = struct { text: []u8, cursor: usize };
 
@@ -433,6 +438,8 @@ pub const Editor = struct {
         self.clearUndo();
         self.undo_stack.deinit(gpa);
         self.before.deinit(gpa);
+        self.hint_line.deinit(gpa);
+        self.hint_text.deinit(gpa);
         self.vi.deinit(gpa);
         self.closeMenu();
     }
@@ -456,6 +463,7 @@ pub const Editor = struct {
         self.quoted_insert = false;
         self.clearUndo();
         self.vi.reset();
+        self.hint_known = false;
     }
 
     /// Reads one line, with editing when stdin is a terminal. Returns null at
@@ -1558,7 +1566,18 @@ pub const Editor = struct {
         self.cursor = self.wordStartBefore(self.cursor);
     }
 
+    /// At the end of the line, takes the next word of the suggestion
+    /// instead, as fish does.
     fn moveWordRight(self: *Editor) void {
+        if (self.cursor == self.buf.items.len and self.currentCachedCorrection() == null) {
+            if (self.currentSuggestion()) |hint| {
+                var end: usize = 0;
+                while (end < hint.len and !isWordByte(hint[end])) end += 1;
+                while (end < hint.len and isWordByte(hint[end])) end += 1;
+                self.insertSlice(hint[0..end]);
+                return;
+            }
+        }
         self.cursor = self.wordEndAfter(self.cursor);
     }
 
@@ -1825,8 +1844,32 @@ pub const Editor = struct {
         if (self.buf.items.len == 0) return null;
         if (self.hist_index != null) return null;
 
-        const index = self.sh.hist.suggest(self.buf.items, self.sh.cwd, self.sh.config.suggest) orelse return null;
-        return self.sh.hist.get(index)[self.buf.items.len..];
+        if (self.sh.hist.suggest(self.buf.items, self.sh.cwd, self.sh.config.suggest)) |index| {
+            return self.sh.hist.get(index)[self.buf.items.len..];
+        }
+        return self.completionHint();
+    }
+
+    /// What Tab would insert when that is unambiguous, as the hint when
+    /// history has none, as fish shows it.
+    fn completionHint(self: *Editor) ?[]const u8 {
+        // The open menu already shows what Tab offers.
+        if (!self.sh.config.completion or self.menu != null) return null;
+        const gpa = self.sh.gpa;
+        if (self.hint_known and std.mem.eql(u8, self.hint_line.items, self.buf.items)) {
+            return if (self.hint_text.items.len > 0) self.hint_text.items else null;
+        }
+        self.hint_known = false;
+        self.hint_line.clearRetainingCapacity();
+        self.hint_text.clearRetainingCapacity();
+        self.hint_line.appendSlice(gpa, self.buf.items) catch return null;
+
+        var arena_state = std.heap.ArenaAllocator.init(gpa);
+        defer arena_state.deinit();
+        const hint = (complete.suggest(self.sh, arena_state.allocator(), self.buf.items) catch return null) orelse "";
+        self.hint_text.appendSlice(gpa, hint) catch return null;
+        self.hint_known = true;
+        return if (hint.len > 0) self.hint_text.items else null;
     }
 
     fn acceptSuggestionOrMoveRight(self: *Editor) void {
@@ -2254,6 +2297,29 @@ test "autosuggestion comes from history" {
     try testing.expectEqualStrings("eckout main", ed.currentSuggestion().?);
     ed.acceptSuggestionOrMoveRight();
     try testing.expectEqualStrings("git checkout main", ed.buf.items);
+}
+
+test "a completion is the hint when history has none, and Alt-F takes a word of it" {
+    var sh = try Shell.initBare(testing.allocator);
+    defer sh.deinit();
+
+    var ed = Editor.init(&sh, -1, -1);
+    defer ed.deinit();
+
+    ed.setLine("cat src/interactive/edi");
+    try testing.expectEqualStrings("tor.zig", ed.currentSuggestion().?);
+    ed.setLine("cat exa");
+    try testing.expectEqualStrings("mples/", ed.currentSuggestion().?);
+    ed.moveWordRight();
+    try testing.expectEqualStrings("cat examples", ed.buf.items);
+    ed.moveWordRight();
+    try testing.expectEqualStrings("cat examples/", ed.buf.items);
+
+    try sh.hist.add(sh.gpa, "cat src/main.zig");
+    ed.setLine("cat src/m");
+    try testing.expectEqualStrings("ain.zig", ed.currentSuggestion().?);
+    ed.moveWordRight();
+    try testing.expectEqualStrings("cat src/main", ed.buf.items);
 }
 
 test "cached command correction appears inline and Right accepts it" {

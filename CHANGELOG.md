@@ -16,6 +16,24 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
   Descriptions line up after the names and are dropped on a terminal too
   narrow for them. Command completion also offers reserved words such as
   `while`, as Bash does.
+- Completion of options for any program, fish-style: a word that starts with
+  `-` offers the short and long options from the program's `--help`, in the
+  order the help lists them, each with its description.
+- Fallback matching, as fish does it: when no candidate starts with the word,
+  completion tries again without case, then for a substring, then for a fuzzy
+  subsequence, best match first.
+- Abbreviated paths, as zsh expands them: `/u/lo/b<Tab>` completes in
+  `/usr/local/bin/`. After `=` (`--file=`, `if=`, `PREFIX=`) the value
+  completes as a path.
+- Argument completion with descriptions for `kill` (process ids and
+  signals), `pkill` and its relatives, `man`, `unset` / `export` and the
+  other variable builtins, `alias` / `unalias`, `help`, `which` / `type`,
+  `npm` / `pnpm` / `yarn` / `bun` scripts, `cargo`, `zig`, `systemctl`, and
+  `cd` with `CDPATH`. Git subcommands, branches, tags and remote branches
+  are described, and `git add` offers the changed and untracked files.
+- When history has no suggestion, the inline suggestion is the unambiguous
+  completion of the word being typed. At the end of the line, Alt-F and
+  `Ctrl-Right` accept the suggestion one word at a time.
 
 ### Changed
 

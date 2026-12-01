@@ -306,6 +306,14 @@ class MenuTests(unittest.TestCase):
         with open(cmd, "w") as f:
             f.write("#!/bin/sh\n")
         os.chmod(cmd, 0o755)
+        # A command whose --help lists options, as GNU tools print it.
+        helper = os.path.join(cls.bin, "zzhelp")
+        with open(helper, "w") as f:
+            f.write("#!/bin/sh\n"
+                    "echo 'Usage: zzhelp [OPTION]...'\n"
+                    "echo '  -v, --verbose      talk more'\n"
+                    "echo '  -o, --output=FILE  write to FILE'\n")
+        os.chmod(helper, 0o755)
 
     @classmethod
     def tearDownClass(cls):
@@ -542,6 +550,45 @@ class MenuTests(unittest.TestCase):
                           and selected[0].endswith("(directory)"),
                           "the highlight covers the name and its description")
         self.assertScreen(sh, sh.lines()[sh.screen.y] == "$ ls zzdir/", "the line gets the name only")
+
+    def test_options_show_their_help_text(self):
+        # Narrow enough for one column, so the rows are in menu order.
+        sh = self.start(cols=40, config=f"PATH={self.bin}\n")
+        self.open_menu(sh, "zzhelp -")
+        rows = self.menu_rows(sh)
+        self.assertScreen(sh, [r.split()[0] for r in rows] == ["-v", "--verbose", "-o", "--output="],
+                          "short and long options, in the order of the help")
+        self.assertIn("(talk more)", rows[0])
+        self.assertIn("(write to FILE)", self.row_with(sh, "--output="))
+        sh.send(ESC)
+        sh.send(CTRL_C)
+        sh.type("zzhelp --out")
+        sh.send(TAB)
+        self.assertScreen(sh, sh.lines()[sh.screen.y] == "$ zzhelp --output=",
+                          "an option that takes a value gets no space")
+
+    def test_a_word_inside_a_name_matches_when_no_name_starts_with_it(self):
+        sh = self.start(cols=60)
+        sh.type("cat ocad")
+        sh.send(TAB)
+        self.assertScreen(sh, sh.lines()[sh.screen.y] == "$ cat avocado", "a substring completes")
+        sh.send(CTRL_C)
+        sh.type("cat aprct")
+        sh.send(TAB)
+        self.assertScreen(sh, sh.lines()[sh.screen.y] == "$ cat apricot", "a subsequence completes")
+
+    def test_completion_hint_and_word_accept(self):
+        sh = self.start(cols=60, config="let autosuggest = true\n")
+        sh.type("cat avo")
+        self.assertScreen(sh, sh.lines()[sh.screen.y] == "$ cat avocado", "the hint shows the rest of the name")
+        self.assertScreen(sh, sh.screen.x == len("$ cat avo"), "the cursor stays after what was typed")
+        sh.send(CTRL_C)
+        sh.type("cd zzd")
+        self.assertScreen(sh, sh.lines()[sh.screen.y] == "$ cd zzdir/", "a directory hint ends in a slash")
+        sh.send(b"\x1bf")
+        self.assertScreen(sh, sh.screen.x == len("$ cd zzdir"), "Alt-F takes one word of the hint")
+        sh.send(b"\x1bf")
+        self.assertScreen(sh, sh.screen.x == len("$ cd zzdir/"), "and then the next")
 
     def test_narrow_terminal_drops_descriptions(self):
         sh = self.start(cols=16, rows=16)
