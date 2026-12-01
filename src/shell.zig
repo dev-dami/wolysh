@@ -36,6 +36,12 @@ pub const Config = struct {
     /// List the completions below the line as you type, as zsh-autocomplete
     /// does (`let autocomplete = false` turns it off).
     autocomplete: bool = true,
+    /// Run commands PATH lacks from the nearest `node_modules/.bin`
+    /// (`let node_bin = false` turns it off).
+    node_bin: bool = true,
+    /// Follow `.nvmrc` / `.node-version` on entering a directory
+    /// (`let node_switch = false` turns it off).
+    node_switch: bool = true,
     git_prompt: bool = true,
     history_limit: usize = 5000,
 };
@@ -1435,6 +1441,8 @@ pub const Shell = struct {
         if (self.getVar("highlight")) |v| self.config.highlight = v.truthy();
         if (self.getVar("completion")) |v| self.config.completion = v.truthy();
         if (self.getVar("autocomplete")) |v| self.config.autocomplete = v.truthy();
+        if (self.getVar("node_bin")) |v| self.config.node_bin = v.truthy();
+        if (self.getVar("node_switch")) |v| self.config.node_switch = v.truthy();
         if (self.getVar("history_limit")) |v| {
             if (v.asInt()) |n| {
                 if (n > 0) {

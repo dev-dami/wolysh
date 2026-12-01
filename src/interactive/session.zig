@@ -11,6 +11,7 @@ const sys = @import("../sys.zig");
 const proc = @import("../proc.zig");
 const jobs = @import("../jobs.zig");
 const prompt = @import("prompt.zig");
+const node = @import("../node.zig");
 
 const Shell = shellmod.Shell;
 
@@ -90,6 +91,8 @@ fn run(sh: *Shell, hook: Hook, args: []const []const u8) void {
 /// Before each prompt: `precmd`, then `PROMPT_COMMAND`, then the terminal's
 /// directory, title and prompt-start mark.
 pub fn beforePrompt(sh: *Shell) void {
+    // Before the hooks, so they see the PATH of this directory's Node.
+    node.switchVersion(sh);
     run(sh, .precmd, &.{});
     run(sh, .PROMPT_COMMAND, &.{});
     integration = integrationEnabled(sh);

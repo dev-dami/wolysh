@@ -11,6 +11,16 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ### Added
 
+- `wsh update` installs the latest release from GitHub. It checks the
+  archive's SHA-256 and the new binary's version before one rename replaces
+  the old binary, so a failed update changes nothing. `--check` only
+  reports, `--force` reinstalls.
+- Node projects without plugins: an interactive shell runs commands that
+  `PATH` lacks from the nearest `node_modules/.bin` (`vite`, `eslint`), and
+  entering a directory with `.nvmrc` or `.node-version` puts that Node
+  version, as nvm or fnm installed it, first on `PATH`. `let node_bin =
+  false` and `let node_switch = false` turn them off.
+
 - Alt-Enter inserts a new line without running the command.
 - The completion menu describes candidates, fish-style: a builtin's summary,
   `function`, `alias: <text>`, `keyword` and `command` for command names, the

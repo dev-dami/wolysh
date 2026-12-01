@@ -13,6 +13,7 @@ own syntax. It is written in Zig and uses native Linux process and job control.
 **[Get the latest Linux x86_64 release](https://github.com/dev-dami/wolysh/releases/latest)**
 
 The release archive includes the shell, examples, license, and checksum.
+Once installed, `wsh update` fetches and installs the next release.
 
 <p><img src="assets/terminal-script-example.png" alt="wolysh running a script and cargo build" width="100%" /></p>
 
@@ -30,6 +31,9 @@ The release archive includes the shell, examples, license, and checksum.
   fuzzy and substring matching, abbreviated paths (`/u/lo/b`), git, process,
   man page and package script completion, and inline hints.
 - Use syntax highlighting, history suggestions, and `Ctrl-R`.
+- Work in Node projects without `npx` or nvm plugins: `node_modules/.bin`
+  commands run directly, and `.nvmrc` switches Node as you `cd`. Bash setup
+  such as `npm completion`, `nvm.sh` and `venv/bin/activate` runs as it is.
 - Get typo suggestions with a Bloom-style prefilter; normal command lookup
   skips fuzzy work.
 - Cache recent misses for fast inline corrections on the next attempt.
@@ -85,9 +89,9 @@ and examples.
 `wsh run -d --name test -- cargo test` starts a command that outlives the call
 and keeps its output in a log; `run wait`, `run logs --since OFFSET` and
 `run status --json` follow it. `wsh session exec work -- 'cd src'` runs in a
-named shell that keeps its directory, variables and functions. Because `run`
-and `session` are now commands, run a script file with one of those names as
-`wsh ./run`.
+named shell that keeps its directory, variables and functions. Because `run`,
+`session` and `update` are commands, run a script file with one of those
+names as `wsh ./run`.
 
 <details>
 <summary>Build from source</summary>

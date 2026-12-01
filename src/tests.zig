@@ -41,6 +41,8 @@ test {
     _ = @import("builtins/trap.zig");
     _ = @import("quote.zig");
     _ = @import("strict.zig");
+    _ = @import("update.zig");
+    _ = @import("node.zig");
     _ = @import("builtins/shopt.zig");
     _ = @import("executor/redirect.zig");
     _ = @import("executor/procsub.zig");

@@ -15,6 +15,7 @@ const assign = @import("assign.zig");
 const timing = @import("timing.zig");
 const session = @import("../interactive/session.zig");
 const strict = @import("../strict.zig");
+const node = @import("../node.zig");
 
 const Shell = shellmod.Shell;
 
@@ -550,7 +551,10 @@ pub fn launchStage(
 ) Error!proc.Stage {
     // Paths and non-executable matches still go to `execve`, whose error the
     // child reports by name ("Permission denied", "Is a directory", ...).
-    const resolved = try proc.locate(arena, argv[0], sh.pathEnv()) orelse {
+    // An interactive shell also runs a project's `node_modules/.bin`
+    // commands that PATH lacks.
+    const located = try proc.locate(arena, argv[0], sh.pathEnv()) orelse try node.localCommand(sh, arena, argv[0]);
+    const resolved = located orelse {
         const payload = try arena.create(MissingCommandPayload);
         payload.* = .{ .message = try command.commandNotFoundMessage(sh, arena, argv[0]) };
         return .{

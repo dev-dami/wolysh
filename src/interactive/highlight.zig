@@ -184,7 +184,7 @@ fn resolves(sh: *Shell, name: []const u8) bool {
 
     var arena_state = std.heap.ArenaAllocator.init(sh.gpa);
     defer arena_state.deinit();
-    const resolved = proc.resolve(arena_state.allocator(), name, sh.pathEnv()) catch return false;
+    const resolved = @import("../node.zig").resolve(sh, arena_state.allocator(), name) catch return false;
     return resolved != null;
 }
 

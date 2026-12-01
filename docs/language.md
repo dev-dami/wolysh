@@ -290,6 +290,50 @@ Builtins include `cd`, `pwd`, `echo`, `print`, `printf`, `exit`, `export`,
 `echo` accepts bundled flags such as `-ne` and interprets escapes; other
 commands resolve through `PATH`.
 
+## Node projects and tools written for Bash
+
+An interactive shell runs a command that `PATH` does not have from the
+nearest `node_modules/.bin` at or above the current directory, as `npx`
+would find it: `vite`, `eslint` or `tsc` run without `npx`, are highlighted
+as commands and complete in command position (described as
+`node_modules/.bin`). `PATH` always wins, so a project cannot replace `ls`
+or `git`. Scripts resolve commands as Bash does and never look there.
+`let node_bin = false` turns it off.
+
+Entering a directory with an `.nvmrc` or `.node-version` (in it or above
+it) puts the bin directory of that Node version first on `PATH`, using the
+versions nvm (`$NVM_DIR`, default `~/.nvm`) or fnm (`$FNM_DIR`,
+`~/.local/share/fnm`, `~/.fnm`) installed. No nvm code runs, so it costs a
+few file checks. The file may name `20`, `v20.11`, `20.11.0`, `node` or an
+nvm alias such as `lts/iron`. wsh says `wsh: node v20.11.1 (.nvmrc)` when it
+switches and names a version that is not installed once. Leaving the
+project takes the entry off `PATH` again. `let node_switch = false` turns it
+off.
+
+Setup that other shells need a plugin or a port for runs as it is, because
+wsh runs Bash code:
+
+| Tool | Setup |
+| --- | --- |
+| npm, pnpm, yarn completion | `eval "$(npm completion)"`: npm's own Bash completion answers Tab |
+| nvm | `source "$NVM_DIR/nvm.sh"`: the real `nvm` function, no `nvm.fish` or `bass` |
+| Python virtual environments | `source venv/bin/activate` and `deactivate`, no `activate.fish` |
+| Rust, Go, SDK environment files | `source ~/.cargo/env` and similar `env` files |
+| `.env` files | `set -a; . ./.env; set +a` or `export $(grep -v '^#' .env \| xargs)` |
+| Prompt tools | `eval "$(starship init bash)"`: its `PROMPT_COMMAND` hook runs |
+
+## Updating
+
+`wsh update` replaces the running `wsh` with the latest release from
+GitHub. It needs curl or wget and tar. It checks the archive against its
+SHA-256 file, runs the new binary to check that it reports the release
+version, and only then renames it over the old one, so a failed update
+changes nothing. `wsh update --check` only reports the installed and the
+latest version, and `--force` installs the latest release even when it is
+not newer. A binary in a directory you cannot write needs
+`sudo wsh update`. Releases are built for Linux x86_64 only. Because
+`update` is a command, run a script named `update` as `wsh ./update`.
+
 ## Parallel tasks and syntax checks
 
 ```text

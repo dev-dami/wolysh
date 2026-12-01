@@ -31,6 +31,7 @@ const set_builtin = @import("../builtins/set.zig");
 const shopt_builtin = @import("../builtins/shopt.zig");
 const type_builtin = @import("../builtins/describe.zig");
 const fuzzy = @import("../fuzzy.zig");
+const node = @import("../node.zig");
 
 const Shell = shellmod.Shell;
 const Allocator = std.mem.Allocator;
@@ -726,6 +727,18 @@ fn commandNames(sh: *Shell, arena: Allocator, prefix: []const u8, out: *std.Arra
             try out.append(arena, name);
         }
     }
+
+    // The project's own commands, which an interactive shell runs too.
+    if (!node.enabled(sh)) return;
+    const bin = try node.binDir(arena, sh.cwd) orelse return;
+    var handle = fs.openDir(try arena.dupeZ(u8, bin)) orelse return;
+    defer handle.close();
+    while (handle.next()) |entry| {
+        if (!wordMatches(entry.name, prefix) or seen.contains(entry.name)) continue;
+        const name = try arena.dupe(u8, entry.name);
+        try seen.put(name, {});
+        try out.append(arena, name);
+    }
 }
 
 fn completeCommands(sh: *Shell, arena: Allocator, prefix: []const u8, items: *std.ArrayList([]const u8)) !void {
@@ -801,7 +814,9 @@ fn describeCommand(sh: *Shell, arena: Allocator, item: []const u8) Allocator.Err
     // does not have.
     const plain = try dequote(arena, name);
     const z = try arena.dupeZ(u8, plain);
-    if (fs.linkMode(z) == null or onPath(sh, plain)) return "command";
+    if (onPath(sh, plain)) return "command";
+    if (try node.localCommand(sh, arena, plain) != null) return "node_modules/.bin";
+    if (fs.linkMode(z) == null) return "command";
     return describePath(sh, arena, item);
 }
 
@@ -1424,7 +1439,7 @@ fn isExternal(sh: *Shell, name: []const u8) bool {
     if (builtins.isBuiltin(name) or sh.getFunc(name) != null or sh.getAlias(name) != null) return false;
     var arena_state = std.heap.ArenaAllocator.init(sh.gpa);
     defer arena_state.deinit();
-    const resolved = proc.resolve(arena_state.allocator(), name, sh.pathEnv()) catch return false;
+    const resolved = node.resolve(sh, arena_state.allocator(), name) catch return false;
     return resolved != null;
 }
 
