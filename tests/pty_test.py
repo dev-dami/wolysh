@@ -225,7 +225,9 @@ def main():
     s.send(b"\x1b[C")
     s.drain()
     plain = strip_ansi(s.buf)
-    check("Right accepts the cached command fix", plain.rstrip().endswith(b"git"), repr(plain[-200:]))
+    # The live completion list may follow the line; the line itself is "git".
+    accepted = plain.rsplit(b"\xe2\x9d\xaf", 1)[-1].split(b"\r")[0].strip()
+    check("Right accepts the cached command fix", accepted == b"git", repr(plain[-200:]))
     s.send(b"\x15")
     s.drain(0.2)
 

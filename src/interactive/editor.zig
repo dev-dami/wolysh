@@ -408,6 +408,15 @@ pub const Editor = struct {
     vi: vi.State = .{},
     /// The completion menu an ambiguous Tab opened, drawn below the line.
     menu: ?pager.Menu = null,
+    /// The menu is the live list typing keeps up to date (zsh-autocomplete)
+    /// rather than one Tab opened: keys go to the line, and Tab or Down
+    /// starts a selection in it.
+    menu_live: bool = false,
+    /// Esc hid the live list; the next edit brings it back.
+    live_hidden: bool = false,
+    /// Esc put the typed word back from a menu: the edit that makes is not
+    /// one that should list the candidates again.
+    live_skip: bool = false,
     /// The last completion hint and the line it was worked out for, so a
     /// redraw of the same line reads no directory again.
     hint_line: std.ArrayList(u8) = .empty,
@@ -677,6 +686,7 @@ pub const Editor = struct {
             self.handleInsertKey(key);
 
         self.recordUndo(before_cursor);
+        self.refreshLive(!std.mem.eql(u8, self.before.items, self.buf.items));
         // Any other move or an edit ends the run of vertical moves.
         if (self.this_command == .vertical) {
             self.goal_at = self.cursor;
@@ -1929,13 +1939,118 @@ pub const Editor = struct {
         }
         self.menu = pager.Menu.init(self.sh.gpa, result.items, self.buf.items, result.start, self.cursor) catch return;
         // Descriptions are only worked out (and stat'ed) for a menu.
-        const descriptions = complete.describe(self.sh, arena, result) catch &.{};
-        self.menu.?.describe(descriptions) catch {};
+        self.decorateMenu(arena, result);
     }
 
     fn closeMenu(self: *Editor) void {
         if (self.menu) |*menu| menu.deinit();
         self.menu = null;
+        self.menu_live = false;
+    }
+
+    /// Most rows the live list takes, so it never pushes the screen around
+    /// as much as a menu Tab opened.
+    const live_rows = 8;
+    /// Most candidates the live list copies; the rest only count in its
+    /// "…and N more" row.
+    const live_items = 400;
+
+    /// After an edit, lists the candidates for the word at the end of the
+    /// line below it, as zsh-autocomplete does. Only cheap sources take
+    /// part (see `complete.live`); a single candidate that the inline hint
+    /// already shows gets no list.
+    fn refreshLive(self: *Editor, changed: bool) void {
+        if (self.menu != null and !self.menu_live) return;
+        if (self.live_skip) {
+            self.live_skip = false;
+            self.live_hidden = true;
+            return;
+        }
+        if (changed) self.live_hidden = false;
+        // A move that leaves the end of the line drops the list; other keys
+        // that change nothing keep it.
+        if (!changed and (self.menu == null or self.cursor == self.buf.items.len)) return;
+        self.closeMenu();
+        if (!self.wantsLive()) return;
+
+        var arena_state = std.heap.ArenaAllocator.init(self.sh.gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        var result = complete.live(self.sh, arena, self.buf.items) catch return;
+        if (result.items.len == 0) return;
+        const typed = self.buf.items[result.start..];
+        if (result.items.len == 1 and std.mem.startsWith(u8, result.items[0], typed)) return;
+        const total = result.items.len;
+        if (total > live_items) {
+            result.items = result.items[0..live_items];
+            if (result.descriptions.len > live_items) result.descriptions = result.descriptions[0..live_items];
+        }
+        self.menu = pager.Menu.init(self.sh.gpa, result.items, self.buf.items, result.start, self.cursor) catch return;
+        self.menu_live = true;
+        self.menu.?.hidden = total - result.items.len;
+        self.decorateMenu(arena, result);
+    }
+
+    fn wantsLive(self: *Editor) bool {
+        const config = self.sh.config;
+        if (!config.autocomplete or !config.completion or self.live_hidden) return false;
+        if (self.cursor != self.buf.items.len or self.buf.items.len == 0 or self.hist_index != null) return false;
+        if (std.mem.indexOfScalar(u8, self.buf.items, '\n') != null) return false;
+        if (self.sh.options.vi and self.vi.mode == .normal) return false;
+        return self.height >= menu_screen_min;
+    }
+
+    /// Descriptions and file colours for a menu just opened on `result`.
+    fn decorateMenu(self: *Editor, arena: std.mem.Allocator, result: complete.Result) void {
+        const menu = &(self.menu orelse return);
+        const descriptions = complete.describe(self.sh, arena, result) catch &.{};
+        menu.describe(descriptions) catch {};
+        if (highlight.colorEnabled(self.sh) and self.sh.config.highlight) {
+            const styles = complete.styles(self.sh, arena, result) catch &.{};
+            menu.style(styles) catch {};
+        }
+    }
+
+    /// A key while the live list shows. Tab completes as usual and then
+    /// selects the first candidate when that opens a menu; Down and
+    /// Shift-Tab start a selection at the first or last candidate; Esc hides
+    /// the list. Every other key goes to the line, which refreshes the list.
+    fn handleLiveKey(self: *Editor, key: Key) bool {
+        switch (key) {
+            .byte => |b| switch (b) {
+                '\t' => {
+                    self.closeMenu();
+                    self.handleTab();
+                    if (self.menu) |*menu| {
+                        menu.selected = 0;
+                        self.replaceRange(menu.start, menu.end, menu.items[0].text);
+                        menu.end = self.cursor;
+                    }
+                    return true;
+                },
+                // Edits and plain characters redraw the line anyway.
+                0x7f, 8, 23, 21, 11 => {},
+                else => if (b < 0x20) return self.dismissMenu(),
+            },
+            .down, .back_tab => {
+                const menu = &(self.menu.?);
+                self.menu_live = false;
+                const index: usize = if (key == .down) 0 else menu.items.len - 1;
+                menu.selected = index;
+                self.replaceRange(menu.start, menu.end, menu.items[index].text);
+                menu.end = self.cursor;
+                return true;
+            },
+            .escape => if (!self.sh.options.vi) {
+                self.closeMenu();
+                self.live_hidden = true;
+                return true;
+            },
+            .utf8, .left, .right, .home, .end, .delete, .word_left, .word_right, .resize => {},
+            else => return self.dismissMenu(),
+        }
+        self.closeMenu();
+        return false;
     }
 
     /// Rows the open menu needs to list every item on the current width,
@@ -1949,7 +2064,8 @@ pub const Editor = struct {
     /// returns how many it wrote.
     fn writeMenuRows(self: *Editor, command_rows: usize) usize {
         const menu = &(self.menu orelse return 0);
-        return pager.draw(&self.frame.writer, menu, self.width, pager.maxRows(self.height, command_rows));
+        const limit = pager.maxRows(self.height, command_rows);
+        return pager.draw(&self.frame.writer, menu, self.width, if (self.menu_live) @min(limit, live_rows) else limit);
     }
 
     /// A key while the menu is open. Tab, Shift-Tab and the arrows move the
@@ -1958,6 +2074,7 @@ pub const Editor = struct {
     /// closes the menu, erases it, and returns false so the key then does
     /// what it normally does.
     fn handleMenuKey(self: *Editor, key: Key) bool {
+        if (self.menu_live) return self.handleLiveKey(key);
         const menu = &(self.menu.?);
         const rows: isize = @intCast(@max(menu.rows, 1));
         const step: isize = switch (key) {
@@ -1990,6 +2107,7 @@ pub const Editor = struct {
         const menu = &(self.menu.?);
         self.replaceRange(menu.start, menu.end, menu.original);
         self.closeMenu();
+        self.live_skip = true;
         return true;
     }
 

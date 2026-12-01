@@ -31,6 +31,18 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
   `npm` / `pnpm` / `yarn` / `bun` scripts, `cargo`, `zig`, `systemctl`, and
   `cd` with `CDPATH`. Git subcommands, branches, tags and remote branches
   are described, and `git add` offers the changed and untracked files.
+- A live completion list, as zsh-autocomplete shows it: the candidates for
+  the word being typed are listed below the line as you type, and Tab or
+  Down selects one. `let autocomplete = false` turns it off.
+- Subcommands of any program that lists them in its `--help` (`docker`,
+  `docker container`, `go`, `pip`, `rustup`, `apt`, ...), with their
+  descriptions, and the options of a subcommand from its own help.
+- The value of an option completes as the help names it: directories after
+  `tar -C`, users after `--user`, and so on. `sudo -u` offers users and the
+  command after `sudo` and its options completes as a command. `su`, `chown`
+  (`user:group`), `chgrp` and the user tools complete users and groups.
+- Options already on the line are not offered again, and file names in the
+  menu are coloured from `LS_COLORS`.
 - When history has no suggestion, the inline suggestion is the unambiguous
   completion of the word being typed. At the end of the line, Alt-F and
   `Ctrl-Right` accept the suggestion one word at a time.

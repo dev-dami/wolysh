@@ -24,6 +24,8 @@ pub const Item = struct {
     text: []const u8,
     label: []const u8,
     description: []const u8 = "",
+    /// SGR parameters for the label (`01;34`), as `ls` colours the name.
+    style: []const u8 = "",
 };
 
 /// Space between columns, and between a label and its description.
@@ -52,6 +54,8 @@ pub const Menu = struct {
     scroll: usize = 0,
     /// Item rows in the last layout, for Left / Right.
     rows: usize = 1,
+    /// Candidates left out of `items` that the "…and N more" row counts.
+    hidden: usize = 0,
 
     /// Copies `words` (completion results replacing `line[start..end]`)
     /// into a menu that owns them.
@@ -82,6 +86,15 @@ pub const Menu = struct {
         const n = @min(self.items.len, descriptions.len);
         for (self.items[0..n], descriptions[0..n]) |*item, description| {
             item.description = try a.dupe(u8, description);
+        }
+    }
+
+    /// Copies label `styles` (parallel to the items, as `describe`).
+    pub fn style(self: *Menu, styles: []const []const u8) Allocator.Error!void {
+        const a = self.arena.allocator();
+        const n = @min(self.items.len, styles.len);
+        for (self.items[0..n], styles[0..n]) |*item, text| {
+            item.style = try a.dupe(u8, text);
         }
     }
 
@@ -340,10 +353,10 @@ pub fn draw(writer: *std.Io.Writer, menu: *Menu, width: usize, limit: usize) usi
             drawCell(writer, item, label_width, lay.widths[column], menu.selected == index, last);
         }
     }
-    if (win.more) {
+    if (win.more or menu.hidden > 0) {
         writer.writeAll("\r\n") catch return written;
         written += 1;
-        const hidden = menu.items.len - visibleCount(lay, win, menu.items.len);
+        const hidden = menu.items.len - visibleCount(lay, win, menu.items.len) + menu.hidden;
         var text_buf: [64]u8 = undefined;
         const text = std.fmt.bufPrint(&text_buf, ellipsis ++ "and {d} more", .{hidden}) catch "";
         const shown = fit(text, avail);
@@ -369,12 +382,16 @@ fn drawCell(writer: *std.Io.Writer, item: Item, label_width: usize, column_width
     var used: usize = 0;
     const label = fit(item.label, label_width);
     if (selected) writer.writeAll(reverse) catch {};
+    const styled = item.style.len > 0;
+    if (styled) writer.print("\x1b[{s}m", .{item.style}) catch {};
     writer.writeAll(item.label[0..label.len]) catch {};
     used += label.width;
     if (label.cut) {
         writer.writeAll(ellipsis) catch {};
         used += 1;
     }
+    // Back to plain text, or to plain reverse video for the selection.
+    if (styled) writer.writeAll(if (selected) reset ++ reverse else reset) catch {};
     // The description gets what is left, if that holds at least a character.
     var described = false;
     if (!label.cut and item.description.len > 0 and column_width >= label_width + gap + 3) {
@@ -564,6 +581,16 @@ test "a narrow screen drops descriptions before cutting names" {
     // useful part of a description.
     _ = draw(&out.writer, &menu, 10, 4);
     try testing.expectEqualStrings("\r\nab  cd", out.written());
+}
+
+test "a styled label is coloured and the colour ends with it" {
+    var menu = try Menu.init(testing.allocator, &.{ "dir/", "file" }, "", 0, 0);
+    defer menu.deinit();
+    try menu.style(&.{ "01;34", "" });
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    _ = draw(&out.writer, &menu, 20, 4);
+    try testing.expectEqualStrings("\r\n\x1b[01;34mdir/\x1b[0m  file", out.written());
 }
 
 test "describe copies the descriptions and tolerates a short list" {

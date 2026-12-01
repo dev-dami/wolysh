@@ -213,7 +213,8 @@ class Wsh:
         os.makedirs(os.path.join(env["XDG_CONFIG_HOME"], "wsh"))
         os.makedirs(os.path.join(env["XDG_DATA_HOME"], "wsh"))
         with open(os.path.join(env["XDG_CONFIG_HOME"], "wsh", "config"), "w") as f:
-            f.write("PS1='$ '\nlet highlight = false\nlet autosuggest = false\n" + config)
+            f.write("PS1='$ '\nlet highlight = false\nlet autosuggest = false\n"
+                    "let autocomplete = false\n" + config)
         self.screen = Screen(cols, rows)
         self.pid, self.fd = pty.fork()
         if self.pid == 0:
@@ -589,6 +590,44 @@ class MenuTests(unittest.TestCase):
         self.assertScreen(sh, sh.screen.x == len("$ cd zzdir"), "Alt-F takes one word of the hint")
         sh.send(b"\x1bf")
         self.assertScreen(sh, sh.screen.x == len("$ cd zzdir/"), "and then the next")
+
+    def test_live_list_follows_typing(self):
+        sh = self.start(config="let autocomplete = true\n")
+        sh.type("cat a")
+        self.assertScreen(sh, sh.lines()[sh.screen.y] == "$ cat a", "the line is as typed")
+        rows = " ".join(self.menu_rows(sh))
+        for name in ("apple", "apricot", "avocado"):
+            self.assertScreen(sh, name in rows, f"{name} is listed without Tab")
+        self.assertScreen(sh, sh.screen.reversed_text() == [], "nothing is selected")
+        sh.type("p")
+        rows = " ".join(self.menu_rows(sh))
+        self.assertScreen(sh, "apple" in rows and "avocado" not in rows, "the list narrows as you type")
+        sh.send(BS)
+        self.assertScreen(sh, "avocado" in " ".join(self.menu_rows(sh)), "and widens again")
+        sh.send(TAB)
+        self.assertScreen(sh, sh.lines()[sh.screen.y] == "$ cat apple", "Tab takes the first candidate")
+        self.assertScreen(sh, sh.screen.reversed_text() == ["apple"], "and selects it")
+        sh.send(TAB)
+        self.assertScreen(sh, sh.screen.reversed_text() == ["apricot"], "Tab moves on")
+        sh.send(ESC)
+        self.assertScreen(sh, sh.lines()[sh.screen.y] == "$ cat a", "Esc puts the word back")
+        self.assertScreen(sh, self.menu_rows(sh) == [], "and hides the list")
+        sh.type("v")
+        self.assertScreen(sh, sh.lines()[sh.screen.y] == "$ cat av", "typing goes on")
+
+    def test_live_list_down_selects_and_enter_leaves_nothing(self):
+        sh = self.start(config="let autocomplete = true\n")
+        sh.type("cat a")
+        sh.send(DOWN)
+        self.assertScreen(sh, sh.lines()[sh.screen.y] == "$ cat apple", "Down selects the first candidate")
+        sh.send(ENTER)
+        self.assertScreen(sh, self.menu_rows(sh) == [], "Enter keeps it and closes the list")
+        sh.send(CTRL_C)
+        sh.type("echo zz")
+        self.assertScreen(sh, "zzdir/" in " ".join(self.menu_rows(sh)), "the list shows")
+        sh.send(ENTER)
+        screen = "\n".join(sh.lines())
+        self.assertScreen(sh, "zzdir" not in screen, "running the line leaves no list behind")
 
     def test_narrow_terminal_drops_descriptions(self):
         sh = self.start(cols=16, rows=16)

@@ -183,6 +183,21 @@ ends with an "…and N more" row when the list is longer. While it is open:
 | Esc / `Ctrl-G` | Close the menu and put back the word you typed |
 | Any other key | Close the menu, then act as usual |
 
+As you type, the candidates for the word at the end of the line are listed
+below it without Tab, as zsh-autocomplete does, in at most eight rows. The
+list narrows and widens with each key. It uses only what the shell can find
+without running a program (files, commands, variables, options and
+subcommands read earlier), and it is not shown when the inline suggestion
+already shows the only candidate. `let autocomplete = false` turns it off.
+While it shows:
+
+| Key | Action |
+| --- | --- |
+| Tab | Complete as usual; when that opens the menu, select the first candidate |
+| Down / Shift-Tab | Select the first / last candidate |
+| Esc | Hide the list until the next edit |
+| Any other key | Edit the line as usual; the list follows |
+
 The selected candidate replaces the word in the line as you move. Enter with
 nothing selected closes the menu and runs the line. The menu is redrawn in
 place and erased when it closes, so it never stays in the scrollback. When the
@@ -204,6 +219,10 @@ parentheses, lined up after the names:
 | Option (`ls -<Tab>`) | Its text from the command's `--help` |
 | Subcommand, git ref, process, man page, script | See the table below |
 
+With colours on, file names in the menu are coloured as `ls` colours them,
+from `LS_COLORS` (directories, links and executables have the GNU colours
+when it is not set).
+
 Descriptions use fewer columns, so the menu may need more rows. When the
 terminal is too narrow for them, they are dropped before any name is cut.
 Words from `complete` / `compgen` specs have no descriptions. Only the menu
@@ -224,11 +243,20 @@ in zsh: `cat /u/lo/b<Tab>` completes in `/usr/local/bin/`, and
 the directories whose names start with it, ignoring case. After `=` in
 `--file=src/ma`, `if=/dev/` or `PREFIX=~/lo`, the value completes as a path.
 
-Commands without a `complete` specification get these completions:
+Commands without a `complete` specification get these completions. Only a
+program installed in a system directory (`/usr`, `/bin`, `/opt`, ...) or a
+compiled program runs with `--help` for a plain Tab; a script of your own
+runs only when you complete a word that starts with `-`. Help output is read
+once per session.
 
 | Command | Completes |
 | --- | --- |
-| Any program, word starting with `-` | Options from its `--help`, with their descriptions, in the order the help lists them |
+| Any program, word starting with `-` | Options from its `--help` (or the subcommand's), with their descriptions, in the order the help lists them; options already on the line are left out |
+| Any program, first or second argument | Subcommands its `--help` lists under a heading such as "Commands:" (`docker`, `docker container`, `go`, `pip`, `rustup`, `apt`, ...), with their descriptions |
+| Any program, after an option that takes a value | What the help names the value: directories for `DIR`, users for `USER`, groups for `GROUP`, hosts for `HOST`, signals for `SIGNAL`, else paths (`tar -C <Tab>`) |
+| `sudo -u`, `sudo -g`, `env -u` | Users, groups, variable names; the command after the prefix and its options completes as a command |
+| `su`, `passwd`, `id`, `groups`, `usermod`, `userdel` | User names |
+| `chown`, `chgrp` | Users, and groups after `user:`; groups for `chgrp` |
 | `cd`, `pushd` | Directories, and the directories under each `CDPATH` entry (described by the entry) |
 | `git` | Subcommands with their descriptions, options, remotes, branches / tags / remote branches (described as such); for `git add` and `git restore`, the modified, deleted and untracked files |
 | `make` | Targets of the makefile |

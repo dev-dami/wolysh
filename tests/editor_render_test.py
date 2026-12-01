@@ -246,7 +246,9 @@ class Term:
         for sub in ("config", "data"):
             os.makedirs(os.path.join(self.tmp.name, sub, "wsh"))
         with open(os.path.join(self.tmp.name, "config", "wsh", "config"), "w") as f:
-            f.write("PS1='$ '\n" + config)
+            # The live completion list has tests of its own in
+            # editor_menu_test.py; here it would only add rows.
+            f.write("PS1='$ '\nlet autocomplete = false\n" + config)
         if history is not None:
             with open(os.path.join(self.tmp.name, "data", "wsh", "history"), "w") as f:
                 f.write("#wsh-history v2\n")

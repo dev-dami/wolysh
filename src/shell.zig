@@ -33,6 +33,9 @@ pub const Config = struct {
     suggest: history.Rank = .context,
     highlight: bool = true,
     completion: bool = true,
+    /// List the completions below the line as you type, as zsh-autocomplete
+    /// does (`let autocomplete = false` turns it off).
+    autocomplete: bool = true,
     git_prompt: bool = true,
     history_limit: usize = 5000,
 };
@@ -1431,6 +1434,7 @@ pub const Shell = struct {
         }
         if (self.getVar("highlight")) |v| self.config.highlight = v.truthy();
         if (self.getVar("completion")) |v| self.config.completion = v.truthy();
+        if (self.getVar("autocomplete")) |v| self.config.autocomplete = v.truthy();
         if (self.getVar("history_limit")) |v| {
             if (v.asInt()) |n| {
                 if (n > 0) {
