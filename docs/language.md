@@ -369,9 +369,57 @@ Builtins include `cd`, `pwd`, `echo`, `print`, `printf`, `exit`, `export`,
 `unset`, `alias`, `unalias`, `abbr`, `jobs`, `fg`, `bg`, `wait`, `parallel`, `out`, `history`, `read`,
 `test`, `source`, `eval`, `shift`, `type`, `command`, `builtin`, `local`,
 `readonly`, `trap`, `umask`, `kill`, `exec`, `pushd`, `popd`, `dirs`, `fc`,
-`enable`, `bind`, `caller`, `compopt`, `suspend`, and `:`.
+`enable`, `bind`, `caller`, `compopt`, `suspend`, `workspace`, and `:`.
 `echo` accepts bundled flags such as `-ne` and interprets escapes; other
 commands resolve through `PATH`.
+
+## Workspace awareness
+
+The shell reads the project around the current directory once and remembers
+it, so completion can offer what that project actually contains:
+
+```text
+zig build <Tab>                 the steps `zig build -l` lists, described
+docker compose up <Tab>         the services of the compose file
+docker-compose logs <Tab>       the same, for the hyphenated command
+cargo run -p <Tab>              the `[workspace] members` of Cargo.toml
+cargo build --bin <Tab>         the `[[bin]]` names of Cargo.toml
+```
+
+Detection walks up from the current directory to the nearest one holding a
+marker — `package.json`, `Cargo.toml`, `build.zig`, `compose.yaml` (or
+`compose.yml`, `docker-compose.yml`), `Makefile`, `pyproject.toml`,
+`requirements.txt`, `.venv`, `venv` or `.git` — and stays cached until a
+marker's mtime changes. `zig build -l` is the one answer that costs a
+process, so it runs on the first completion that needs it and never on the
+prompt path. A Node project's `package.json` scripts, a Makefile's targets
+and a compose file's services come from reading the file, not from running
+it.
+
+`workspace` prints the same answer as one block:
+
+```text
+$ workspace
+root: /home/dami/shop
+  git: main
+  node: shop
+  scripts: dev test
+  cargo: shop-cli
+  members: crates/core crates/cli
+  bins: shop
+  zig steps: install test
+  make: all clean
+  compose: web db
+  python: pyproject.toml
+  venv: /home/dami/shop/.venv
+```
+
+Python virtualenvs work as they do in a shell that has run
+`source .venv/bin/activate`, without running it: an interactive shell that
+sets `let python_venv = true` puts the nearest `.venv/bin` or `venv/bin` at
+or above the current directory first on `PATH`, sets `VIRTUAL_ENV`, and puts
+back what was there before when you leave. It is off by default, and scripts
+resolve commands as Bash does, so a script never sees it.
 
 ## Node projects and tools written for Bash
 

@@ -13,6 +13,7 @@ const jobs = @import("../jobs.zig");
 const prompt = @import("prompt.zig");
 const node = @import("../node.zig");
 const universal = @import("../universal.zig");
+const workspace = @import("../workspace.zig");
 
 const Shell = shellmod.Shell;
 
@@ -94,8 +95,10 @@ fn run(sh: *Shell, hook: Hook, args: []const []const u8) void {
 pub fn beforePrompt(sh: *Shell) void {
     // One stat; picks up universal variables another terminal has set.
     universal.refresh(sh);
-    // Before the hooks, so they see the PATH of this directory's Node.
+    // Before the hooks, so they see the PATH of this directory's Node and
+    // its virtualenv.
     node.switchVersion(sh);
+    workspace.switchVenv(sh);
     run(sh, .precmd, &.{});
     run(sh, .PROMPT_COMMAND, &.{});
     integration = integrationEnabled(sh);

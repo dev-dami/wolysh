@@ -13,7 +13,7 @@ SHELL = ROOT / "zig-out" / "bin" / "wsh"
 
 SETTINGS = [
     "prompt", "git_prompt", "autosuggest", "suggest", "highlight",
-    "completion", "autocomplete", "autocomplete_rows", "node_bin", "node_switch", "history_limit",
+    "completion", "autocomplete", "autocomplete_rows", "node_bin", "node_switch", "python_venv", "history_limit",
 ]
 
 

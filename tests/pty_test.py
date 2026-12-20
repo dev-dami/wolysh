@@ -450,6 +450,49 @@ def main():
         out = strip_ansi(s.buf)
         check(f"Alt-Right accepts one word of the suggestion ({n})",
               b"\r\nzzalpha\r\n" in out, repr(out[-160:]))
+    # 11b. `let python_venv = true` enters a project's virtualenv on the way
+    # in and leaves it on the way out, as node_switch does for `.nvmrc`.
+    venv_root = os.path.join(s.data_home.name, "pyproj")
+    os.makedirs(os.path.join(venv_root, ".venv", "bin"))
+    with open(os.path.join(venv_root, ".venv", "bin", "activate"), "w") as handle:
+        handle.write("# a virtualenv\n")
+    marker = os.path.join(venv_root, ".venv", "bin", "venvpython")
+    with open(marker, "w") as handle:
+        handle.write("#!/bin/sh\necho venv-python\n")
+    os.chmod(marker, 0o755)
+
+    s.clear()
+    s.send("let python_venv = true\r")
+    s.read_until(b"\xe2\x9d\xaf")
+    s.clear()
+    s.send(f"cd {venv_root}\r")
+    check("entering a project announces its virtualenv", s.read_until(b"wsh: venv .venv"))
+    s.clear()
+    s.send("echo VENV=$VIRTUAL_ENV\r")
+    check("VIRTUAL_ENV names the project's virtualenv",
+          s.read_until(("VENV=" + venv_root + "/.venv").encode()))
+    s.clear()
+    s.send("echo WHICH=$(command -v venvpython)\r")
+    check("the virtualenv's bin comes first on PATH",
+          s.read_until(("WHICH=" + venv_root + "/.venv/bin/venvpython").encode()))
+
+    s.clear()
+    s.send("cd /tmp\r")
+    s.read_until(b"\xe2\x9d\xaf")
+    # Outside the project again, `env` is what the shell would give a child:
+    # no VIRTUAL_ENV and no virtualenv on PATH. The typed lines avoid `$`, so
+    # the live completion list cannot add either name to the buffer.
+    s.clear()
+    s.send("env | grep VIRTUAL_ENV; echo ENVDONE\r")
+    s.read_until(b"ENVDONE")
+    unset = strip_ansi(s.buf).replace(b"\r", b"")
+    check("leaving the project clears VIRTUAL_ENV", b"VIRTUAL_ENV=" not in unset, repr(unset[-200:]))
+
+    s.clear()
+    s.send("command -v venvpython; echo PATHDONE\r")
+    s.read_until(b"PATHDONE")
+    path = strip_ansi(s.buf).replace(b"\r", b"")
+    check("leaving the project takes its bin off PATH", b"venv/bin" not in path, repr(path[-200:]))
 
     # 12. exit
     s.clear()

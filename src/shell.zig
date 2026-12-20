@@ -50,6 +50,10 @@ pub const Config = struct {
     /// Follow `.nvmrc` / `.node-version` on entering a directory
     /// (`let node_switch = false` turns it off).
     node_switch: bool = true,
+    /// Enter a project's Python virtualenv on arriving in it and leave it on
+    /// the way out, as `source .venv/bin/activate` would
+    /// (`let python_venv = true` turns it on).
+    python_venv: bool = false,
     git_prompt: bool = true,
     history_limit: usize = 5000,
 };
@@ -1517,6 +1521,7 @@ pub const Shell = struct {
             },
             .node_bin => self.config.node_bin = v.truthy(),
             .node_switch => self.config.node_switch = v.truthy(),
+            .python_venv => self.config.python_venv = v.truthy(),
             .history_limit => {
                 if (v.asInt()) |n| {
                     if (n > 0) {

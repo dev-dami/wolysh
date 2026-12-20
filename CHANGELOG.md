@@ -50,6 +50,23 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
   like fish's `fish_add_path`. `path add` skips directories already on PATH
   and, without `--session`, keeps them in the universal variable
   `wsh_user_paths`, which every interactive shell puts on PATH at startup.
+- Workspace awareness: the shell reads the project around the current
+  directory and remembers it, and completion offers what that project holds:
+  `zig build <Tab>` lists the steps from `zig build -l` with their
+  descriptions, `docker compose up|run|logs|exec|restart|stop <Tab>` (and
+  `docker-compose`) the services of the compose file, and `cargo run -p
+  <Tab>` / `cargo build --bin <Tab>` the workspace members and binaries.
+  Detection walks up to the nearest root holding `package.json`,
+  `Cargo.toml`, `build.zig`, a compose file, a Makefile, `pyproject.toml`,
+  `requirements.txt`, a virtualenv or `.git`, and re-reads a marker only
+  when its mtime changes, so the prompt path stays cheap.
+- `workspace` prints that project as one block: the root, the git branch,
+  and the scripts, build steps, make targets, compose services, Python
+  files and virtualenv it holds.
+- `let python_venv = true` makes an interactive shell enter a project's
+  `.venv` or `venv` on arrival — its `bin` first on `PATH` and
+  `VIRTUAL_ENV` set — and leave it on the way out, as `node_switch` does for
+  `.nvmrc`. It is off by default, and scripts never see it.
 
 ## [0.7.0] - 2026-12-01
 
