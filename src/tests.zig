@@ -13,6 +13,7 @@ test {
     _ = @import("fuzzy.zig");
     _ = @import("output_query.zig");
     _ = @import("builtins/out.zig");
+    _ = @import("builtins/ports.zig");
     _ = @import("command_suggest.zig");
     _ = @import("history.zig");
     _ = @import("shell.zig");
@@ -64,6 +65,7 @@ test {
     _ = @import("interactive/prompt.zig");
     _ = @import("interactive/localtime.zig");
     _ = @import("interactive/session.zig");
+    _ = @import("interactive/recover.zig");
     _ = @import("interactive/wcwidth.zig");
     _ = @import("interactive/histexpand.zig");
     _ = @import("interactive/highlight.zig");

@@ -14,6 +14,26 @@ pub const Match = command_cache.Match;
 
 const max_matches = 3;
 
+/// The name the executor last corrected inline, so the failure hints do not
+/// suggest the same command a second time. A fixed buffer keeps the hint path
+/// allocation-free for the message the shell has already printed.
+var inline_name: [256]u8 = undefined;
+var inline_len: usize = 0;
+
+/// Called where the shell prints its own "did you mean" line.
+pub fn noteInlineSuggestion(name: []const u8) void {
+    inline_len = @min(name.len, inline_name.len);
+    @memcpy(inline_name[0..inline_len], name[0..inline_len]);
+}
+
+/// The name the inline correction covered, and a reset so the next failure
+/// starts clean.
+pub fn takeInlineSuggestion() []const u8 {
+    const taken = inline_name[0..inline_len];
+    inline_len = 0;
+    return taken;
+}
+
 const Search = struct {
     arena: std.mem.Allocator,
     query: []const u8,
@@ -100,4 +120,10 @@ test "suggestions rank builtins and aliases" {
     const alias_matches = try find(&sh, arena_state.allocator(), "wolysh_test_aliaz");
     try std.testing.expect(alias_matches.len > 0);
     try std.testing.expectEqualStrings("wolysh_test_alias", alias_matches[0].name);
+}
+
+test "the inline correction is remembered once" {
+    noteInlineSuggestion("echp");
+    try std.testing.expectEqualStrings("echp", takeInlineSuggestion());
+    try std.testing.expectEqualStrings("", takeInlineSuggestion());
 }

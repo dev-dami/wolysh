@@ -6,6 +6,7 @@ import pty
 import re
 import select
 import shlex
+import socket
 import signal
 import subprocess
 import tempfile
@@ -392,6 +393,49 @@ class MiscBuiltinTests(unittest.TestCase):
         self.assertEqual(lines[3].strip(), "1")
         self.assertEqual(lines[4], "rc=1")
         self.assertIn(b"%9: no such job", result.stderr)
+
+
+class PortsTests(unittest.TestCase):
+    """`ports` names a listener this test starts on a port the kernel picks."""
+
+    def setUp(self):
+        self.listener = socket.socket()
+        self.listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.listener.bind(("127.0.0.1", 0))
+        self.listener.listen(8)
+        self.port = self.listener.getsockname()[1]
+
+    def tearDown(self):
+        self.listener.close()
+
+    def test_a_listening_socket_is_named(self):
+        result = run_shell(f"ports {self.port}")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        fields = result.stdout.decode().split()
+        self.assertEqual(fields[0], str(self.port))
+        self.assertEqual(fields[1], str(os.getpid()))
+        self.assertIn("python", fields[2])
+
+    def test_the_listing_holds_every_listener(self):
+        result = run_shell("ports")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        ports = [int(line.split()[0]) for line in result.stdout.decode().splitlines()]
+        self.assertIn(self.port, ports)
+        self.assertEqual(ports, sorted(ports))
+
+    def test_a_free_port_exits_one(self):
+        spare = socket.socket()
+        spare.bind(("127.0.0.1", 0))
+        free = spare.getsockname()[1]
+        spare.close()
+        result = run_shell(f"ports {free}")
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.stdout, b"")
+
+    def test_a_bad_port_is_a_usage_error(self):
+        result = run_shell("ports http")
+        self.assertEqual(result.returncode, 2)
+        self.assertIn(b"not a port", result.stderr)
 
 
 class InteractiveReadTests(unittest.TestCase):

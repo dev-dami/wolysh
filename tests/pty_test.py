@@ -5,6 +5,7 @@ import pty
 import re
 import select
 import signal
+import socket
 import sys
 import tempfile
 import time
@@ -450,6 +451,61 @@ def main():
         out = strip_ansi(s.buf)
         check(f"Alt-Right accepts one word of the suggestion ({n})",
               b"\r\nzzalpha\r\n" in out, repr(out[-160:]))
+
+    # 11c. failure hints: a failing `cd` names the directory that does exist,
+    # a failing command on a busy port names the process holding it, and a
+    # command that worked says nothing at all.
+    s.clear()
+    s.send("cd srcc\r")
+    suggested = s.read_until(b"hint: no directory srcc")
+    plain = strip_ansi(s.buf)
+    check("a failed cd suggests the sibling directory",
+          suggested and b"did you mean src?" in plain, repr(plain[-300:]))
+    # The next prompt is drawn after the hint, never before it.
+    hint_at = -1
+    deadline = time.time() + 4
+    while time.time() < deadline:
+        plain = strip_ansi(s.buf)
+        hint_at = plain.find(b"hint: no directory srcc")
+        if hint_at >= 0 and plain.find(b"\xe2\x9d\xaf", hint_at) > hint_at:
+            break
+        s.drain(0.1)
+    error_at = plain.find(b"No such file or directory")
+    check("the hint lands between the error and the next prompt",
+          error_at >= 0 and hint_at > error_at and plain.find(b"\xe2\x9d\xaf", hint_at) > hint_at,
+          repr(plain[-200:]))
+
+    s.clear()
+    s.send("echo fine\r")
+    s.read_until(b"fine")
+    s.drain(0.3)
+    check("a command that worked prints no hint", b"hint:" not in strip_ansi(s.buf), repr(strip_ansi(s.buf)[-200:]))
+
+    listener = socket.socket()
+    listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(4)
+    busy = listener.getsockname()[1]
+    try:
+        s.clear()
+        s.send(f"false --port {busy}\r")
+        held = s.read_until(b"hint: port " + str(busy).encode())
+        plain = strip_ansi(s.buf)
+        check("a failed command on a busy port names the holder",
+              held and b"python" in plain and f"ports {busy} for details".encode() in plain,
+              repr(plain[-300:]))
+    finally:
+        listener.close()
+
+    s.send("let recovery_hints = false\r")
+    s.drain(0.4)
+    s.clear()
+    s.send("cd srcc\r")
+    s.read_until(b"No such file or directory")
+    s.drain(0.6)
+    check("recovery_hints = false silences the hint",
+          b"hint:" not in strip_ansi(s.buf) and b"No such file" in strip_ansi(s.buf),
+          repr(strip_ansi(s.buf)[-200:]))
 
     # 12. exit
     s.clear()

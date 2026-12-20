@@ -89,6 +89,7 @@ const synopses = [_]struct { []const u8, []const u8 }{
     .{ "run", "run -d [--name NAME] [--tty] [--] command... | run status [NAME] [--json] | run wait NAME [--match TEXT] [--regex] [--timeout DURATION] | run logs NAME [--tail N | --head N | --since OFFSET] [--json] | run kill NAME [--signal SIG] | run rm NAME..." },
     .{ "session", "session new NAME | session ls [--json] | session exec NAME [--] command... | session attach NAME | session kill NAME" },
     .{ "out", "out budget [N] | find QUERY... | grep PATTERN | failures | lines A-B | stats [--json] [--raw] [--budget N] [--file FILE | --run NAME]" },
+    .{ "ports", "ports [PORT ...]" },
 };
 
 /// Longer descriptions, printed after the summary by `help NAME`.
