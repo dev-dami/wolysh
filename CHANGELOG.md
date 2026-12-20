@@ -144,6 +144,8 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ### Fixed
 
+- `read -s` clears the terminal's echo before it prints the `-p` prompt, as
+  Bash does, so input typed the moment the prompt appears is never echoed.
 - A script named `config` in the current directory runs as a script again:
   `wsh config ARG...` runs `./config` when ARG is not a word the command
   takes, while a bare `wsh config` and `wsh config list`, `get`, `set`,

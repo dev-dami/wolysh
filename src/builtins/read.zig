@@ -292,6 +292,11 @@ pub fn read(ctx: Ctx) u8 {
     }
 
     const is_tty = sys.isTty(fd);
+    // Clear ECHO before the prompt appears, as Bash does: anyone who types as
+    // soon as they see the prompt (a script on a pty, a fast typist) must not
+    // have the first bytes echoed because the mode change came a moment late.
+    const terminal = if (is_tty) TerminalMode.enter(fd, silent, nchars != null or delim != '\n') else TerminalMode{ .fd = fd };
+    defer terminal.leave();
     if (prompt) |text| {
         if (is_tty) ctx.err(text);
     }
@@ -302,9 +307,6 @@ pub fn read(ctx: Ctx) u8 {
     var arena_state = std.heap.ArenaAllocator.init(ctx.sh.gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-
-    const terminal = if (is_tty) TerminalMode.enter(fd, silent, nchars != null or delim != '\n') else TerminalMode{ .fd = fd };
-    defer terminal.leave();
 
     var input = Input.init(ctx.sh, fd);
     if (timeout) |t| input.deadline = now() + t;
