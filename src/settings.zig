@@ -223,6 +223,9 @@ pub const Parsed = union(enum) {
         /// Well-formed `let NAME = '...'` lines for names this wsh does not
         /// know (written by a newer wsh): skipped on load, kept on rewrite.
         unknown: []const Unknown,
+        /// Well-formed lines for known names whose value fails `validate`:
+        /// skipped on load with a warning.
+        invalid: []const Unknown = &.{},
     },
     /// The 1-based line that is not one `wsh config` writes.
     bad_line: usize,
@@ -236,6 +239,7 @@ pub const Unknown = struct { name: []const u8, line: []const u8 };
 pub fn parseSettings(arena: Allocator, content: []const u8) Allocator.Error!Parsed {
     var values: Values = @splat(null);
     var unknown: std.ArrayList(Unknown) = .empty;
+    var invalid: std.ArrayList(Unknown) = .empty;
     var lines = std.mem.splitScalar(u8, content, '\n');
     var n: usize = 0;
     while (lines.next()) |line| {
@@ -249,29 +253,42 @@ pub fn parseSettings(arena: Allocator, content: []const u8) Allocator.Error!Pars
             try unknown.append(arena, .{ .name = a.name, .line = std.mem.trimEnd(u8, line, "\r") });
             continue;
         };
-        values[@intFromEnum(s.id)] = try unescape(arena, found);
+        const value = try unescape(arena, found);
+        // A hand-edited value that `wsh config set` would refuse is skipped.
+        if (validate(s, value) != null) {
+            try invalid.append(arena, .{ .name = a.name, .line = std.mem.trimEnd(u8, line, "\r") });
+            continue;
+        }
+        values[@intFromEnum(s.id)] = value;
     }
-    return .{ .ok = .{ .values = values, .unknown = try unknown.toOwnedSlice(arena) } };
+    return .{ .ok = .{
+        .values = values,
+        .unknown = try unknown.toOwnedSlice(arena),
+        .invalid = try invalid.toOwnedSlice(arena),
+    } };
 }
 
-/// The whole settings file for `values`, sorted by name.
+/// The whole settings file for `values`, sorted by name; entries for names
+/// this wsh does not know sort among the known ones.
 pub fn renderSettings(arena: Allocator, values: Values, unknown: []const Unknown) Allocator.Error![]u8 {
-    var order: [all.len]usize = undefined;
-    for (&order, 0..) |*o, i| o.* = i;
-    std.mem.sort(usize, &order, {}, struct {
-        fn less(_: void, a: usize, b: usize) bool {
-            return std.mem.lessThan(u8, all[a].name(), all[b].name());
+    const Entry = struct {
+        name: []const u8,
+        line: []const u8,
+        fn less(_: void, a: @This(), b: @This()) bool {
+            return std.mem.lessThan(u8, a.name, b.name);
         }
-    }.less);
+    };
+    var entries: std.ArrayList(Entry) = .empty;
+    for (all, values) |s, v| {
+        const text = v orelse continue;
+        try entries.append(arena, .{ .name = s.name(), .line = try formatLine(arena, s, text) });
+    }
+    for (unknown) |u| try entries.append(arena, .{ .name = u.name, .line = u.line });
+    std.mem.sort(Entry, entries.items, {}, Entry.less);
     var out: std.ArrayList(u8) = .empty;
     try out.appendSlice(arena, settings_header);
-    for (order) |i| {
-        const v = values[i] orelse continue;
-        try out.appendSlice(arena, try formatLine(arena, all[i], v));
-        try out.append(arena, '\n');
-    }
-    for (unknown) |u| {
-        try out.appendSlice(arena, u.line);
+    for (entries.items) |e| {
+        try out.appendSlice(arena, e.line);
         try out.append(arena, '\n');
     }
     return out.toOwnedSlice(arena);
@@ -294,8 +311,9 @@ fn parseAssignment(line: []const u8) ?Assignment {
     if (i >= line.len or (line[i] != ' ' and line[i] != '\t')) return null;
     while (i < line.len and (line[i] == ' ' or line[i] == '\t')) i += 1;
     const start = i;
+    // An identifier: [A-Za-z_][A-Za-z0-9_]*.
+    if (i >= line.len or !(std.ascii.isAlphabetic(line[i]) or line[i] == '_')) return null;
     while (i < line.len and (std.ascii.isAlphanumeric(line[i]) or line[i] == '_')) i += 1;
-    if (i == start) return null;
     const name = line[start..i];
     while (i < line.len and (line[i] == ' ' or line[i] == '\t')) i += 1;
     if (i >= line.len or line[i] != '=' or (i + 1 < line.len and line[i + 1] == '=')) return null;
@@ -336,7 +354,7 @@ pub fn scanConfig(content: []const u8) Hits {
             // A heredoc body line: text until its delimiter.
             const h = st.here[st.here_head];
             const text = if (h.strip) std.mem.trimStart(u8, line, "\t") else line;
-            if (delimiterMatches(h.word, std.mem.trimEnd(u8, text, "\r"))) st.here_head += 1;
+            if (delimiterMatches(&h, std.mem.trimEnd(u8, text, "\r"))) st.here_head += 1;
             if (st.here_head == st.here_len) {
                 st.here_head = 0;
                 st.here_len = 0;
@@ -355,7 +373,16 @@ pub fn scanConfig(content: []const u8) Hits {
     return hits;
 }
 
-const Heredoc = struct { word: []const u8, strip: bool };
+/// A heredoc delimiter after quote removal, in a small fixed buffer.
+/// `too_long` delimiters match nothing: the rest of the file is body.
+const Heredoc = struct {
+    buf: [max_delimiter]u8 = undefined,
+    len: usize = 0,
+    too_long: bool = false,
+    strip: bool = false,
+};
+
+const max_delimiter = 256;
 
 /// What carries from one line to the next.
 const LineState = struct {
@@ -441,7 +468,7 @@ const LineState = struct {
                         while (i < line.len and !isWordEnd(line[i])) i += 1;
                         if (i > start) {
                             if (self.here_len == max_heredocs) return false;
-                            self.here[self.here_len] = .{ .word = line[start..i], .strip = strip };
+                            self.here[self.here_len] = normaliseDelimiter(line[start..i], strip);
                             self.here_len += 1;
                         }
                     } else i += 1;
@@ -452,9 +479,13 @@ const LineState = struct {
                 },
                 else => {
                     const start = i;
-                    while (i < line.len and !isWordEnd(line[i])) i += 1;
+                    // A quote or backslash inside a word starts a string or an
+                    // escape: stop so the loop above tracks it.
+                    while (i < line.len and !isWordEnd(line[i]) and line[i] != '\'' and line[i] != '"' and line[i] != '\\') i += 1;
                     const word = line[start..i];
-                    if (cmd and !in_word) {
+                    if (i < line.len and !isWordEnd(line[i])) {
+                        cmd = false;
+                    } else if (cmd and !in_word) {
                         // `then`/`do`/`case` open a Bash block and
                         // `fi`/`done`/`esac` close it; `elif` closes the
                         // branch its `then` reopens. Brace blocks (`if x {`)
@@ -483,11 +514,11 @@ fn isAny(word: []const u8, set: []const []const u8) bool {
     return false;
 }
 
-/// Whether a heredoc body line ends the heredoc named `word`, after the quote
-/// removal the parser applies to the delimiter (`'EOF'`, `"EOF"`, `\EOF`).
-fn delimiterMatches(word: []const u8, text: []const u8) bool {
+/// The delimiter word with the quote removal the parser applies (`'EOF'`,
+/// `"EOF"`, `\\EOF`), done once rather than on every body line.
+fn normaliseDelimiter(word: []const u8, strip: bool) Heredoc {
+    var h: Heredoc = .{ .strip = strip };
     var i: usize = 0;
-    var j: usize = 0;
     while (i < word.len) : (i += 1) {
         var c = word[i];
         if (c == '\'' or c == '"') continue;
@@ -496,10 +527,24 @@ fn delimiterMatches(word: []const u8, text: []const u8) bool {
             if (i >= word.len) break;
             c = word[i];
         }
-        if (j >= text.len or text[j] != c) return false;
-        j += 1;
+        if (h.len == max_delimiter) {
+            h.too_long = true;
+            break;
+        }
+        h.buf[h.len] = c;
+        h.len += 1;
     }
-    return j == text.len;
+    return h;
+}
+
+/// Counts the bytes compared, so a test can check the work is bounded.
+var delimiter_compares: usize = 0;
+
+/// Whether a heredoc body line ends the heredoc.
+fn delimiterMatches(h: *const Heredoc, text: []const u8) bool {
+    if (h.too_long) return false;
+    if (@import("builtin").is_test) delimiter_compares += @min(h.len, text.len) + 1;
+    return std.mem.eql(u8, h.buf[0..h.len], text);
 }
 
 fn interpret(rest: []const u8) Found {
@@ -696,4 +741,57 @@ test "the scan of a large newline-heavy config allocates nothing" {
     const found = hit(buf, .highlight).?;
     try testing.expectEqualStrings("false", found.text);
     try testing.expectEqual(size - tail.len + 1, found.line);
+}
+
+test "a long heredoc delimiter is normalised once, not per body line" {
+    const alloc = testing.allocator;
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(alloc);
+    try buf.appendSlice(alloc, "cat <<");
+    for (0..200_000) |_| try buf.appendSlice(alloc, "''");
+    try buf.appendSlice(alloc, "X\n");
+    for (0..100_000) |_| try buf.appendSlice(alloc, "body\n");
+    try buf.appendSlice(alloc, "let highlight = false\n");
+    delimiter_compares = 0;
+    // Short once normalised, so the delimiter still matches its own line.
+    try testing.expect(hit(buf.items, .highlight) == null);
+    try testing.expect(delimiter_compares < 100_000 * 8);
+    // Over 256 bytes normalised: unmatchable, the rest is heredoc body.
+    var long: std.ArrayList(u8) = .empty;
+    defer long.deinit(alloc);
+    try long.appendSlice(alloc, "cat <<");
+    for (0..300) |_| try long.append(alloc, 'Y');
+    try long.appendSlice(alloc, "\nlet highlight = false\n");
+    for (0..300) |_| try long.append(alloc, 'Y');
+    try long.appendSlice(alloc, "\nlet highlight = true\n");
+    try testing.expect(hit(long.items, .highlight) == null);
+}
+
+test "quotes inside a word open a string across lines" {
+    try testing.expect(hit("let note='first\nlet highlight = false\nlast'\n", .highlight) == null);
+    try testing.expect(hit("echo a\"b\nlet highlight = false\nc\"\n", .highlight) == null);
+    // An escaped quote does not open a string.
+    try testing.expectEqual(@as(usize, 2), hit("echo a\\'b\nlet highlight = false\n", .highlight).?.line);
+    try testing.expectEqual(@as(usize, 2), hit("echo \"a\\\"b\"\nlet highlight = false\n", .highlight).?.line);
+}
+
+test "settings.wsh names must be identifiers and known values are validated" {
+    var arena = testArena();
+    defer arena.deinit();
+    const a = arena.allocator();
+    try testing.expectEqual(@as(usize, 1), (try parseSettings(a, "let 123 = 'x'\n")).bad_line);
+    const p = (try parseSettings(a, "let highlight = 'false'\nlet history_limit = '0'\n")).ok;
+    try testing.expectEqual(@as(usize, 1), p.invalid.len);
+    try testing.expectEqualStrings("history_limit", p.invalid[0].name);
+    try testing.expect(p.values[@intFromEnum(Id.history_limit)] == null);
+    try testing.expectEqualStrings("false", p.values[@intFromEnum(Id.highlight)].?);
+}
+
+test "unknown entries sort together with known ones" {
+    var arena = testArena();
+    defer arena.deinit();
+    const a = arena.allocator();
+    const p = (try parseSettings(a, "let zzz = 'x'\nlet aaa = 'y'\nlet highlight = 'false'\n")).ok;
+    const out = try renderSettings(a, p.values, p.unknown);
+    try testing.expect(std.mem.endsWith(u8, out, "let aaa = 'y'\nlet highlight = 'false'\nlet zzz = 'x'\n"));
 }
