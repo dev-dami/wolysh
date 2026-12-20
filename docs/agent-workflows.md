@@ -245,6 +245,9 @@ connection: a 4-byte little-endian length and a JSON object, answered in the
 same way.
 
 To run a script file named `run` or `session`, give a path: `wsh ./run`.
+A script named `config` runs by `wsh config ARG...` when ARG is not a config
+word and `./config` is a regular file; a bare `wsh config` always lists
+settings, so use `wsh ./config` to be certain.
 
 ## Asking questions about output
 

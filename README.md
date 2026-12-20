@@ -103,7 +103,9 @@ and keeps its output in a log; `run wait`, `run logs --since OFFSET` and
 `run status --json` follow it. `wsh session exec work -- 'cd src'` runs in a
 named shell that keeps its directory, variables and functions. Because `run`,
 `session` and `update` are commands, run a script file with one of those
-names as `wsh ./run`.
+names as `wsh ./run`. A bare `wsh config` always lists settings;
+`wsh config ARG...` runs a regular file `./config` when ARG is not a config
+word, and `wsh ./config` always runs it.
 
 <details>
 <summary>Build from source</summary>
