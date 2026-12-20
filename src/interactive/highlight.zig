@@ -485,6 +485,35 @@ test "unterminated quotes and stray brackets use the error colour" {
     try std.testing.expect(std.mem.indexOf(u8, case, red) == null);
 }
 
+test "an extglob group stays part of its word without extglob" {
+    var sh = try Shell.initBare(std.testing.allocator);
+    defer sh.deinit();
+
+    // With extglob off the operator and its `(` `)` are literal, as the
+    // expander leaves the word as typed: the group is one word either way, so
+    // neither paren is an operator, a stray `)` or an unclosed group.
+    for ([_]u8{ '?', '*', '+', '@', '!' }) |op| {
+        var word_buf: [16]u8 = undefined;
+        const word = try std.fmt.bufPrint(&word_buf, "{c}(a|b)", .{op});
+        var src_buf: [32]u8 = undefined;
+        const src = try std.fmt.bufPrint(&src_buf, "echo {s}", .{word});
+        for ([_]bool{ true, false }) |extglob| {
+            sh.options.extglob = extglob;
+            const out = try renderToString(&sh, src);
+            defer std.testing.allocator.free(out);
+            // No escape sequence inside the word: the parens are uncoloured.
+            try std.testing.expect(std.mem.indexOf(u8, out, word) != null);
+            try std.testing.expect(std.mem.indexOf(u8, out, red) == null);
+        }
+    }
+
+    // A `)` that closes no word is still an error with extglob off.
+    sh.options.extglob = false;
+    const stray = try renderToString(&sh, "echo a )");
+    defer std.testing.allocator.free(stray);
+    try std.testing.expect(std.mem.indexOf(u8, stray, red ++ ")" ++ reset) != null);
+}
+
 test "theme variables override the built-in colours" {
     var sh = try Shell.initBare(std.testing.allocator);
     defer sh.deinit();
