@@ -289,9 +289,19 @@ class Term:
             self.pump(0.05)
         return predicate(self.screen)
 
-    def settle(self, quiet=0.15):
-        last = time.time()
-        while time.time() - last < quiet:
+    def settle(self, quiet=0.15, first=0.0):
+        """Reads output until it has been quiet for `quiet` seconds. A busy
+        machine can delay wsh's reply by more than `quiet`, so with `first`
+        the wait is also held open until the first byte of the reply
+        arrives (or `first` seconds pass, for keys that print nothing)."""
+        start = last = time.time()
+        got = first == 0.0
+        while True:
+            if got and time.time() - last >= quiet:
+                return
+            if not got and time.time() - start >= first:
+                got = True
+                last = time.time()
             r, _, _ = select.select([self.fd], [], [], 0.02)
             if r:
                 try:
@@ -301,14 +311,15 @@ class Term:
                 self.raw += chunk
                 self.screen.feed(chunk)
                 last = time.time()
+                got = True
 
-    def send(self, data, quiet=0.15):
+    def send(self, data, quiet=0.15, first=2.0):
         os.write(self.fd, data if isinstance(data, bytes) else data.encode())
-        self.settle(quiet)
+        self.settle(max(quiet, 0.25) if first else quiet, first)
 
     def type(self, text):
         for ch in text:
-            self.send(ch, quiet=0.01)
+            self.send(ch, quiet=0.01, first=0.0)
         self.settle()
 
     def resize(self, cols, rows):
