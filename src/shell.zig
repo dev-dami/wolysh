@@ -1674,8 +1674,8 @@ pub const Shell = struct {
             }
             if (all_gone) {
                 job.state = .done;
-            } else if (any_stopped) {
-                job.state = .stopped;
+            } else if (any_stopped and job.state != .stopped) {
+                self.jobs.markStopped(job);
             }
         }
         self.forgetFinishedCoprocs();
@@ -1818,8 +1818,8 @@ pub const Shell = struct {
                         if (!alive) job.state = .done;
                     },
                     .stopped => {
-                        job.state = .stopped;
                         job.signal = status.sig;
+                        if (job.state != .stopped) self.jobs.markStopped(job);
                     },
                     .continued => job.state = .running,
                 }
@@ -1829,15 +1829,29 @@ pub const Shell = struct {
         return true;
     }
 
-    /// Prints a line for every job that finished since the last call.
+    /// Prints a line for every job that finished since the last call, as
+    /// Bash does before a prompt: `[1]+  Done                    sleep 1`.
+    /// Every line is written before the reported jobs are dropped, so each
+    /// keeps the mark it had when it finished.
     pub fn notifyFinishedJobs(self: *Shell, fd: i32) void {
         for (self.jobs.jobs.items) |*job| {
             if (job.state != .done or job.notified) continue;
             job.notified = true;
-            var buf: [512]u8 = undefined;
-            const line = std.fmt.bufPrint(&buf, "[{d}] Done  {s}\n", .{ job.id, job.command }) catch continue;
-            sys.writeStr(fd, line);
+            var buf: [4096]u8 = undefined;
+            sys.writeStr(fd, jobs.formatJob(&buf, job, self.jobs.marker(job), .short));
         }
+        self.jobs.sweep(self.gpa);
+    }
+
+    /// Records that a foreground job stopped and tells the user, as Bash
+    /// does on Ctrl-Z: `[1]+  Stopped                 sleep 10`.
+    pub fn reportStopped(self: *Shell, job: *jobs.Job) void {
+        self.jobs.markStopped(job);
+        job.notified = true;
+        var buf: [4096]u8 = undefined;
+        buf[0] = '\n';
+        const line = jobs.formatJob(buf[1..], job, self.jobs.marker(job), .short);
+        sys.writeStr(self.default_err, buf[0 .. line.len + 1]);
     }
 };
 

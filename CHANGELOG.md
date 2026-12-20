@@ -164,6 +164,12 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
   could exhaust the process limit). Like Bash's SIGCHLD handler, wsh now
   reaps them before it forks again and keeps each status in the job table,
   so `wait`, `jobs` and coprocess variables change exactly where they did.
+- `jobs`, `jobs -l` and the notices for stopped and finished jobs now print
+  Bash's layout (`[1]+  Stopped                 sleep 10`, pids on pipeline
+  continuation lines), and the current (`+`) and previous (`-`) job move as
+  in Bash: a stopped job keeps the mark, a finished job is reaped before the
+  next background job is added, and `fg`, `bg` and `%+`/`%-` use them.
+  Without job control `fg` and `bg` report `no job control`.
 - With `workspace_exec` on, Tab after `zig build ` or `zig build -` no longer
   blocks while `zig build -l` or `zig build --help` compiles `build.zig`
   (5 to 45 s on a cold cache). The run goes to the background, Tab waits at

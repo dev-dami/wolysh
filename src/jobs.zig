@@ -21,8 +21,12 @@ pub const Job = struct {
     id: u32,
     /// Process group of the whole pipeline.
     pgid: i32,
-    /// Every process in the pipeline, in pipeline order.
+    /// Every process in the pipeline, in pipeline order. A reaped process
+    /// is zeroed here.
     pids: []i32,
+    /// The pipeline's pids as launched, kept after reaping so `jobs -l` and
+    /// the job notices can still name each process of a finished job.
+    pid_list: []const i32,
     /// Retained after reaping so `wait $!` can consume a completed job.
     last_pid: i32,
     state: State,
@@ -110,24 +114,31 @@ pub fn statusText(job: *const Job, long: bool, buf: []u8) []const u8 {
 /// Bash pads the state column to the width of its longest signal name.
 const state_width = 24;
 
+/// How `formatJob` lays a job out: `jobs` (`[1]+  Running ...`), `jobs -l`
+/// (`[1]+  4242 Running ...`, one line per process of a pipeline), or the
+/// notice a script prints for a job a signal killed (`4242 Killed ...`,
+/// Bash's `JLIST_NONINTERACTIVE`: the long form without the job number).
+pub const Format = enum { short, long, notice };
+
 /// Formats `job` the way Bash's `jobs` and its job notices do:
-/// `[1]+  Running                 sleep 5 &`. With `pid` (`jobs -l`) each
-/// process of a pipeline gets its own line, `     4242                       | cat`.
-pub fn formatJob(buf: []u8, job: *const Job, mark: u8, pid: ?i32) []const u8 {
+/// `[1]+  Running                 sleep 5 &`. The long forms list each
+/// process of a pipeline on its own line, `     4242                       | cat`.
+pub fn formatJob(buf: []u8, job: *const Job, mark: u8, format: Format) []const u8 {
     var w: std.Io.Writer = .fixed(buf);
     var status_buf: [32]u8 = undefined;
-    const status = statusText(job, pid != null, &status_buf);
+    const long = format != .short;
+    const status = statusText(job, long, &status_buf);
     const amp: []const u8 = if (job.state == .running and !job.foreground) " &" else "";
-    // `jobs -l` lists each process of a running pipeline on its own line;
-    // wsh keeps one command text, joined with ` | `, so split it back.
+    // wsh keeps one command text, joined with ` | `, so split it back into
+    // the processes when there is one part per pid.
     var parts = std.mem.splitSequence(u8, job.command, " | ");
-    const per_process = pid != null and job.pids.len > 1 and
-        std.mem.count(u8, job.command, " | ") + 1 == job.pids.len and
-        std.mem.indexOfScalar(i32, job.pids, 0) == null;
-    if (pid) |leader| {
-        w.print("[{d}]{c} {d:>5} ", .{ job.id, mark, if (per_process) job.pids[0] else leader }) catch {};
-    } else {
-        w.print("[{d}]{c}  ", .{ job.id, mark }) catch {};
+    const per_process = long and job.pid_list.len > 1 and
+        std.mem.count(u8, job.command, " | ") + 1 == job.pid_list.len;
+    const leader = if (job.pid_list.len != 0) job.pid_list[0] else job.last_pid;
+    switch (format) {
+        .short => w.print("[{d}]{c}  ", .{ job.id, mark }) catch {},
+        .long => w.print("[{d}]{c} {d:>5} ", .{ job.id, mark, unsigned(leader) }) catch {},
+        .notice => w.print("{d:>5} ", .{unsigned(leader)}) catch {},
     }
     w.writeAll(status) catch {};
     w.splatByteAll(' ', state_width -| status.len) catch {};
@@ -138,12 +149,17 @@ pub fn formatJob(buf: []u8, job: *const Job, mark: u8, pid: ?i32) []const u8 {
     w.print("{s}\n", .{parts.next().?}) catch {};
     var index: usize = 1;
     while (parts.next()) |part| : (index += 1) {
-        const last = index + 1 == job.pids.len;
-        w.print("     {d:>5} ", .{job.pids[index]}) catch {};
+        const last = index + 1 == job.pid_list.len;
+        w.print("     {d:>5} ", .{unsigned(job.pid_list[index])}) catch {};
         w.splatByteAll(' ', state_width - 2) catch {};
         w.print("| {s}{s}\n", .{ part, if (last) amp else "" }) catch {};
     }
     return w.buffered();
+}
+
+/// A pid as an unsigned number, so a padded field prints no `+` sign.
+fn unsigned(pid: i32) u32 {
+    return @intCast(@max(pid, 0));
 }
 
 pub const Table = struct {
@@ -208,6 +224,14 @@ pub const Table = struct {
         self.previous_id = if (self.newest(.running, below)) |job| job.id else 0;
     }
 
+    /// Records that `job` stopped. A newly stopped job becomes the current
+    /// one, as Bash's `stop_pipeline` and `waitchld` make it.
+    pub fn markStopped(self: *Table, job: *Job) void {
+        job.state = .stopped;
+        job.foreground = false;
+        self.setCurrent(job.id);
+    }
+
     /// The newest job in `state` numbered below `below`.
     fn newest(self: *Table, state: State, below: u32) ?*Job {
         var found: ?*Job = null;
@@ -256,6 +280,7 @@ pub const Table = struct {
         for (self.jobs.items) |job| {
             allocator.free(job.pids);
             allocator.free(job.exits);
+            allocator.free(job.pid_list);
             allocator.free(job.command);
         }
         self.jobs.deinit(allocator);
@@ -281,6 +306,8 @@ pub const Table = struct {
         const exits = try allocator.alloc(?Exit, pids.len);
         errdefer allocator.free(exits);
         @memset(exits, null);
+        const pid_list = try allocator.dupe(i32, pids);
+        errdefer allocator.free(pid_list);
         const owned_command = try allocator.dupe(u8, command);
         errdefer allocator.free(owned_command);
         // Like bash: one past the highest live job number, so numbers are
@@ -292,11 +319,24 @@ pub const Table = struct {
             .pgid = pgid,
             .pids = owned_pids,
             .exits = exits,
+            .pid_list = pid_list,
             .last_pid = if (pids.len != 0) pids[pids.len - 1] else 0,
             .state = .running,
             .command = owned_command,
             .foreground = foreground,
         });
+        // A background job becomes current unless a stopped job is current;
+        // then it is previous unless that one is stopped too (Bash's
+        // `stop_pipeline`). A foreground job is only marked once it stops.
+        if (!foreground) {
+            const current_stopped = if (self.findById(self.current_id)) |job| job.state == .stopped else false;
+            const previous_stopped = if (self.findById(self.previous_id)) |job| job.state == .stopped else false;
+            if (!current_stopped) {
+                self.setCurrent(id);
+            } else if (!previous_stopped) {
+                self.previous_id = id;
+            }
+        }
         return &self.jobs.items[self.jobs.items.len - 1];
     }
 
@@ -329,11 +369,14 @@ pub const Table = struct {
     }
 
     pub fn removeAt(self: *Table, allocator: std.mem.Allocator, index: usize) void {
-        self.remember(self.jobs.items[index]);
-        allocator.free(self.jobs.items[index].pids);
-        allocator.free(self.jobs.items[index].exits);
-        allocator.free(self.jobs.items[index].command);
+        const job = self.jobs.items[index];
+        self.remember(job);
+        allocator.free(job.pids);
+        allocator.free(job.exits);
+        allocator.free(job.pid_list);
+        allocator.free(job.command);
         _ = self.jobs.orderedRemove(index);
+        self.dropped(job.id);
     }
 
     /// Drops jobs that finished and have already been reported.
@@ -349,32 +392,15 @@ pub const Table = struct {
         }
     }
 
-    /// The most recently added job, which is what a bare `fg`/`bg` targets.
-    pub fn mostRecent(self: *Table) ?*Job {
-        if (self.jobs.items.len == 0) return null;
-        return &self.jobs.items[self.jobs.items.len - 1];
-    }
-
-    /// The job `fg`/`bg` act on by default (`%+`): the most recent job that
-    /// has not finished.
+    /// The current job (`%+`), which `fg`, `bg` and `disown` act on by
+    /// default.
     pub fn current(self: *Table) ?*Job {
-        var index = self.jobs.items.len;
-        while (index > 0) {
-            index -= 1;
-            if (self.jobs.items[index].state != .done) return &self.jobs.items[index];
-        }
-        return null;
+        return self.findById(self.current_id);
     }
 
-    /// The job before the current one (`%-`).
+    /// The previous job (`%-`).
     pub fn previous(self: *Table) ?*Job {
-        const top = self.current() orelse return null;
-        var index = self.indexOf(top).?;
-        while (index > 0) {
-            index -= 1;
-            if (self.jobs.items[index].state != .done) return &self.jobs.items[index];
-        }
-        return null;
+        return self.findById(self.previous_id);
     }
 
     pub const Lookup = union(enum) {
@@ -467,7 +493,71 @@ test "job specs resolve current, previous, prefixes and substrings" {
     try std.testing.expect(table.lookup("%sle") == .ambiguous);
     try std.testing.expect(table.lookup("%9") == .none);
 
+    // A finished job keeps its mark until it is dropped, as in Bash.
     table.findById(3).?.state = .done;
+    try std.testing.expectEqual(@as(u32, 3), table.current().?.id);
+    table.findById(3).?.notified = true;
+    table.sweep(a);
     try std.testing.expectEqual(@as(u32, 2), table.current().?.id);
     try std.testing.expectEqual(@as(u32, 1), table.previous().?.id);
+}
+
+test "a stopped job stays current over new background jobs" {
+    const a = std.testing.allocator;
+    var table = Table{};
+    defer table.deinit(a);
+
+    const fg = try table.add(a, 10, &.{10}, "vim", true);
+    try std.testing.expect(table.current() == null);
+    table.markStopped(fg);
+    try std.testing.expectEqual(@as(u32, 1), table.current().?.id);
+
+    // The current job is stopped: the new one becomes previous.
+    _ = try table.add(a, 20, &.{20}, "sleep 5", false);
+    try std.testing.expectEqual(@as(u32, 1), table.current().?.id);
+    try std.testing.expectEqual(@as(u32, 2), table.previous().?.id);
+
+    // A second stopped job becomes current, the first one previous, and a
+    // later background job takes neither mark.
+    table.markStopped(table.findById(2).?);
+    try std.testing.expectEqual(@as(u32, 2), table.current().?.id);
+    try std.testing.expectEqual(@as(u32, 1), table.previous().?.id);
+    _ = try table.add(a, 30, &.{30}, "sleep 6", false);
+    try std.testing.expectEqual(@as(u32, 2), table.current().?.id);
+    try std.testing.expectEqual(@as(u32, 1), table.previous().?.id);
+    try std.testing.expectEqual(@as(u8, ' '), table.marker(table.findById(3).?));
+
+    // Dropping the current job promotes the other stopped one.
+    table.removeAt(a, table.indexOf(table.findById(2).?).?);
+    try std.testing.expectEqual(@as(u32, 1), table.current().?.id);
+    try std.testing.expectEqual(@as(u32, 3), table.previous().?.id);
+    table.removeAt(a, table.indexOf(table.findById(1).?).?);
+    try std.testing.expectEqual(@as(u32, 3), table.current().?.id);
+    try std.testing.expect(table.previous() == null);
+}
+
+test "job lines follow Bash's layout" {
+    const a = std.testing.allocator;
+    var table = Table{};
+    defer table.deinit(a);
+
+    const job = try table.add(a, 4242, &.{ 4242, 4243 }, "sleep 1 | cat", false);
+    var buf: [256]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        "[1]+  Running                 sleep 1 | cat &\n",
+        formatJob(&buf, job, table.marker(job), .short),
+    );
+    try std.testing.expectEqualStrings(
+        "[1]+  4242 Running                 sleep 1\n      4243                       | cat &\n",
+        formatJob(&buf, job, '+', .long),
+    );
+    // The pids survive reaping, so a finished pipeline still splits.
+    job.pids[0] = 0;
+    job.pids[1] = 0;
+    job.state = .done;
+    job.signal = 9;
+    try std.testing.expectEqualStrings(
+        " 4242 Killed                  sleep 1\n      4243                       | cat\n",
+        formatJob(&buf, job, ' ', .notice),
+    );
 }

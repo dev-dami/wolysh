@@ -420,6 +420,15 @@ Foreground jobs receive the terminal and run in their own process groups.
 can return. `wait -n` returns 127 when no eligible running or completed job
 remains. Already completed jobs retain their exit status until consumed.
 
+Job lines follow Bash: `[1]+  Stopped                 sleep 10`, with the state padded to
+24 columns, `+` for the current job, `-` for the previous one and a blank mark for the
+others. `jobs -l` adds the process id and puts each further process of a pipeline on its
+own line. A job that finished before the next background job started shows `Done` without
+a mark, as in Bash. `fg` and `bg` print `no job control` in a shell without it. One
+difference: a subshell or group command is shown as `(subshell)` or `{group}`
+where Bash prints its normalised text such as `( exit 3 )`, because the syntax tree keeps
+no source text for them.
+
 Interactive shells define `la` as `ls -A` and `lh` as `ls -lh` by default;
 configuration can override either alias.
 

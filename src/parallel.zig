@@ -228,8 +228,7 @@ pub fn run(sh: *Shell, argv: []const []const u8, run_source: RunSource) u8 {
     };
     const outcome = sh.waitForeground(job);
     if (outcome.stopped) {
-        job.state = .stopped;
-        job.foreground = false;
+        sh.jobs.markStopped(job);
     } else if (sh.jobs.indexOf(job)) |index| sh.jobs.removeAt(sh.gpa, index);
     return outcome.status;
 }

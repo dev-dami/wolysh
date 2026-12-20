@@ -399,6 +399,7 @@ fn launchCoproc(
     const launched = proc.launch(arena, &.{stage}, .{}) catch |err| return runtime.expression_error(sh, err);
     const pid = launched.pids[launched.pids.len - 1];
     sh.last_bg_pid = pid;
+    sh.reapJobs();
     const job = sh.jobs.add(sh.gpa, launched.pgid, launched.pids, text, false) catch return 1;
     if (sh.interactive) {
         var buf: [64]u8 = undefined;
@@ -626,6 +627,7 @@ fn startBackground(
     const last_pid = launched.pids[launched.pids.len - 1];
     sh.last_bg_pid = last_pid;
 
+    sh.reapJobs();
     const job = sh.jobs.add(sh.gpa, launched.pgid, launched.pids, text, false) catch return 1;
     // As in bash, only an interactive shell announces the job.
     if (!sh.interactive) return 0;
@@ -671,12 +673,7 @@ fn waitStages(
     const outcome = sh.waitForegroundStages(job, statuses);
 
     if (outcome.stopped) {
-        job.state = .stopped;
-        job.foreground = false;
-        job.notified = true;
-        var buf: [640]u8 = undefined;
-        const line = std.fmt.bufPrint(&buf, "\n[{d}] Stopped  {s}\n", .{ job.id, job.command }) catch return outcome.status;
-        sys.writeStr(sh.default_err, line);
+        sh.reportStopped(job);
         return outcome.status;
     }
 
