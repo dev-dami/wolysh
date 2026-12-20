@@ -246,8 +246,103 @@ class ConfigCommandTests(unittest.TestCase):
         self.assertEqual(self.wsh("set", "highlight", "false").returncode, 0)
         r = self.wsh("get", "highlight")
         self.assertEqual(r.stdout, "false\n")
-        self.assertIn("cannot read", r.stderr)
+        r = self.wsh("get", "git_prompt")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("not a regular file", r.stderr)
         self.assertTrue(self.config.is_dir())
+
+    # T1: E1 lock, E4 non-regular files, E6 path resolution, E11 size limits.
+
+    def test_concurrent_sets_all_survive(self):
+        import threading
+        failures = []
+
+        def run(name, tag):
+            for i in range(30):
+                r = self.wsh("set", name, f"{tag}{i}")
+                if r.returncode != 0:
+                    failures.append(r.stderr)
+
+        names = [("color_command", "a"), ("color_error", "b"), ("color_param", "c")]
+        threads = [threading.Thread(target=run, args=n) for n in names]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual(failures, [])
+        for name, tag in names:
+            self.assertEqual(self.wsh("get", name).stdout, f"{tag}29\n", name)
+
+    def test_set_fails_without_writing_when_the_lock_cannot_be_taken(self):
+        import fcntl
+        self.settings.parent.mkdir(parents=True)
+        lock = self.settings.parent / "settings.wsh.lock"
+        with open(lock, "w") as held:
+            fcntl.flock(held, fcntl.LOCK_EX)
+            r = self.wsh("set", "highlight", "false")
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertFalse(self.settings.exists())
+
+    def fifo(self, path):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        os.mkfifo(path)
+
+    def test_a_fifo_as_settings_does_not_stall_startup_or_config(self):
+        self.fifo(self.settings)
+        r = self.interactive("echo up")
+        self.assertEqual(r.stdout, "up\n", r.stderr)
+        self.assertIn("settings.wsh", r.stderr)
+        for args in (("list",), ("get", "highlight"), ("set", "highlight", "false")):
+            r = self.wsh(*args)
+            self.assertEqual(r.returncode, 1, (args, r.stdout))
+            self.assertIn("not a regular file", r.stderr)
+
+    def test_a_fifo_as_the_user_config_does_not_stall_startup_or_config(self):
+        self.fifo(self.config)
+        r = self.interactive("echo up")
+        self.assertEqual(r.stdout, "up\n", r.stderr)
+        self.assertIn("not a regular file", r.stderr)
+        self.assertEqual(self.wsh("list").returncode, 0)
+        r = self.wsh("get", "highlight")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout, "true\n")
+
+    def test_get_does_not_open_the_config_when_settings_has_the_name(self):
+        self.assertEqual(self.wsh("set", "highlight", "false").returncode, 0)
+        self.fifo(self.config)
+        r = self.wsh("get", "highlight")
+        self.assertEqual(r.stdout, "false\n")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn("regular", r.stderr)
+
+    def test_a_config_that_moves_xdg_config_home_does_not_redirect_settings(self):
+        self.assertEqual(self.wsh("set", "color_command", "red").returncode, 0)
+        other = self.home / "other"
+        (other / "wsh").mkdir(parents=True)
+        (other / "wsh" / "settings.wsh").write_text("let color_command = 'blue'\n")
+        self.write_config(f"export XDG_CONFIG_HOME={other}\n")
+        r = self.interactive('echo "$color_command"')
+        self.assertEqual(r.stdout, "red\n", r.stderr)
+
+    # E11: the size limit, on load and on write.
+
+    def test_an_oversized_settings_file_is_skipped_on_load_with_a_warning(self):
+        self.settings.parent.mkdir(parents=True)
+        self.settings.write_text("let color_command = 'red'\n" + "#" * (16 << 20))
+        r = self.interactive('echo "[$color_command]"')
+        self.assertEqual(r.stdout, "[]\n", r.stderr)
+        self.assertIn("too large", r.stderr)
+
+    def test_set_refuses_a_settings_file_that_would_pass_the_limit(self):
+        self.settings.parent.mkdir(parents=True)
+        head = "let zz_other = '"
+        text = head + "A" * ((16 << 20) - len(head) - 2 - 3) + "'\n"
+        self.assertEqual(len(text), (16 << 20) - 3)
+        self.settings.write_text(text)
+        r = self.wsh("set", "git_prompt", "false")
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("too large", r.stderr)
+        self.assertEqual(self.settings.read_text(), text)
 
     def test_help_lists_the_subcommand(self):
         r = subprocess.run([str(SHELL), "--help"], capture_output=True, text=True, timeout=20)
