@@ -671,16 +671,15 @@ fn digitCount(n: usize) usize {
 }
 
 /// One line from the shell's standard input without its newline, or null at
-/// end of input.
+/// end of input. Like Bash's `select`, a last line with no newline is end of
+/// input, not a choice.
 fn readLine(sh: *Shell, arena: std.mem.Allocator) ?[]const u8 {
     var line: std.ArrayList(u8) = .empty;
-    var got_any = false;
     while (sys.readByte(sh.default_in)) |c| {
-        got_any = true;
         if (c == '\n') return line.items;
         line.append(arena, c) catch return null;
     }
-    return if (got_any) line.items else null;
+    return null;
 }
 
 fn runCompound(sh: *Shell, compound: *const ast.Compound) u8 {
