@@ -50,7 +50,38 @@ pub fn main(gpa: Allocator, args: []const [:0]const u8, envp: Envp) u8 {
     return dispatch(arena, args, envp) catch fail("out of memory");
 }
 
+/// Diagnostics held back while the settings lock is taken: a stderr that
+/// blocks (a full pipe) must not keep the lock, so `fail` queues them here and
+/// `flush` prints them once the lock is released.
+const Deferred = struct {
+    buf: [4][]const u8 = undefined,
+    n: usize = 0,
+
+    fn begin(self: *Deferred) void {
+        deferred = self;
+    }
+
+    fn flush(self: *Deferred) void {
+        deferred = null;
+        for (self.buf[0..self.n]) |m| printFail(m);
+        self.n = 0;
+    }
+};
+
+var deferred: ?*Deferred = null;
+
+fn printFail(message: []const u8) void {
+    sys.writeStr(2, "wsh: config: ");
+    sys.writeStr(2, message);
+    sys.writeStr(2, "\n");
+}
+
 fn fail(message: []const u8) u8 {
+    if (deferred) |d| if (d.n < d.buf.len) {
+        d.buf[d.n] = message;
+        d.n += 1;
+        return 1;
+    };
     sys.writeStr(2, "wsh: config: ");
     sys.writeStr(2, message);
     sys.writeStr(2, "\n");
@@ -324,6 +355,9 @@ fn get(arena: Allocator, paths: Paths, setting: settings.Setting) Allocator.Erro
 }
 
 fn setValue(arena: Allocator, paths: Paths, setting: settings.Setting, value: []const u8) Allocator.Error!u8 {
+    var held: Deferred = .{};
+    held.begin();
+    defer held.flush();
     {
         const lock = (try Lock.acquire(arena, paths.settings)) orelse return 1;
         defer lock.release();
@@ -337,6 +371,9 @@ fn setValue(arena: Allocator, paths: Paths, setting: settings.Setting, value: []
 }
 
 fn unsetValue(arena: Allocator, paths: Paths, setting: settings.Setting) Allocator.Error!u8 {
+    var held: Deferred = .{};
+    held.begin();
+    defer held.flush();
     const i = @intFromEnum(setting.id);
     var removed = false;
     {
