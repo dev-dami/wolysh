@@ -114,6 +114,9 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 - `universal` and `path add` in a script or `-c` command no longer import the
   whole universal store (including `wsh_user_paths`) into that shell; only
   interactive shells keep in step with the store.
+- The suggestion feedback file is compacted when it grows past a few hundred
+  lines, under the history lock so concurrent notes are kept, and is read from
+  its last megabyte only.
 
 ## [0.7.0] - 2026-12-01
 
