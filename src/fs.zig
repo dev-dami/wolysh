@@ -5,6 +5,7 @@
 const std = @import("std");
 const linux = std.os.linux;
 const sys = @import("sys.zig");
+const builtin = @import("builtin");
 
 pub const Kind = enum { file, dir, symlink, other, unknown };
 
@@ -171,8 +172,10 @@ pub fn readFileAlloc(allocator: std.mem.Allocator, path: [:0]const u8, max: usiz
 /// Like `readFileAlloc`, but only for a regular file: the open is
 /// non-blocking and the descriptor's `statx` must say regular before anything is read, so a
 /// FIFO or device named like a project marker cannot stall the caller. Null
-/// for anything else.
-pub fn readRegularAlloc(allocator: std.mem.Allocator, path: [:0]const u8, max: usize) !?[]u8 {
+/// for anything else. Never returns more than `max` bytes: a longer file is
+/// `error.TooLarge`, and a read error, even after some data, is
+/// `error.Unreadable`, so a prefix is never taken for the whole file.
+pub fn readRegularAlloc(allocator: std.mem.Allocator, path: [:0]const u8, max: usize) (std.mem.Allocator.Error || error{ TooLarge, Unreadable })!?[]u8 {
     const rc = linux.openat(linux.AT.FDCWD, path.ptr, .{ .ACCMODE = .RDONLY, .CLOEXEC = true, .NONBLOCK = true }, 0);
     if (linux.errno(rc) != .SUCCESS) return null;
     const fd: sys.fd_t = @intCast(rc);
@@ -184,13 +187,38 @@ pub fn readRegularAlloc(allocator: std.mem.Allocator, path: [:0]const u8, max: u
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
     var buf: [8192]u8 = undefined;
-    while (out.items.len < max) {
-        const n = sys.readSome(fd, &buf) orelse break;
+    while (true) {
+        // One byte past max shows the file is longer, and no read ever
+        // brings in more than the remaining capacity.
+        const room = max + 1 - out.items.len;
+        if (builtin.is_test) {
+            if (test_read_error_after) |after| {
+                if (out.items.len >= after) return error.Unreadable;
+            }
+        }
+        const want = @min(buf.len, room, if (builtin.is_test) (test_read_error_after orelse buf.len) -| out.items.len else buf.len);
+        const n = readOnce(fd, buf[0..@max(want, 1)]) orelse return error.Unreadable;
         if (n == 0) break;
+        if (out.items.len + n > max) return error.TooLarge;
         try out.appendSlice(allocator, buf[0..n]);
     }
     return try out.toOwnedSlice(allocator);
 }
+
+/// One read; null on error (EOF is 0).
+fn readOnce(fd: sys.fd_t, buf: []u8) ?usize {
+    while (true) {
+        const rc = linux.read(fd, buf.ptr, buf.len);
+        switch (linux.errno(rc)) {
+            .SUCCESS => return @intCast(rc),
+            .INTR => continue,
+            else => return null,
+        }
+    }
+}
+
+/// Test hook: after this many bytes, the next read in `readRegularAlloc` fails.
+var test_read_error_after: ?usize = null;
 
 pub const ReadError = error{ OutOfMemory, Unreadable, TooLarge };
 
@@ -245,4 +273,40 @@ test "cwd is readable" {
     const z = try a.dupeZ(u8, cwd);
     defer a.free(z);
     try std.testing.expect(isDir(z));
+}
+
+fn writeTemp(name: []const u8, bytes: []const u8) ![:0]const u8 {
+    const path = try std.fmt.allocPrintSentinel(std.testing.allocator, "/tmp/wsh-fs-{d}-{s}", .{ linux.getpid(), name }, 0);
+    errdefer std.testing.allocator.free(path);
+    if (!writeFile(path, bytes)) return error.WriteFailed;
+    return path;
+}
+
+test "readRegularAlloc never returns more than max" {
+    const a = std.testing.allocator;
+    const big = try a.alloc(u8, 8192);
+    defer a.free(big);
+    @memset(big, 'x');
+    const path = try writeTemp("big", big);
+    defer a.free(path);
+    defer _ = linux.unlink(path.ptr);
+    try std.testing.expectError(error.TooLarge, readRegularAlloc(a, path, 256));
+    // Exactly max is fine; one more byte is not.
+    const exact = (try readRegularAlloc(a, path, 8192)).?;
+    defer a.free(exact);
+    try std.testing.expectEqual(@as(usize, 8192), exact.len);
+    try std.testing.expectError(error.TooLarge, readRegularAlloc(a, path, 8191));
+}
+
+test "readRegularAlloc treats a read error after data as an error" {
+    const a = std.testing.allocator;
+    const big = try a.alloc(u8, 100);
+    defer a.free(big);
+    @memset(big, 'y');
+    const path = try writeTemp("rderr", big);
+    defer a.free(path);
+    defer _ = linux.unlink(path.ptr);
+    test_read_error_after = 10;
+    defer test_read_error_after = null;
+    try std.testing.expectError(error.Unreadable, readRegularAlloc(a, path, 4096));
 }
