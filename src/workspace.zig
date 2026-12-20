@@ -1446,15 +1446,21 @@ test "the steps follow workspace_exec on every call" {
         \\}
         \\
     );
+    // A fake `zig` on PATH lists a second step the text scan cannot see, so
+    // the two modes are told apart without running a real build.zig.
+    const bin = try scratch(arena, "execbin");
+    defer removeTree(arena, bin);
+    try fixture(arena, bin, "zig", "#!/bin/sh\necho '  sparkle   Make it shine'\necho '  glow   Extra'\n");
+    const zig_path = try std.fmt.allocPrintSentinel(arena, "{s}/zig", .{bin}, 0);
+    try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.fchmodat(linux.AT.FDCWD, zig_path.ptr, 0o755)));
     var sh = try shellAt(root);
     defer sh.deinit();
     defer reset();
+    try sh.setEnv("PATH", bin);
 
     try testing.expectEqual(@as(usize, 1), (try zigSteps(&sh)).len);
-    // With no `zig` on the (empty) PATH the listing finds nothing, which
-    // tells the exec path from the text scan.
     sh.config.workspace_exec = true;
-    try testing.expectEqual(@as(usize, 0), (try zigSteps(&sh)).len);
+    try testing.expectEqual(@as(usize, 2), (try zigSteps(&sh)).len);
     sh.config.workspace_exec = false;
     try testing.expectEqual(@as(usize, 1), (try zigSteps(&sh)).len);
 
