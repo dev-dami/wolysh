@@ -29,6 +29,21 @@ fn isOperator(c: u8) bool {
     };
 }
 
+fn allDigits(word: []const u8) bool {
+    if (word.len == 0) return false;
+    for (word) |c| if (!std.ascii.isDigit(c)) return false;
+    return true;
+}
+
+/// True when `text[i]` begins a redirection operator: `<`, `>`, or `&>`.
+fn isRedirectStart(text: []const u8, i: usize) bool {
+    return switch (text[i]) {
+        '<', '>' => true,
+        '&' => i + 1 < text.len and text[i + 1] == '>',
+        else => false,
+    };
+}
+
 fn isAssignment(word: []const u8) bool {
     if (word.len == 0 or !(std.ascii.isAlphabetic(word[0]) or word[0] == '_')) return false;
     for (word, 0..) |c, i| {
@@ -56,15 +71,30 @@ pub fn find(sh: *const Shell, buf: []const u8, cursor: usize) ?Match {
 
     var i: usize = 0;
     var command = true;
+    // Set after a redirection operator: the next word is its target, which is
+    // never a command and does not change command position (`> out cmd` is
+    // parsed by Bash as a redirection followed by the command `cmd`).
+    var redir_target = false;
     while (i < text.len) {
         const c = text[i];
         if (isBlank(c)) {
             i += 1;
             continue;
         }
+        if (isRedirectStart(text, i)) {
+            // `<`, `>`, `&>` and friends start a redirection, whose target is
+            // not a command.
+            if (c == '&') i += 1;
+            while (i < text.len and (text[i] == '<' or text[i] == '>' or text[i] == '&' or text[i] == '|')) : (i += 1) {
+                // `>&` and `>|` belong to the operator, but `>` after `&`
+                // already did.
+            }
+            redir_target = true;
+            continue;
+        }
         if (isOperator(c)) {
-            // `<` and `>` start a redirection, whose target is not a command.
-            if (c != '<' and c != '>') command = true;
+            command = true;
+            redir_target = false;
             i += 1;
             continue;
         }
@@ -93,6 +123,13 @@ pub fn find(sh: *const Shell, buf: []const u8, cursor: usize) ?Match {
         }
         if (i > text.len) i = text.len;
         const word = text[start..i];
+        if (redir_target) {
+            if (i == text.len) return null;
+            redir_target = false;
+            continue;
+        }
+        // A file descriptor number in front of a redirection (`2> err`).
+        if (!quoted and i < text.len and (text[i] == '<' or text[i] == '>') and allDigits(word)) continue;
         if (i == text.len) {
             if (!command or quoted) return null;
             const expansion = sh.getAbbr(word) orelse return null;
@@ -129,6 +166,26 @@ test "abbreviations expand only in command position" {
     try std.testing.expect(find(&sh, "ls > gco", 8) == null);
     try std.testing.expect(find(&sh, "xgco", 4) == null);
     try std.testing.expect(find(&sh, "gc", 2) == null);
+}
+
+test "a redirection target is never a command and keeps command position" {
+    var sh = try testShell();
+    defer sh.deinit();
+    // The word after a redirection operator is a file name.
+    try std.testing.expect(find(&sh, "> gco", 5) == null);
+    try std.testing.expect(find(&sh, ">> gco", 6) == null);
+    try std.testing.expect(find(&sh, "< gco", 5) == null);
+    try std.testing.expect(find(&sh, "2> gco", 6) == null);
+    try std.testing.expect(find(&sh, "&> gco", 6) == null);
+    try std.testing.expect(find(&sh, "cat <<< gco", 11) == null);
+    try std.testing.expect(find(&sh, "ls 2>&1 > gco", 13) == null);
+    // A leading redirection leaves the next real word in command position.
+    try std.testing.expect(find(&sh, "> out gco", 9) != null);
+    try std.testing.expect(find(&sh, "2> err gco", 10) != null);
+    try std.testing.expect(find(&sh, ">out gco", 8) != null);
+    // After a command it stays out of command position.
+    try std.testing.expect(find(&sh, "echo > out gco", 14) == null);
+    try std.testing.expect(find(&sh, "echo >out; gco", 14) != null);
 }
 
 test "quoted or escaped words and mid-word cursors do not expand" {
