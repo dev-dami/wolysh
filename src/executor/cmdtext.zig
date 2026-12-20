@@ -164,6 +164,8 @@ fn bodyText(arena: std.mem.Allocator, out: *List, stmts: []const ast.Stmt, level
 fn hasText(stmt: ast.Stmt) bool {
     return switch (stmt) {
         .pipeline, .fn_decl, .break_, .continue_ => true,
+        // Only a status Bash can spell: none, a number or a `$` word.
+        .return_ => |value| returnWord(value) != null,
         else => false,
     };
 }
@@ -177,8 +179,27 @@ fn stmtText(arena: std.mem.Allocator, out: *List, stmt: ast.Stmt, level: usize) 
         .fn_decl => |decl| try functionText(arena, out, decl, level),
         .break_ => |n| try keywordCount(arena, out, "break", n),
         .continue_ => |n| try keywordCount(arena, out, "continue", n),
+        .return_ => |value| {
+            try out.appendSlice(arena, "return");
+            if (value) |expr| switch (expr.*) {
+                .int => |n| try out.print(arena, " {d}", .{n}),
+                .string => |word| try out.print(arena, " {s}", .{word}),
+                .ident => |name| try out.print(arena, " {s}", .{name}),
+                else => {},
+            };
+        },
         else => {},
     }
+}
+
+/// `return`, `return N` and `return $x` have Bash's spelling; null for any
+/// other native expression.
+fn returnWord(value: ?*ast.Expr) ?void {
+    const expr = value orelse return {};
+    return switch (expr.*) {
+        .int, .string, .ident => {},
+        else => null,
+    };
 }
 
 /// `function f () \n{ \n    body\n}`: Bash reprints every definition this way,
@@ -535,6 +556,8 @@ test "here-document bodies follow the whole command" {
     try expectText("sleep 1 <<E >/dev/null\nx\nE\n", "sleep 1 <<E > /dev/null\nx\nE\n");
     try expectText("sleep 1 <<'E'\n$x\nE\n", "sleep 1 <<'E'\n$x\nE\n");
     try expectText("sleep 1 <<A <<B\na\nA\nb\nB\n", "sleep 1 <<A <<B\na\nA\nb\nB\n");
+    // Bash 5.2 prints the pipe after the body (checked against 5.2.21).
+    try expectText("cat <<E | cat\nx\nE\n", "cat <<E\nx\nE\n | cat");
     try expectText("{ sleep 1 <<E\nx\nE\n}", "{ sleep 1 <<E\nx\nE\n }");
     try expectText("{ sleep 1 <<E\nx\nE\nsleep 2; }", "{ sleep 1 <<E\nx\nE\n sleep 2; }");
 }
@@ -545,6 +568,12 @@ test "function definitions print the way Bash does" {
     try expectText("{ f() ( sleep 1 ); :; }", "{ function f () \n{ \n    ( sleep 1 )\n}; :; }");
     try expectText("{ f() { sleep 1; } >/dev/null; :; }", "{ function f () \n{ \n    sleep 1\n} > /dev/null; :; }");
     try expectText("{ f() { g() { sleep 1; }; sleep 2; }; :; }", "{ function f () \n{ \n    function g () \n    { \n        sleep 1\n    };\n    sleep 2\n}; :; }");
+}
+
+test "return keeps its status in a job's text" {
+    try expectText("{ f() { return 3; }; sleep 1; }", "{ function f () \n{ \n    return 3\n}; sleep 1; }");
+    try expectText("{ f() { sleep 2; return; }; sleep 1; }", "{ function f () \n{ \n    sleep 2;\n    return\n}; sleep 1; }");
+    try expectText("{ f() { return $?; }; sleep 1; }", "{ function f () \n{ \n    return $?\n}; sleep 1; }");
 }
 
 test "select prints like for, with $@ when it has no list" {
