@@ -225,22 +225,21 @@ fn leaderState(pid: i32) LeaderState {
 
 // --- in the background --------------------------------------------------------
 
-/// How long after a run's deadline its leader's alarm goes off.
-const alarm_slack_ms = 1000;
-
 /// A helper that runs while the shell goes on: started by `start`, read a
 /// little at a time by `poll`, and ended by `stop`. Tab uses it for answers
 /// that can take seconds (`zig build -l` on a cold cache), so the editor
 /// never waits on them.
 ///
-/// The leader is not the shell's child (`proc.launchDetached`, a double
-/// fork): `wait`, `wait -n`, job reaping and `parallel` can neither reap it
-/// nor wait for it, `jobs` and `$!` never show it, and init reaps it, so it
-/// never becomes the shell's zombie. Its exit is seen on a pidfd. The group
-/// is killed only while the leader is alive or the output is still open, so
-/// the group id is still in use by the run when the signal goes out. The
-/// shell kills it when it exits (`stop`); if the shell dies by SIGKILL, the
-/// leader's own alarm still ends it at the limit (`launchDetached`).
+/// It runs under a supervisor that is not the shell's child
+/// (`proc.launchSupervised`, a double fork): `wait`, `wait -n`, job reaping
+/// and `parallel` can neither reap it nor wait for it, `jobs` and `$!` never
+/// show it, and init reaps it, so it never becomes the shell's zombie. Its
+/// exit is seen on a pidfd, and the helper's exit status arrives as a trailer
+/// after its output (`splitTrailer`). The group is killed only while the
+/// supervisor is alive or the output is still open, so the group id is still
+/// in use by the run when the signal goes out. The shell kills it when it
+/// exits (`stop`); if the shell dies by SIGKILL, the supervisor sees the
+/// `alive` pipe close and kills the group, and its alarm does at the limit.
 pub const Background = struct {
     /// The leader and its group; 0 once it is done with.
     pid: i32,
@@ -248,12 +247,18 @@ pub const Background = struct {
     /// The process that started it; a forked subshell must not touch it.
     owner: i32,
     out_fd: i32,
+    /// The write end of the pipe the supervisor watches: its EOF means the
+    /// shell is gone.
+    alive_fd: i32,
     /// Monotonic ms after which the group is killed and the run failed.
     deadline: i64,
     max_output: usize,
     output: std.ArrayList(u8) = .empty,
     eof: bool = false,
     exited: bool = false,
+    /// Once `.done`: the helper's exit status, or null when the supervisor
+    /// wrote none (it was killed, or the output was cut at `max_output`).
+    status: ?u8 = null,
 
     pub const State = enum { running, done, failed };
 
@@ -283,14 +288,21 @@ pub const Background = struct {
             .envp = envp,
         };
         const stage = proc.Stage{ .exec = exec, .stdio = .{ .in = null_fd, .out = fds[1], .err = err_fd } };
-        // The leader's own alarm, a little past the deadline, is for when the
-        // shell is gone: while it lives, `poll` kills the whole group first.
-        const launched = proc.launchDetached(stage, @intCast(@max(limit_ms, 0) + alarm_slack_ms)) catch return closed(fds[0]);
+        var alive: [2]i32 = undefined;
+        if (linux.errno(linux.pipe2(&alive, .{ .CLOEXEC = true })) != .SUCCESS) return closed(fds[0]);
+        defer sys.closeFd(alive[0]);
+        // The supervisor's alarm is for when the shell is gone: while it
+        // lives, `poll` kills the whole group at the same deadline.
+        const launched = proc.launchSupervised(stage, alive[0], @intCast(@max(limit_ms, 0))) catch {
+            sys.closeFd(alive[1]);
+            return closed(fds[0]);
+        };
         return .{
             .pid = launched.pid,
             .pidfd = launched.pidfd,
             .owner = linux.getpid(),
             .out_fd = fds[0],
+            .alive_fd = alive[1],
             .deadline = monotonicMs() + limit_ms,
             .max_output = max_output,
         };
@@ -316,6 +328,9 @@ pub const Background = struct {
             if (!self.eof) self.drain(gpa);
             if (!self.exited) self.exited = pidfdReady(self.pidfd, 0);
             if (self.eof and self.exited) {
+                const split = splitTrailer(self.output.items);
+                self.output.shrinkRetainingCapacity(split.body.len);
+                self.status = split.status;
                 self.finish(false);
                 return .done;
             }
@@ -350,7 +365,8 @@ pub const Background = struct {
                 else => return self.closeOutput(),
             }
             if (rc == 0) return self.closeOutput();
-            const room = self.max_output -| self.output.items.len;
+            // Room for the trailer past the cap, so a full listing keeps it.
+            const room = (self.max_output + trailer_max) -| self.output.items.len;
             self.output.appendSlice(gpa, buf[0..@min(rc, room)]) catch return self.closeOutput();
             // Past the cap the rest is dropped: closing our end lets the
             // helper's next write fail, and it exits.
@@ -376,6 +392,7 @@ pub const Background = struct {
         }
         self.closeOutput();
         sys.closeFd(self.pidfd);
+        sys.closeFd(self.alive_fd);
         self.pid = 0;
     }
 
@@ -389,6 +406,7 @@ pub const Background = struct {
             } else {
                 self.closeOutput();
                 sys.closeFd(self.pidfd);
+                sys.closeFd(self.alive_fd);
                 self.pid = 0;
             }
         }
@@ -396,6 +414,26 @@ pub const Background = struct {
         self.output = .empty;
     }
 };
+
+/// The longest trailer `proc.supervisorTrailer` writes: a NUL and three
+/// digits.
+const trailer_max = 4;
+
+pub const Split = struct { body: []const u8, status: ?u8 };
+
+/// Splits a supervised run's output into what the helper printed and the
+/// exit status its supervisor appended: a NUL and the status in decimal at
+/// the very end. Without one (the supervisor was killed, the output was cut,
+/// or something the helper left running wrote after it) the status is null
+/// and the whole output is the body.
+pub fn splitTrailer(output: []const u8) Split {
+    const nul = std.mem.lastIndexOfScalar(u8, output, 0) orelse return .{ .body = output, .status = null };
+    const digits = output[nul + 1 ..];
+    if (digits.len == 0 or digits.len > trailer_max - 1) return .{ .body = output, .status = null };
+    for (digits) |c| if (!std.ascii.isDigit(c)) return .{ .body = output, .status = null };
+    const status = std.fmt.parseInt(u8, digits, 10) catch return .{ .body = output, .status = null };
+    return .{ .body = output[0..nul], .status = status };
+}
 
 /// Whether `fd` (a pidfd) is readable, that is the process exited, within
 /// `wait_ms`.
@@ -624,19 +662,100 @@ test "output past max_output is cut at the limit, not dropped with its chunk" {
     try testing.expectEqual(@as(u8, 'b'), out.?[4095]);
 }
 
-test "a background run outlives no shell: its alarm ends it past the limit unpolled" {
+test "a background run outlives no shell: its supervisor ends the group at the limit unpolled" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
+    const pidfile = try std.fmt.allocPrintSentinel(arena, "/tmp/wsh-helper-{d}-alarm.pid", .{linux.getpid()}, 0);
+    defer _ = linux.unlink(pidfile.ptr);
+    const body = try replacePid(arena, "sleep 30 &\necho $! > %s\nwait\n", pidfile);
+    const script = try scriptPath(arena, "alarm", body);
+    defer _ = linux.unlink(script.ptr);
     const started = monotonicMs();
-    const bg = Background.start(arena, "/bin/sleep", &.{ "sleep", "30" }, try testEnvp(arena), 200, 4096) orelse return error.NoStart;
-    // Never polled or stopped, as when the shell was killed by SIGKILL: only
-    // the alarm armed before `execve` can end it.
+    const bg = Background.start(arena, "/bin/sh", &.{ "sh", script }, try testEnvp(arena), 300, 4096) orelse return error.NoStart;
+    // Never polled or stopped, and `alive` kept open, as when the shell
+    // hangs: only the supervisor's alarm can end it, and it must take the
+    // program's child too.
+    defer {
+        sys.closeFd(bg.out_fd);
+        sys.closeFd(bg.pidfd);
+        sys.closeFd(bg.alive_fd);
+    }
+    try expectGone(bg.pid);
+    try testing.expect(monotonicMs() - started < 300 + 2000);
+    try expectGone(try readPidWithin(pidfile, 2000));
+}
+
+test "a background run whose shell is gone ends with its group" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const pidfile = try std.fmt.allocPrintSentinel(arena, "/tmp/wsh-helper-{d}-orphaned.pid", .{linux.getpid()}, 0);
+    defer _ = linux.unlink(pidfile.ptr);
+    const body = try replacePid(arena, "sleep 30 &\necho $! > %s\nwait\n", pidfile);
+    const script = try scriptPath(arena, "orphaned", body);
+    defer _ = linux.unlink(script.ptr);
+    const bg = Background.start(arena, "/bin/sh", &.{ "sh", script }, try testEnvp(arena), 60_000, 4096) orelse return error.NoStart;
     defer {
         sys.closeFd(bg.out_fd);
         sys.closeFd(bg.pidfd);
     }
+    const child = try readPidWithin(pidfile, 2000);
+    // What a shell killed by SIGKILL leaves: the `alive` pipe closes.
+    sys.closeFd(bg.alive_fd);
     try expectGone(bg.pid);
-    try testing.expect(monotonicMs() - started < 200 + alarm_slack_ms + 2000);
-    try testing.expect(pidfdReady(bg.pidfd, 0));
+    try expectGone(child);
+}
+
+test "a background run reports its exit status after its output" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const script = try scriptPath(arena, "status", "echo step\nexit 3\n");
+    defer _ = linux.unlink(script.ptr);
+    var bg = Background.start(arena, "/bin/sh", &.{ "sh", script }, try testEnvp(arena), 3000, 4096) orelse return error.NoStart;
+    defer bg.stop(testing.allocator);
+    try testing.expectEqual(Background.State.done, bg.poll(testing.allocator, 3000));
+    try testing.expectEqualStrings("step\n", bg.output.items);
+    try testing.expectEqual(@as(?u8, 3), bg.status);
+
+    var ok = Background.start(arena, "/bin/echo", &.{ "echo", "hi" }, try testEnvp(arena), 3000, 4096) orelse return error.NoStart;
+    defer ok.stop(testing.allocator);
+    try testing.expectEqual(Background.State.done, ok.poll(testing.allocator, 3000));
+    try testing.expectEqualStrings("hi\n", ok.output.items);
+    try testing.expectEqual(@as(?u8, 0), ok.status);
+}
+
+test "a supervisor trailer is split from the output" {
+    var buf: [8]u8 = undefined;
+    const done = try std.fmt.allocPrint(testing.allocator, "install\nrun\n{s}", .{proc.supervisorTrailer(&buf, 0)});
+    defer testing.allocator.free(done);
+    const complete = splitTrailer(done);
+    try testing.expectEqualStrings("install\nrun\n", complete.body);
+    try testing.expectEqual(@as(?u8, 0), complete.status);
+
+    const failed = splitTrailer("install\n\x00" ++ "1");
+    try testing.expectEqualStrings("install\n", failed.body);
+    try testing.expectEqual(@as(?u8, 1), failed.status);
+    try testing.expectEqual(@as(?u8, 137), splitTrailer("\x00" ++ "137").status);
+
+    // Killed before the trailer, or cut mid-way through it.
+    const missing = splitTrailer("install\nru");
+    try testing.expectEqualStrings("install\nru", missing.body);
+    try testing.expectEqual(@as(?u8, null), missing.status);
+    try testing.expectEqual(@as(?u8, null), splitTrailer("install\n\x00").status);
+    try testing.expectEqual(@as(?u8, null), splitTrailer("").status);
+    // Written after the trailer by something the helper left running.
+    try testing.expectEqual(@as(?u8, null), splitTrailer("a\x00" ++ "0late\n").status);
+    try testing.expectEqual(@as(?u8, null), splitTrailer("a\x00" ++ "999").status);
+}
+
+/// Waits up to `ms` for the script to write its pidfile.
+fn readPidWithin(path: [:0]const u8, ms: i64) !i32 {
+    const until = monotonicMs() + ms;
+    while (true) {
+        if (readPid(path)) |pid| return pid else |err| if (monotonicMs() >= until) return err;
+        const ts = linux.timespec{ .sec = 0, .nsec = 20_000_000 };
+        _ = linux.nanosleep(&ts, null);
+    }
 }

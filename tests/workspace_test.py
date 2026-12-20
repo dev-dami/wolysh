@@ -486,16 +486,54 @@ class WorkspaceTests(unittest.TestCase):
         session.write(b"exit\n")
         self.assertTrue(wait_gone(pid, 3.0), "the listing outlived the shell")
 
-    def test_a_hung_listing_ends_at_its_limit_after_the_shell_is_killed(self):
-        session, log = self.slow_zig_session("exec sleep 30", {"WSH_STEPS_LIMIT_MS": "500"})
+    def test_a_hung_listing_ends_at_once_after_the_shell_is_killed(self):
+        session, log = self.slow_zig_session("exec sleep 30", {"WSH_STEPS_LIMIT_MS": "60000"})
         session.write(b"zig build \t")
         session.read_for(0.5)
         (pid,) = self.logged_pids(log, "build -l")
-        # SIGKILL: no exit handler runs, so only the listing's own alarm,
-        # armed before it ran zig, can end it.
-        session.close()
         self.assertTrue(pid_alive(pid))
-        self.assertTrue(wait_gone(pid, 4.0), "the listing outlived a killed shell")
+        # SIGKILL: no exit handler runs, but the supervisor sees the shell's
+        # end of its pipe close and kills the group, long before the limit.
+        session.close()
+        self.assertTrue(wait_gone(pid, 3.0), "the listing outlived a killed shell")
+
+    def test_a_listing_and_its_children_end_by_the_limit_after_the_shell_is_killed(self):
+        children = self.root / "zig-children"
+        session, log = self.slow_zig_session(
+            f'sleep 300 &\necho $! >> "{children}"\nwait', {"WSH_STEPS_LIMIT_MS": "800"}
+        )
+        session.write(b"zig build \t")
+        session.read_for(0.5)
+        (pid,) = self.logged_pids(log, "build -l")
+        (child,) = [int(line) for line in children.read_text().split()]
+        self.assertTrue(pid_alive(pid))
+        self.assertTrue(pid_alive(child))
+        session.close()
+        # Past the limit, neither the listing nor what it started is left.
+        time.sleep(1.0)
+        self.assertTrue(wait_gone(pid, 3.0), "the listing outlived a killed shell")
+        self.assertTrue(wait_gone(child, 3.0), "the listing's child outlived a killed shell")
+
+    def test_a_listing_that_exits_non_zero_is_not_cached(self):
+        # It prints its steps, then fails: the steps may be partial.
+        session, log = self.slow_zig_session(
+            'if [ "$2" = "-l" ]; then\n'
+            "  printf '  sparkle   Make it shine\\n  failstep   Half\\n'\n"
+            "  exit 1\n"
+            "fi",
+            {"WSH_STEPS_LIMIT_MS": "5000"},
+        )
+        session.write(b"zig build \t")
+        session.read_for(1.0)
+        session.write(b"\x03\n")
+        session.read_for(0.5)
+        session.write(b"zig build \t")
+        shown = session.read_for(1.5)
+        self.assertNotIn("failstep", shown)
+        # The text scan still answers: `sparkle` and `shine` share an `s`.
+        self.assertIn("build s", shown)
+        self.assertEqual(1, len(self.logged_pids(log, "build -l")), "the failed listing was retried at once")
+        self.assertEqual([], session.children())
 
     def test_exec_stops_the_listing_first(self):
         session, log = self.slow_zig_session("exec sleep 30")

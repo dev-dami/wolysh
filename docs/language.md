@@ -476,9 +476,10 @@ cache, so Tab never waits for it: the listing (and `zig build --help` for
 `zig build -<Tab>`) runs in the background, Tab waits at most 150 ms and
 otherwise shows the steps read from `build.zig`, and a later Tab shows the
 real list. It runs once per `build.zig` change, in its own process group
-that `wait`, `jobs` and `$!` never see; one that prints nothing is not
-retried for 30 s, and one still running after 120 s is killed, even if the
-shell itself was killed. `exec` and `exit` stop a listing still running. A Node project's `package.json` scripts, a Makefile's targets
+that `wait`, `jobs` and `$!` never see. Only a listing that exits with
+status 0 is kept; one that fails is not retried for 30 s. One still running
+after 120 s is killed with everything it started, and so is one whose shell
+was killed. `exec` and `exit` stop a listing still running. A Node project's `package.json` scripts, a Makefile's targets
 and a compose file's services come from reading the file, not from running
 it.
 

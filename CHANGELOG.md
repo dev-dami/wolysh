@@ -159,6 +159,11 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
   Tab shows the real list. The run is invisible to `wait`, `jobs` and `$!`,
   is stopped by `exec` and `exit`, and is killed after 120 s even when the
   shell itself was killed.
+- A background `zig build -l` or `--help` runs under a small supervisor, so
+  at the 120 s limit, or as soon as the shell is gone (even by SIGKILL), its
+  whole process group ends, including anything `build.zig` started. Only a
+  listing that exits with status 0 is kept; one that fails or is killed
+  part-way is not taken for a partial step list, and is retried after 30 s.
 
 - `read -s` clears the terminal's echo before it prints the `-p` prompt, as
   Bash does, so input typed the moment the prompt appears is never echoed.
