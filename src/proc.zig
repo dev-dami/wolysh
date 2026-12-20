@@ -514,30 +514,37 @@ fn interpreterOf(path: [:0]const u8, buf: []u8) ?[]const u8 {
     return trimmed[0..end];
 }
 
-/// A program `launchDetached` started: its pid, which is also its process
-/// group, and a pidfd that turns readable once it has exited.
+/// A program `launchSupervised` started: the supervisor's pid, which is also
+/// the process group the program runs in, and a pidfd that turns readable
+/// once the supervisor has exited.
 pub const Detached = struct { pid: i32, pidfd: i32 };
 
-/// Starts `stage` as the leader of a new process group that is not the
-/// shell's child, by a double fork: an intermediate child forks the program
-/// and exits at once, and the shell reaps the intermediate before returning.
-/// The program is then init's (or a subreaper's) child, so `waitpid(-1)`
-/// never sees it: `wait`, `wait -n`, job reaping and `parallel` cannot reap
-/// it or block on it, and it never becomes the shell's zombie. A pipe tells
-/// the shell its pid; it execs only after the shell holds a pidfd on it, so
-/// the pid cannot be reused before the shell can tell whether it exited.
-/// A clone child with no exit signal looked simpler, but `execve` resets the
-/// exit signal to SIGCHLD (seen in `/proc/PID/stat`), so it does not stay
-/// hidden.
+/// Starts `stage` under a supervisor that is not the shell's child, by a
+/// double fork: an intermediate child forks the supervisor and exits at once,
+/// and the shell reaps the intermediate before returning. The supervisor is
+/// then init's (or a subreaper's) child, so `waitpid(-1)` never sees it:
+/// `wait`, `wait -n`, job reaping and `parallel` cannot reap it or block on
+/// it, and it never becomes the shell's zombie. A pipe tells the shell its
+/// pid; it goes on only after the shell holds a pidfd on it, so the pid
+/// cannot be reused before the shell can tell whether it exited. A clone
+/// child with no exit signal looked simpler, but `execve` resets the exit
+/// signal to SIGCHLD (seen in `/proc/PID/stat`), so it does not stay hidden.
 ///
-/// `limit_ms` (0 for none) arms an ITIMER_REAL alarm in the program before it
-/// execs. The timer survives `execve` and SIGALRM's default action ends the
-/// process, so the limit holds even when the shell is gone: nothing like
-/// PR_SET_PDEATHSIG survives the double fork, and a shell killed by SIGKILL
-/// can no longer stop a listing that hangs.
-pub fn launchDetached(stage: Stage, limit_ms: u64) error{ForkFailed}!Detached {
-    // The shell tells the program to go on (`go`); the intermediate tells the
-    // shell the program's pid (`report`).
+/// The supervisor is a forked shell that never execs. It leads a new process
+/// group, forks the program into it and waits. When the program exits it
+/// writes a trailer to the program's stdout, a NUL and the exit status in
+/// decimal (`supervisorTrailer`), because init, not the shell, reaps
+/// whatever the double fork started. Then, and when its alarm goes off
+/// `limit_ms` (0 for none) after the start or when `alive` (the read end of
+/// a pipe only the shell holds open for writing) reaches EOF, it kills its
+/// whole group, itself included, so anything the program left behind goes
+/// too. The alarm and the pipe hold the limit when the shell itself is gone:
+/// nothing like PR_SET_PDEATHSIG survives the double fork, and a shell killed
+/// by SIGKILL can no longer stop a listing that hangs. The caller keeps the
+/// write end of `alive`; closing it also stops the run.
+pub fn launchSupervised(stage: Stage, alive: i32, limit_ms: u64) error{ForkFailed}!Detached {
+    // The shell tells the supervisor to go on (`go`); the intermediate tells
+    // the shell the supervisor's pid (`report`).
     var go: [2]i32 = undefined;
     if (linux.errno(linux.pipe2(&go, .{ .CLOEXEC = true })) != .SUCCESS) return error.ForkFailed;
     var report: [2]i32 = undefined;
@@ -567,9 +574,7 @@ pub fn launchDetached(stage: Stage, limit_ms: u64) error{ForkFailed}!Detached {
                 if (linux.errno(n) != .SUCCESS or n != 1) linux.exit(127);
                 break;
             }
-            sys.closeFd(go[0]);
-            if (limit_ms > 0) armAlarm(limit_ms);
-            childRun(stage, stage.stdio.in, stage.stdio.out, &.{}, null);
+            supervise(stage, alive, limit_ms);
         }
         const child: i32 = @intCast(inner);
         // Both set the group, so neither has to win the race.
@@ -587,7 +592,7 @@ pub fn launchDetached(stage: Stage, limit_ms: u64) error{ForkFailed}!Detached {
     var pid: i32 = 0;
     const got = linux.read(report[0], std.mem.asBytes(&pid), @sizeOf(i32));
     if (linux.errno(got) != .SUCCESS or got != @sizeOf(i32) or pid <= 0) return error.ForkFailed;
-    // Until the byte below, the program waits, so `pid` is still its own.
+    // Until the byte below, the supervisor waits, so `pid` is still its own.
     const fd_rc = linux.pidfd_open(pid, 0);
     // Closing `go` unwritten (the defer) makes it exit without running.
     if (linux.errno(fd_rc) != .SUCCESS) return error.ForkFailed;
@@ -595,17 +600,121 @@ pub fn launchDetached(stage: Stage, limit_ms: u64) error{ForkFailed}!Detached {
     return .{ .pid = pid, .pidfd = @intCast(fd_rc) };
 }
 
-/// Kills the calling process by SIGALRM `ms` from now, across `execve`.
-fn armAlarm(ms: u64) void {
-    // A `trap '' ALRM` in the shell would be inherited as ignored.
-    setHandler(.ALRM, linux.SIG.DFL);
-    // The kernel reads a `struct itimerval` (seconds and microseconds).
-    const Timeval = extern struct { sec: isize, usec: isize };
-    const value = [2]Timeval{
-        .{ .sec = 0, .usec = 0 },
-        .{ .sec = @intCast(ms / 1000), .usec = @intCast((ms % 1000) * 1000) },
+/// The trailer the supervisor writes after the program's own output: a NUL,
+/// which a text listing never prints, then the exit status in decimal (128 +
+/// the signal for a program killed by one, as `$?` reports it).
+pub fn supervisorTrailer(buf: *[8]u8, code: u8) []const u8 {
+    return std.fmt.bufPrint(buf, "\x00{d}", .{code}) catch unreachable;
+}
+
+/// Kills the caller's whole process group, the caller included.
+fn killOwnGroup() noreturn {
+    _ = linux.kill(0, .KILL);
+    linux.exit(137);
+}
+
+fn onSupervisorAlarm(_: linux.SIG) callconv(.c) void {
+    _ = linux.kill(0, .KILL);
+}
+
+/// Closes every descriptor but those in `keep`, so the supervisor holds none
+/// of the shell's (a pipe end it kept would hold off a reader's EOF for as
+/// long as the run lasts).
+fn closeAllBut(keep: []i32) void {
+    std.mem.sort(i32, keep, {}, std.sort.asc(i32));
+    var next: i32 = 0;
+    for (keep) |fd| {
+        if (fd > next) closeRange(next, fd - 1);
+        next = fd + 1;
+    }
+    closeRange(next, std.math.maxInt(i32));
+}
+
+fn closeRange(first: i32, last: i32) void {
+    if (linux.errno(linux.close_range(first, last, .{ .UNSHARE = false, .CLOEXEC = false })) == .SUCCESS) return;
+    // Kernels before 5.9: close one at a time, up to a usual limit.
+    var fd = first;
+    while (fd <= @min(last, 4095)) : (fd += 1) _ = linux.close(fd);
+}
+
+/// The supervisor's side of `launchSupervised`; never returns.
+fn supervise(stage: Stage, alive: i32, limit_ms: u64) noreturn {
+    resetSignals();
+    // Not the shell's handlers: its SIGCHLD handler would reap the program
+    // first, and an ignored SIGCHLD reaps it before its status can be read.
+    setHandler(.CHLD, linux.SIG.DFL);
+    // A trailer written to a reader that is gone fails with EPIPE instead.
+    setHandler(.PIPE, linux.SIG.IGN);
+    var keep = [_]i32{ stage.stdio.in, stage.stdio.out, stage.stdio.err, alive };
+    var kept: usize = 0;
+    for (keep) |fd| {
+        if (fd < 0) continue;
+        keep[kept] = fd;
+        kept += 1;
+    }
+    closeAllBut(keep[0..kept]);
+
+    const rc = linux.fork();
+    if (linux.errno(rc) != .SUCCESS) killOwnGroup();
+    if (rc == 0) {
+        sys.closeFd(alive);
+        childRun(stage, stage.stdio.in, stage.stdio.out, &.{}, null);
+    }
+    const child: i32 = @intCast(rc);
+    // A forked child has no timer, so only the supervisor carries it. The
+    // handler kills the group; SIGALRM's default would end only the
+    // supervisor and leave the program running.
+    if (limit_ms > 0) {
+        setHandler(.ALRM, onSupervisorAlarm);
+        const Timeval = extern struct { sec: isize, usec: isize };
+        const value = [2]Timeval{
+            .{ .sec = 0, .usec = 0 },
+            .{ .sec = @intCast(limit_ms / 1000), .usec = @intCast((limit_ms % 1000) * 1000) },
+        };
+        _ = linux.syscall3(.setitimer, @intFromEnum(linux.ITIMER.REAL), @intFromPtr(&value), 0);
+    }
+    const empty = std.mem.zeroes(linux.sigset_t);
+    _ = linux.sigprocmask(linux.SIG.SETMASK, &empty, null);
+
+    const pidfd_rc = linux.pidfd_open(child, 0);
+    if (linux.errno(pidfd_rc) != .SUCCESS) killOwnGroup();
+    var fds = [_]linux.pollfd{
+        .{ .fd = @intCast(pidfd_rc), .events = linux.POLL.IN, .revents = 0 },
+        .{ .fd = alive, .events = linux.POLL.IN, .revents = 0 },
     };
-    _ = linux.syscall3(.setitimer, @intFromEnum(linux.ITIMER.REAL), @intFromPtr(&value), 0);
+    while (true) {
+        const n = linux.poll(&fds, fds.len, -1);
+        switch (linux.errno(n)) {
+            .SUCCESS => {},
+            .INTR => continue,
+            else => killOwnGroup(),
+        }
+        // EOF (or anything at all) on `alive`: the shell is gone.
+        if (fds[1].revents != 0) killOwnGroup();
+        if (fds[0].revents != 0) break;
+    }
+    var wstatus: u32 = 0;
+    while (true) {
+        const w = linux.wait4(child, &wstatus, 0, null);
+        switch (linux.errno(w)) {
+            .SUCCESS => break,
+            .INTR => continue,
+            else => killOwnGroup(),
+        }
+    }
+    var buf: [8]u8 = undefined;
+    const trailer = supervisorTrailer(&buf, decode(wstatus).exitCode());
+    var done: usize = 0;
+    while (done < trailer.len) {
+        const w = linux.write(stage.stdio.out, trailer[done..].ptr, trailer.len - done);
+        switch (linux.errno(w)) {
+            .SUCCESS => done += w,
+            .INTR => continue,
+            else => killOwnGroup(),
+        }
+    }
+    // Whatever the program left running goes with it.
+    killOwnGroup();
 }
 
 /// Forks every stage, wiring the pipes between them, and returns the pids.

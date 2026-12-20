@@ -616,10 +616,10 @@ fn collect(gpa: Allocator, l: *Listing, wait_ms: i64) Allocator.Error!void {
     const run = &(l.run orelse return);
     switch (run.poll(gpa, wait_ms)) {
         .running => return,
-        // The exit status is not ours to read (init reaps the run), but a
-        // failed `zig build` prints its errors to stderr, so nothing on
-        // stdout is the failure.
-        .done => if (run.output.items.len > 0) {
+        // Only a clean exit is kept: a listing that failed, was killed or
+        // was cut can be a partial step list. The status comes from the
+        // run's supervisor (`Background.status`).
+        .done => if (run.status == 0) {
             l.text = try gpa.dupe(u8, run.output.items);
         } else {
             l.retry_at = nowMs() + steps_retry_backoff_ms;
