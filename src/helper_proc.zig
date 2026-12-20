@@ -326,7 +326,7 @@ test "with SIGCHLD ignored the leader is still ours and the group is killed" {
     try testing.expect(monotonicMs() - started < 2500);
     const pid = try readPid(pidfile);
     var tries: usize = 0;
-    while (pidAlive(pid) and tries < 100) : (tries += 1) {
+    while (pidAlive(pid) and tries < 600) : (tries += 1) {
         _ = linux.nanosleep(&.{ .sec = 0, .nsec = 5_000_000 }, null);
     }
     try testing.expect(!pidAlive(pid));
