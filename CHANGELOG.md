@@ -157,6 +157,14 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
   as in Bash.
 - A last input line with no newline is end of input for `select` (prompt,
   then a newline), not a choice, as in Bash.
+- `! time cmd` now times the pipeline and negates its status, as Bash does,
+  instead of running an external `time` command; `time` and `!` can come in
+  either order and a repeated `time` reports once.
+- `select` with an empty list (`select x; do ...; done` with no positional
+  parameters) no longer prints the prompt: the loop does not run and exits 0,
+  as in Bash.
+- A last input line with no newline is end of input for `select` (prompt,
+  then a newline), not a choice, as in Bash.
 - `select` with an empty list (`select x; do ...; done` with no positional
   parameters) no longer prints the prompt: the loop does not run and exits 0,
   as in Bash.
