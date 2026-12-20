@@ -60,7 +60,7 @@ class UniversalVariables(UniversalCase):
         lines = self.store.read_text().splitlines()
         self.assertTrue(lines[0].startswith("#"))
         self.assertEqual(lines[1:], ["x\tEXPORTED\t1", "-\tPLAIN\t2"])
-        leftovers = [p.name for p in self.store.parent.iterdir() if p.name != "universal"]
+        leftovers = [p.name for p in self.store.parent.iterdir() if p.name not in ("universal", "universal.lock")]
         self.assertEqual(leftovers, [])
 
     def test_export_reaches_children_and_plain_does_not(self):
@@ -235,6 +235,49 @@ class CrossSession(UniversalCase):
         finally:
             one.close()
             two.close()
+
+
+class ConcurrentWrites(UniversalCase):
+    def spawn(self, script):
+        return subprocess.Popen([str(SHELL), "--no-config", "-c", script], env=self.env(),
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+
+    def test_two_shells_setting_fifty_variables_each_lose_none(self):
+        procs = [self.spawn(f"for i in $(seq 1 50); do universal {tag}_$i=v$i || exit 1; done") for tag in ("A", "B")]
+        for p in procs:
+            out, err = p.communicate(timeout=60)
+            self.assertEqual(p.returncode, 0, err)
+        text = self.store.read_text()
+        for tag in ("A", "B"):
+            for i in range(1, 51):
+                self.assertIn(f"\t{tag}_{i}\t", text)
+
+    def test_two_shells_adding_paths_lose_none(self):
+        dirs = {tag: [self.home / f"{tag}{i}" for i in range(15)] for tag in ("a", "b")}
+        procs = []
+        for tag, ds in dirs.items():
+            procs.append(self.spawn("; ".join(f"path add {d} 2>/dev/null || exit 1" for d in ds)))
+        for p in procs:
+            out, err = p.communicate(timeout=60)
+            self.assertEqual(p.returncode, 0, err)
+        text = self.store.read_text()
+        for ds in dirs.values():
+            for d in ds:
+                self.assertIn(str(d), text)
+
+    def test_a_held_lock_fails_the_write_without_hanging(self):
+        import fcntl
+        import time
+        self.store.parent.mkdir(parents=True)
+        with open(str(self.store) + ".lock", "w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            start = time.monotonic()
+            r = self.wsh("universal X=1; echo rc=$?")
+            elapsed = time.monotonic() - start
+        self.assertLess(elapsed, 5)
+        self.assertEqual(r.stdout, "rc=1\n", r.stderr)
+        self.assertIn("locked", r.stderr)
+        self.assertFalse(self.store.exists())
 
 
 class UniversalUnreadableStore(UniversalCase):
