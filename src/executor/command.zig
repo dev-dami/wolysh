@@ -27,14 +27,23 @@ pub fn isInternal(sh: *Shell, name: []const u8) bool {
     return isExecBuiltin(name) or builtins.isBuiltin(name) or sh.getFunc(name) != null;
 }
 
+fn autoloadPath(sh: *Shell, name: []const u8) ?[]const u8 {
+    if (std.mem.indexOfScalar(u8, name, '/') != null or isInternal(sh, name)) return null;
+    if (sh.options.expand_aliases and sh.getAlias(name) != null) return null;
+    return autoload.find(sh, sh.scratch(), name);
+}
+
+/// Whether `name` would be autoloaded, without sourcing anything.
+pub fn isAutoloadable(sh: *Shell, name: []const u8) bool {
+    return autoloadPath(sh, name) != null;
+}
+
 /// Sources `NAME.wsh` from the function path when `name` is not a function,
 /// builtin or alias, so the lookup that follows finds the function it
 /// defines. A file that does not define `name` is not sourced again, and the
 /// lookup then falls through to `PATH`. `$?` is left as it was.
 pub fn autoloadFunction(sh: *Shell, name: []const u8, run_source: RunSource) void {
-    if (std.mem.indexOfScalar(u8, name, '/') != null or isInternal(sh, name)) return;
-    if (sh.options.expand_aliases and sh.getAlias(name) != null) return;
-    const path = autoload.find(sh, sh.scratch(), name) orelse return;
+    const path = autoloadPath(sh, name) orelse return;
     autoload.markTried(sh, name);
     const saved = sh.last_status;
     _ = builtinSource(sh, &.{ "source", path }, run_source);

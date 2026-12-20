@@ -71,9 +71,11 @@ the default is `$XDG_CONFIG_HOME/wsh/functions`, else
 once and, if it defines `NAME`, the function runs with the arguments. A file
 may use `name() { ... }` or `fn name ... { }`. A file that does not define
 `NAME` is not sourced again, and the command falls through to `PATH`. The
-directories are listed once and read again when a directory changes. This
-works in scripts and `-c` as well as at the prompt, and does nothing while
-the directory does not exist.
+directories are listed once and read again when a directory changes. It runs
+in interactive shells only; scripts and `-c` behave as Bash does unless
+`wsh_autoload=1` is set in the environment or the script. A pipeline stage is
+sourced in its own process, so the file cannot change the parent shell. It does
+nothing while the directory does not exist.
 
 `funcsave NAME...` writes each defined function's source (as
 `declare -f NAME` prints it) to `NAME.wsh` in the first directory,
