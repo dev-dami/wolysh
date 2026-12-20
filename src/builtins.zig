@@ -1054,6 +1054,8 @@ pub fn runExternal(ctx: Ctx, argv: []const []const u8, path_env: []const u8) u8 
         .exec = exec,
         .stdio = .{ .in = ctx.stdin, .out = ctx.stdout, .err = ctx.stderr },
     };
+    // `command cmd` ending `-c` is exec'd like `cmd` (`Shell.mayExecInPlace`).
+    if (ctx.sh.mayExecInPlace(stage)) return ctx.sh.execInPlace(stage);
     const launched = proc.launch(arena, &.{stage}, .{
         .new_group = ctx.sh.job_control,
         .terminal_fd = if (ctx.sh.job_control) ctx.sh.tty_fd else -1,

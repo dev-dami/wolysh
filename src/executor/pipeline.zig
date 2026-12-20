@@ -78,6 +78,9 @@ fn childExecute(ctx_ptr: *anyopaque) noreturn {
 }
 
 pub fn runChain(sh: *Shell, chain: ast.Pipeline, runtime: Runtime) u8 {
+    // Of an `&&`/`||` list that ends `-c`, Bash execs only the last command.
+    const exec_last = sh.exec_candidate;
+    if (chain.links.len != 0) sh.exec_candidate = false;
     var status = runLink(sh, chain, chain.links.len != 0, runtime);
     for (chain.links, 0..) |link, index| {
         if (sh.interrupted) break;
@@ -87,7 +90,9 @@ pub fn runChain(sh: *Shell, chain: ast.Pipeline, runtime: Runtime) u8 {
             .and_ => status == 0,
             .or_ => status != 0,
         };
-        if (should_run) status = runLink(sh, link.pipeline, index + 1 < chain.links.len, runtime);
+        if (!should_run) continue;
+        if (index + 1 == chain.links.len) sh.exec_candidate = exec_last;
+        status = runLink(sh, link.pipeline, index + 1 < chain.links.len, runtime);
     }
     return status;
 }
@@ -664,6 +669,15 @@ fn waitStages(
 ) u8 {
     const interrupted_before = strict.interruptPending();
     sh.reapForCommandString();
+    if (stages.len == 1 and sh.mayExecInPlace(stages[0])) {
+        // Bash execs the last command of `-c` when it is an external one: the
+        // program takes over the shell's process, so its parent sees its
+        // exit or signal directly and its `$PPID` is the shell's parent.
+        // Nothing waits for it, so no job notice follows either.
+        const status = sh.execInPlace(stages[0]);
+        @memset(statuses, status);
+        return status;
+    }
     const launched = proc.launch(arena, stages, .{
         .new_group = sh.job_control,
         .terminal_fd = if (sh.job_control) sh.tty_fd else -1,
@@ -673,8 +687,6 @@ fn waitStages(
         return status;
     };
     @memset(statuses, 0);
-    // Bash execs the last command of `-c` when it is an external one.
-    if (sh.exec_candidate and stages.len == 1 and stages[0].exec != null) sh.final_exec = true;
     const job = sh.jobs.add(sh.gpa, launched.pgid, launched.pids, text, true) catch return 1;
     const outcome = sh.waitForegroundStages(job, statuses);
 

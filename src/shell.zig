@@ -321,7 +321,8 @@ pub const Shell = struct {
     /// (`exec.forkFree`).
     exec_candidate: bool = false,
     /// That command turned out to be an external one, which Bash runs
-    /// with `exec`: nothing waits for it, so no job notice follows.
+    /// with `exec`, and its `execve` failed: nothing waited for a child, so
+    /// no job notice follows.
     final_exec: bool = false,
     /// Active function calls, outermost first, for `caller`.
     call_frames: std.ArrayList(Frame) = .empty,
@@ -1736,6 +1737,32 @@ pub const Shell = struct {
             return;
         }
         self.writeKilledNotice(job);
+    }
+
+    /// True when the external command `stage`, the last command of `-c`
+    /// (`exec_candidate`), may replace the shell, as Bash decides in
+    /// `should_suppress_fork` once the command runs: no EXIT or ERR trap,
+    /// even an ignoring one, and no signal with a handler (a signal
+    /// `trap ''` ignores stays ignored across `execve`). The command must
+    /// run on the shell's own descriptors, as it has no redirections.
+    pub fn mayExecInPlace(self: *const Shell, stage: proc.Stage) bool {
+        if (!self.exec_candidate) return false;
+        if (stage.exec == null or stage.child_fn != null or stage.redirects.len != 0) return false;
+        if (stage.stdio.in != 0 or stage.stdio.out != 1 or stage.stdio.err != 2) return false;
+        if (self.traps[exit_trap] != null or self.traps[err_trap] != null) return false;
+        for (self.traps[1 .. max_signal + 1]) |trap| {
+            if (trap != null and trap.?.len != 0) return false;
+        }
+        return true;
+    }
+
+    /// Bash execs the last command of `-c` when it is an external one: the
+    /// program takes over the shell's process, so its parent sees its exit
+    /// or signal directly and its `$PPID` is the shell's parent. Returns
+    /// only when `execve` fails, with the status a child would have had.
+    pub fn execInPlace(self: *Shell, stage: proc.Stage) u8 {
+        self.final_exec = true;
+        return proc.execInPlace(stage);
     }
 
     /// A script or `-c` text has run to its end: Bash reads past its last

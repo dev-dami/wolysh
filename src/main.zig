@@ -171,7 +171,8 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         sh.command_string = true;
         if (options.check) return exec.checkSource(&sh, command);
         if (sh.interactive) loadInteractiveConfig(&sh, gpa, options.no_config);
-        sh.exec_last = !sh.interactive;
+        // As Bash does, `-i -c` execs its last command too.
+        sh.exec_last = true;
         const status = exec.runSource(&sh, command);
         sh.notifyAtEnd(command);
         return strict.finish(&sh, status);

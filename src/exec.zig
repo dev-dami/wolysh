@@ -67,7 +67,7 @@ fn runSourceAt(sh: *Shell, src: []const u8, line: u32) u8 {
         sh.last_status = 2;
         return 2;
     };
-    const status = runList(sh, program.stmts, true);
+    const status = runList(sh, program.stmts, program.tail);
     sh.last_status = status;
     // A `break`/`continue` with no enclosing loop must not leak into the next
     // command line.
@@ -110,22 +110,27 @@ pub const isComplete = completeness.isComplete;
 // --- statements -------------------------------------------------------------
 
 pub fn runStmts(sh: *Shell, stmts: []const ast.Stmt) u8 {
-    return runList(sh, stmts, false);
+    return runList(sh, stmts, null);
 }
 
-/// Runs `stmts`; `top_level` marks the statements of a parsed source text
+/// Runs `stmts`; `top` is given for the statements of a parsed source text
 /// (`-c`, a script, a sourced file, `eval`, a trap, an interactive line).
-fn runList(sh: *Shell, stmts: []const ast.Stmt, top_level: bool) u8 {
+fn runList(sh: *Shell, stmts: []const ast.Stmt, top: ?ast.Tail) u8 {
     var status: u8 = 0;
     var previous_line: u32 = 0;
+    const top_level = top != null;
     // Only the text of `-c` itself, not an `eval`, `.` or function body in it.
-    const exec_last = top_level and sh.exec_last;
+    const exec_last = if (top) |tail| sh.exec_last and tail.at_end and !tail.after_amp else false;
     sh.exec_last = false;
+    // A list run while the last command of `-c` is being prepared (a command
+    // substitution in its words, a DEBUG trap) leaves it a candidate.
+    const outer_candidate = sh.exec_candidate;
     sh.exec_candidate = false;
+    defer sh.exec_candidate = outer_candidate;
     for (stmts, 0..) |stmt, stmt_index| {
         if (sh.interrupted) return 130;
         sh.runPendingTraps();
-        if (exec_last and stmt_index + 1 == stmts.len) sh.exec_candidate = forkFree(sh, stmt);
+        if (exec_last and stmt_index + 1 == stmts.len) sh.exec_candidate = forkFree(stmt, top.?.starts_line);
         // A coprocess that has exited loses its variables only where Bash
         // reaps jobs: before each top-level command of a parsed text, in
         // loops (`runFor`, `runWhile`, ...) and after waiting for a foreground
@@ -166,23 +171,22 @@ fn stopRequested(sh: *const Shell) bool {
 
 /// True when Bash would run `stmt`, the last command of `bash -c`, with
 /// `exec` instead of a fork (`should_suppress_fork`): a single simple
-/// command without redirects, `!` or `time`, when no trap is set. Bash then
-/// never waits for it, so the notice of a job a signal killed is not
-/// printed.
-fn forkFree(sh: *const Shell, stmt: ast.Stmt) bool {
-    const line = switch (stmt) {
+/// command without redirects, `!` or `time`. When the statement starts its
+/// line, the last command of an `&&`/`||` list counts too, as Bash execs the
+/// second command of the last connection it parsed. The traps are checked
+/// when the command runs (`pipeline.execAllowed`), as `trap ... && cmd` may
+/// set one.
+fn forkFree(stmt: ast.Stmt, starts_line: bool) bool {
+    const chain = switch (stmt) {
         .pipeline => |p| p,
         else => return false,
     };
+    if (chain.links.len != 0 and !starts_line) return false;
+    const line = if (chain.links.len != 0) chain.links[chain.links.len - 1].pipeline else chain;
     if (line.background or line.negate or line.time != .none) return false;
-    if (line.links.len != 0 or line.commands.len != 1) return false;
+    if (line.commands.len != 1) return false;
     const cmd = line.commands[0];
-    if (cmd.subshell != null or cmd.group != null or cmd.compound != null or cmd.redirects.len != 0) return false;
-    for (sh.traps) |trap| {
-        // An ignored signal (`trap '' SIG`) does not count.
-        if (trap != null and trap.?.len != 0) return false;
-    }
-    return true;
+    return cmd.subshell == null and cmd.group == null and cmd.compound == null and cmd.coproc == null and cmd.redirects.len == 0;
 }
 
 /// The source line a statement starts on, or 0 when the parser did not

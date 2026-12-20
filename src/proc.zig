@@ -506,6 +506,23 @@ fn childRun(stage: Stage, fd_in: i32, fd_out: i32, pipes: []const [2]i32, group:
 
 /// Replaces the forked child with `e`, reporting a failure the way bash does.
 pub fn execReplace(e: *const Exec) noreturn {
+    linux.exit(tryExec(e));
+}
+
+/// Runs the external command of `stage` in place of the shell, as Bash runs
+/// the last command of `-c`: the stage has no redirections and uses the
+/// shell's standard descriptors. Like a forked child it gets the default
+/// signal dispositions back. Returns only when `execve` fails, with the
+/// status a child would have exited with, after reporting why.
+pub fn execInPlace(stage: Stage) u8 {
+    for (stage.close_in_child) |fd| _ = linux.close(fd);
+    resetSignals();
+    return tryExec(stage.exec.?);
+}
+
+/// `execve` of `e`, falling back to its script runner; on failure, reports
+/// why and returns the exit status.
+fn tryExec(e: *const Exec) u8 {
     const err = linux.errno(linux.execve(e.path, e.argv, e.envp));
     if (err == .NOEXEC) {
         if (e.shell_path) |sh| {
@@ -515,7 +532,7 @@ pub fn execReplace(e: *const Exec) noreturn {
     var buf: [linux.PATH_MAX + 512]u8 = undefined;
     const failure = describeExecFailure(&buf, std.mem.span(e.path), err);
     _ = linux.write(2, failure.text.ptr, failure.text.len);
-    linux.exit(failure.status);
+    return failure.status;
 }
 
 pub const ExecFailure = struct {
