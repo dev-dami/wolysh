@@ -51,6 +51,7 @@ test {
     _ = @import("config_cmd.zig");
     _ = @import("node.zig");
     _ = @import("workspace.zig");
+    _ = @import("helper_proc.zig");
     _ = @import("builtins/shopt.zig");
     _ = @import("executor/redirect.zig");
     _ = @import("executor/procsub.zig");

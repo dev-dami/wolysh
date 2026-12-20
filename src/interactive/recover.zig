@@ -13,6 +13,7 @@ const ports = @import("../builtins/ports.zig");
 const command_suggest = @import("../command_suggest.zig");
 const fs = @import("../fs.zig");
 const fuzzy = @import("../fuzzy.zig");
+const helper_proc = @import("../helper_proc.zig");
 const highlight = @import("highlight.zig");
 const proc = @import("../proc.zig");
 const sys = @import("../sys.zig");
@@ -472,79 +473,13 @@ fn monotonicMs() u64 {
     return @as(u64, @intCast(ts.sec)) * 1000 + @as(u64, @intCast(ts.nsec)) / 1_000_000;
 }
 
-/// Runs the handler with `name` on its argument list, collecting its standard
-/// output. The wait is bounded by `timeout_ms`: it polls the pipe, and on
-/// expiry kills the child, reaps it and returns null.
+/// Runs `handler name` and returns what it printed, or null past
+/// `timeout_ms`. The shared helper runner kills the whole group at the
+/// deadline and reaps it, so a stalled handler cannot hold up the prompt.
 fn runHandler(arena: std.mem.Allocator, sh: *Shell, handler: []const u8, name: []const u8, timeout_ms: u32) ?[]const u8 {
-    const null_fd = sys.openRead("/dev/null") orelse return null;
-    defer sys.closeFd(null_fd);
-    var fds: [2]i32 = .{ -1, -1 };
-    if (linux.errno(linux.pipe2(&fds, .{ .CLOEXEC = true })) != .SUCCESS) return null;
-
-    const exec = arena.create(proc.Exec) catch {
-        sys.closeFd(fds[0]);
-        sys.closeFd(fds[1]);
-        return null;
-    };
     const argv: []const []const u8 = &.{ handler, name };
-    exec.* = .{
-        .path = (arena.dupeZ(u8, handler) catch return null).ptr,
-        .argv = proc.buildArgv(arena, argv) catch return null,
-        .envp = sh.buildEnvp(arena) catch return null,
-    };
-    const stage = proc.Stage{ .exec = exec, .stdio = .{ .in = null_fd, .out = fds[1], .err = null_fd } };
-    const launched = proc.launch(arena, &.{stage}, .{ .new_group = false }) catch {
-        sys.closeFd(fds[0]);
-        sys.closeFd(fds[1]);
-        return null;
-    };
-    sys.closeFd(fds[1]);
-
-    const max_output = 4096;
-    const deadline = monotonicMs() + timeout_ms;
-    var out: std.ArrayList(u8) = .empty;
-    var buf: [1024]u8 = undefined;
-    var timed_out = false;
-    while (true) {
-        const now = monotonicMs();
-        if (now >= deadline) {
-            timed_out = true;
-            break;
-        }
-        var poll_fds = [_]linux.pollfd{.{ .fd = fds[0], .events = linux.POLL.IN, .revents = 0 }};
-        const ready = linux.poll(&poll_fds, 1, @intCast(deadline - now));
-        if (linux.errno(ready) == .INTR) continue;
-        if (linux.errno(ready) != .SUCCESS) break;
-        if (ready == 0) {
-            timed_out = true;
-            break;
-        }
-        const n = sys.readSome(fds[0], &buf) orelse break;
-        if (n == 0 or out.items.len + n > max_output) break;
-        out.appendSlice(arena, buf[0..n]) catch break;
-    }
-    sys.closeFd(fds[0]);
-    // The deadline is enforced on the process, not the pipe: a handler that
-    // closed stdout, or wrote too much, may still be running. Wait for it
-    // without blocking, then kill and reap.
-    const exited = reapBy(launched.pids[0], deadline);
-    if (timed_out or !exited) return null;
-    return out.items;
-}
-
-/// Waits for `pid` with `WNOHANG` until `deadline` (monotonic ms). A child
-/// still running then is killed with SIGKILL and reaped. True when it exited
-/// on its own in time. Never makes a blocking wait before the kill.
-fn reapBy(pid: i32, deadline: u64) bool {
-    while (true) {
-        if (proc.waitPid(pid, linux.W.NOHANG) != null) return true;
-        if (monotonicMs() >= deadline) break;
-        const nap = linux.timespec{ .sec = 0, .nsec = 2_000_000 };
-        _ = linux.nanosleep(&nap, null);
-    }
-    _ = linux.kill(pid, .KILL);
-    _ = proc.waitPid(pid, 0);
-    return false;
+    const envp = sh.buildEnvp(arena) catch return null;
+    return helper_proc.run(arena, handler, argv, envp, .{ .timeout_ms = timeout_ms, .max_output = 4096 });
 }
 
 /// The package named in a `command-not-found` report. Ubuntu says
@@ -835,13 +770,26 @@ test "a handler that closes stdout and keeps running is killed at the deadline" 
     var fixture = try Fixture.init();
     defer fixture.deinit();
     const arena = fixture.arena();
-    const script = try scriptFile(arena, "closer.sh", "exec 1>&-\nsleep 30\n");
+    const pidfile = try std.fmt.allocPrintSentinel(arena, "/tmp/wsh-rec-{d}-closer.pid", .{linux.getpid()}, 0);
+    defer _ = linux.unlink(pidfile.ptr);
+    // The `sleep` is a child of the handler, not the handler itself: the whole
+    // group has to go, or it is left running for 30 seconds.
+    const text = try std.fmt.allocPrint(arena, "exec 1>&-\nsleep 30 &\necho $! > {s}\nwait\n", .{pidfile});
+    const script = try scriptFile(arena, "closer.sh", text);
     defer _ = linux.unlink(script.ptr);
     const started = monotonicMs();
     const output = runHandler(arena, &fixture.sh, "/bin/sh", script, 300);
     const elapsed = monotonicMs() - started;
     try testing.expect(output == null);
     try testing.expect(elapsed < 1500);
+    const bytes = (try fs.readFileAlloc(arena, pidfile, 64)).?;
+    const child = try std.fmt.parseInt(i32, std.mem.trim(u8, bytes, " \n"), 10);
+    var tries: usize = 0;
+    while (tries < 100) : (tries += 1) {
+        if (linux.errno(linux.kill(child, @enumFromInt(0))) != .SUCCESS) break;
+        _ = linux.nanosleep(&.{ .sec = 0, .nsec = 5_000_000 }, null);
+    }
+    try testing.expect(linux.errno(linux.kill(child, @enumFromInt(0))) != .SUCCESS);
 }
 
 test "a handler that floods its output is killed at the deadline" {
