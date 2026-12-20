@@ -118,9 +118,14 @@ pub fn runStmts(sh: *Shell, stmts: []const ast.Stmt) u8 {
 fn runList(sh: *Shell, stmts: []const ast.Stmt, top_level: bool) u8 {
     var status: u8 = 0;
     var previous_line: u32 = 0;
+    // Only the text of `-c` itself, not an `eval`, `.` or function body in it.
+    const exec_last = top_level and sh.exec_last;
+    sh.exec_last = false;
+    sh.exec_candidate = false;
     for (stmts, 0..) |stmt, stmt_index| {
         if (sh.interrupted) return 130;
         sh.runPendingTraps();
+        if (exec_last and stmt_index + 1 == stmts.len) sh.exec_candidate = forkFree(sh, stmt);
         // A coprocess that has exited loses its variables only where Bash
         // reaps jobs: before each top-level command of a parsed text, in
         // loops (`runFor`, `runWhile`, ...) and after waiting for a foreground
@@ -135,7 +140,13 @@ fn runList(sh: *Shell, stmts: []const ast.Stmt, top_level: bool) u8 {
             const line = stmtLine(stmt);
             // This is also where a script drops the jobs `wait %N` reported,
             // so `wait %1; wait %1` on one line reports the status twice.
-            if (stmt_index == 0 or (line != 0 and previous_line != 0 and line != previous_line)) sh.reapCoprocs();
+            if (stmt_index == 0 or (line != 0 and previous_line != 0 and line != previous_line)) {
+                // Bash's `shell_getc` tells about jobs a signal killed each
+                // time it reads a new line, before the line runs.
+                if (line != 0) sh.current_line = line;
+                sh.notifyKilledJobs();
+                sh.reapCoprocs();
+            }
             if (line != 0) previous_line = line;
         }
         // `set -n`: commands are read but not run (an interactive shell ignores it).
@@ -151,6 +162,27 @@ fn runList(sh: *Shell, stmts: []const ast.Stmt, top_level: bool) u8 {
 /// `exit`, `return` or Ctrl-C: the enclosing lists and loops unwind.
 fn stopRequested(sh: *const Shell) bool {
     return sh.should_exit or sh.return_pending or sh.interrupted;
+}
+
+/// True when Bash would run `stmt`, the last command of `bash -c`, with
+/// `exec` instead of a fork (`should_suppress_fork`): a single simple
+/// command without redirects, `!` or `time`, when no trap is set. Bash then
+/// never waits for it, so the notice of a job a signal killed is not
+/// printed.
+fn forkFree(sh: *const Shell, stmt: ast.Stmt) bool {
+    const line = switch (stmt) {
+        .pipeline => |p| p,
+        else => return false,
+    };
+    if (line.background or line.negate or line.time != .none) return false;
+    if (line.links.len != 0 or line.commands.len != 1) return false;
+    const cmd = line.commands[0];
+    if (cmd.subshell != null or cmd.group != null or cmd.compound != null or cmd.redirects.len != 0) return false;
+    for (sh.traps) |trap| {
+        // An ignored signal (`trap '' SIG`) does not count.
+        if (trap != null and trap.?.len != 0) return false;
+    }
+    return true;
 }
 
 /// The source line a statement starts on, or 0 when the parser did not

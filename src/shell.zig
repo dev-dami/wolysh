@@ -314,6 +314,15 @@ pub const Shell = struct {
     options: Options = .{},
     /// Source line of the statement being executed, for `$LINENO`.
     current_line: u32 = 0,
+    /// Set for `-c` until its text starts running: its last command is
+    /// where Bash execs instead of forking.
+    exec_last: bool = false,
+    /// The last command of `-c` is running and may be one Bash execs
+    /// (`exec.forkFree`).
+    exec_candidate: bool = false,
+    /// That command turned out to be an external one, which Bash runs
+    /// with `exec`: nothing waits for it, so no job notice follows.
+    final_exec: bool = false,
     /// Active function calls, outermost first, for `caller`.
     call_frames: std.ArrayList(Frame) = .empty,
     /// Non-zero while running a condition: an `if`/`while`/`until` test, a
@@ -1475,7 +1484,7 @@ pub const Shell = struct {
                         if (statuses) |out| {
                             if (idx < out.len) out[idx] = st.exitCode();
                         }
-                        job.pids[idx] = 0;
+                        endProcess(job, idx, st);
                     },
                     .stopped => {
                         stopped_signal = st.sig;
@@ -1517,7 +1526,10 @@ pub const Shell = struct {
         self.takeTerminal();
         // Bash reaps every finished child while it waits for a foreground
         // one, so a coprocess that exited meanwhile loses its variables here.
-        self.reapCoprocs();
+        // The sweep of reported jobs waits for the caller: dropping a job
+        // here would move `job` in the table under it.
+        if (self.coproc_list.items.len != 0) self.reapJobs();
+        self.notifyKilledJobs();
         // Ctrl-C reached the job, not the shell; stop the command line too,
         // unless the user trapped SIGINT.
         if (self.interactive and last_signal == @intFromEnum(linux.SIG.INT) and self.getTrap(@intFromEnum(linux.SIG.INT)) == null) {
@@ -1642,21 +1654,22 @@ pub const Shell = struct {
 
     /// Reaps finished and stopped background jobs without blocking.
     pub fn reapJobs(self: *Shell) void {
+        self.reapJobStates(false);
+        self.forgetFinishedCoprocs();
+    }
+
+    /// `reapJobs` without the coprocess cleanup, optionally leaving the
+    /// foreground job to its own wait.
+    fn reapJobStates(self: *Shell, skip_foreground: bool) void {
         for (self.jobs.jobs.items) |*job| {
-            if (job.state == .done) continue;
+            if (job.state == .done or (skip_foreground and job.foreground)) continue;
             var any_stopped = false;
 
-            for (job.pids, 0..) |*pid, idx| {
-                if (pid.* == 0) continue;
+            for (job.pids, 0..) |pid, idx| {
+                if (pid == 0) continue;
                 const st = takeExit(job, idx, linux.W.NOHANG | self.stopReports()) orelse continue;
                 switch (st.kind) {
-                    .exited, .signaled => {
-                        if (idx + 1 == job.pids.len) {
-                            job.status = st.exitCode();
-                            job.signal = if (st.kind == .signaled) st.sig else null;
-                        }
-                        pid.* = 0;
-                    },
+                    .exited, .signaled => endProcess(job, idx, st),
                     .stopped => {
                         any_stopped = true;
                         job.signal = st.sig;
@@ -1678,7 +1691,74 @@ pub const Shell = struct {
                 self.jobs.markStopped(job);
             }
         }
-        self.forgetFinishedCoprocs();
+    }
+
+    /// A shell without a terminal tells about a background job a signal
+    /// killed after its next foreground wait, as Bash's
+    /// `notify_of_job_status` does: `NAME: line N: 4242 Killed  sleep 5`.
+    /// The job is then marked reported, so it leaves the table at the next
+    /// sweep. Jobs that ended normally stay unreported, as in Bash.
+    pub fn notifyKilledJobs(self: *Shell) void {
+        if (self.interactive or self.final_exec or self.jobs.count() == 0) return;
+        self.reapJobStates(true);
+        for (self.jobs.jobs.items) |*job| {
+            if (job.foreground or job.state != .done or job.notified or job.signal == null) continue;
+            self.reportKilled(job);
+        }
+    }
+
+    /// Reports one finished background job a signal killed, in a shell
+    /// without a terminal, and marks it reported. Bash says nothing for
+    /// SIGINT, SIGPIPE and SIGTERM, nor for a signal the shell traps.
+    pub fn reportKilled(self: *Shell, job: *jobs.Job) void {
+        if (self.interactive) return;
+        const sig = job.signal orelse return;
+        job.notified = true;
+        if (sig == 2 or sig == 13 or sig == 15 or self.getTrap(sig) != null) return;
+        self.writeKilledNotice(job);
+    }
+
+    /// Tells how a foreground job a signal killed ended, before it leaves
+    /// the table. Bash prints the bare signal name interactively, and for
+    /// SIGTERM or a trapped signal in a script; otherwise a script gets the
+    /// `NAME: line N: 4242 Killed  cmd` notice. SIGINT and SIGPIPE are
+    /// silent.
+    pub fn reportForegroundSignal(self: *Shell, job: *jobs.Job) void {
+        const sig = job.signal orelse return;
+        job.state = .done;
+        // Bash exec'd this command, so its own parent reports the signal.
+        if (sig == 2 or sig == 13 or self.final_exec) return;
+        if (self.interactive or sig == 15 or self.getTrap(sig) != null) {
+            var buf: [64]u8 = undefined;
+            const core: []const u8 = if (job.core) " (core dumped)" else "";
+            const line = std.fmt.bufPrint(&buf, "{s}{s}\n", .{ jobs.signalDescription(sig), core }) catch return;
+            sys.writeStr(self.default_err, line);
+            return;
+        }
+        self.writeKilledNotice(job);
+    }
+
+    /// A script or `-c` text has run to its end: Bash reads past its last
+    /// line, so a pending notice names the line after it.
+    /// `exit` ends the shell without reading on, so it reports nothing.
+    pub fn notifyAtEnd(self: *Shell, text: []const u8) void {
+        if (self.should_exit) return;
+        var lines: usize = std.mem.count(u8, text, "\n");
+        if (text.len != 0 and text[text.len - 1] != '\n') lines += 1;
+        self.current_line = @intCast(@min(lines + 1, std.math.maxInt(u32)));
+        self.notifyKilledJobs();
+    }
+
+    fn writeKilledNotice(self: *Shell, job: *const jobs.Job) void {
+        var buf: [4096]u8 = undefined;
+        var name = if (self.script_name.len != 0) self.script_name else "wsh";
+        // A function a `-c` text defines has no source file, and Bash names
+        // it `environment` while one runs.
+        if (self.command_string and self.call_depth > 0) name = "environment";
+        // Bash does not print `0` for a line number.
+        const prefix = std.fmt.bufPrint(&buf, "{s}: line {d}: ", .{ name, @max(self.current_line, 1) }) catch return;
+        const line = jobs.formatJob(buf[prefix.len..], job, ' ', .notice);
+        sys.writeStr(self.default_err, buf[0 .. prefix.len + line.len]);
     }
 
     /// Takes the kernel's exit status of background processes that have
@@ -1694,9 +1774,22 @@ pub const Shell = struct {
                 if (pid == 0 or slot.* != null) continue;
                 // No stop or continue reports: those stay for `reapJobs`.
                 const st = proc.waitPid(pid, linux.W.NOHANG) orelse continue;
-                slot.* = .{ .status = st.exitCode(), .signal = if (st.kind == .signaled) st.sig else null };
+                slot.* = .{ .status = st.exitCode(), .signal = if (st.kind == .signaled) st.sig else null, .core = st.core };
             }
         }
+    }
+
+    /// Records that `job.pids[idx]` ended: the job's status when it is the
+    /// last process, and the process's own end for the long listings.
+    fn endProcess(job: *jobs.Job, idx: usize, st: proc.Status) void {
+        const signal: ?u32 = if (st.kind == .signaled) st.sig else null;
+        if (idx + 1 == job.pids.len) {
+            job.status = st.exitCode();
+            job.signal = signal;
+            job.core = st.core;
+        }
+        if (idx < job.exits.len) job.exits[idx] = .{ .status = st.exitCode(), .signal = signal, .core = st.core };
+        job.pids[idx] = 0;
     }
 
     /// The status of `job.pids[idx]`: the exit `collectExits` kept, else
@@ -1705,7 +1798,7 @@ pub const Shell = struct {
         if (idx < job.exits.len) {
             if (job.exits[idx]) |kept| {
                 job.exits[idx] = null;
-                if (kept.signal) |sig| return .{ .kind = .signaled, .sig = sig };
+                if (kept.signal) |sig| return .{ .kind = .signaled, .sig = sig, .core = kept.core };
                 return .{ .kind = .exited, .code = kept.status };
             }
         }
@@ -1737,8 +1830,9 @@ pub const Shell = struct {
         if (self.jobs.count() == 0) return;
         if (!self.command_string or self.interactive or self.job_control) return self.collectExits();
         self.reapJobs();
+        // A job a signal killed stays until its notice is printed.
         for (self.jobs.jobs.items) |*job| {
-            if (job.state == .done) job.notified = true;
+            if (job.state == .done and job.signal == null) job.notified = true;
         }
         self.jobs.sweep(self.gpa);
     }
@@ -1806,11 +1900,7 @@ pub const Shell = struct {
                 const status = event.status;
                 switch (status.kind) {
                     .exited, .signaled => {
-                        if (index + 1 == job.pids.len) {
-                            job.status = status.exitCode();
-                            job.signal = if (status.kind == .signaled) status.sig else null;
-                        }
-                        pid.* = 0;
+                        endProcess(job, index, status);
                         var alive = false;
                         for (job.pids) |candidate| {
                             if (candidate != 0) alive = true;

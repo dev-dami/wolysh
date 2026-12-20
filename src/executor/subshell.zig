@@ -30,6 +30,12 @@ fn child(ctx_ptr: *anyopaque) noreturn {
     sh.return_pending = false;
     sh.break_pending = false;
     sh.continue_pending = false;
+    // `( jobs )`, `{ jobs; } | cat` and `$( (jobs) )` list nothing in
+    // Bash: a subshell starts without the parent's jobs. A lone builtin in
+    // a pipeline (`jobs | cat`) or `$(jobs)` still sees them, as in Bash.
+    sh.jobs.forgetAll();
+    // Its coprocesses' variables stay, but no longer follow the jobs.
+    sh.coproc_list.clearRetainingCapacity();
     strict.enterSubshell(sh);
     payload.scope.apply() catch linux.exit(1);
     strict.exitChild(sh, payload.run_statements(sh, payload.statements));
