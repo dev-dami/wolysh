@@ -149,6 +149,19 @@ class AutoloadTests(unittest.TestCase):
         r = self.wsh("g", env={"wsh_function_path": str(target)})
         self.assertEqual(r.stdout, "g\n", r.stderr)
 
+    def test_funcsave_keeps_a_symlinked_target_and_is_world_readable(self):
+        victim = self.home / "victim"
+        victim.write_text("precious\n")
+        self.funcs.mkdir(parents=True, exist_ok=True)
+        (self.funcs / "f.wsh").symlink_to(victim)
+        r = self.wsh("f() { echo saved; }; funcsave f; echo rc=$?")
+        self.assertEqual(r.stdout, "rc=0\n", r.stderr)
+        self.assertEqual(victim.read_text(), "precious\n")
+        saved = self.funcs / "f.wsh"
+        self.assertFalse(saved.is_symlink())
+        self.assertIn("f() { echo saved", saved.read_text())
+        self.assertEqual(saved.stat().st_mode & 0o777, 0o644)
+
     def test_funcsave_of_a_non_function_fails(self):
         r = self.wsh("funcsave nope; echo rc=$?")
         self.assertEqual(r.stdout, "rc=1\n")

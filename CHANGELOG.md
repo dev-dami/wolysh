@@ -106,6 +106,12 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
   so typing no longer flickers. Wrapped, multi-line, menu and resized frames
   still repaint in full.
 
+### Fixed
+
+- `funcsave` and the other atomic writers create their temporary file with a
+  random name, exclusively and without following symlinks, and `funcsave` no
+  longer writes through a symlinked `NAME.wsh` (the link is replaced).
+
 ## [0.7.0] - 2026-12-01
 
 ### Added
