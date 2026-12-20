@@ -11,8 +11,8 @@
 //! `=@TAG<TAB>BRANCH`, with tab, `\` and newline escaped. A v3 reader looks a
 //! status line's tag up among the entries and drops the line when none has it,
 //! and no entry's tag starts with `@`, so an older wsh skips the branch line
-//! and can append to the file; it only loses the branches when it trims or
-//! forgets, as it rewrites the file from the lines it understands. (A v4 header
+//! and can append to the file; it only loses the branches when it trims,
+//! forgets or runs `history -w`, as it rewrites the file from the lines it understands. (A v4 header
 //! once existed, with the branch inside the entry line; it made an older wsh
 //! treat the file as plain and rewrite every line as a command. Such a file
 //! still loads and is rewritten as v3 on the next append.)
@@ -464,7 +464,12 @@ pub const History = struct {
     /// then a known failure as an untagged status line. Only the failure is
     /// kept, as that is all ranking uses.
     fn writeCopy(self: *const History, allocator: std.mem.Allocator, out: *std.ArrayList(u8), index: usize) !void {
-        const m = self.meta.items[index];
+        var m = self.meta.items[index];
+        // A branch hangs on a tag, and an entry loaded from the file has
+        // none (`seq` is this session's counter). Give it one from the top
+        // half of the sequence space, which a live session never reaches, so
+        // `history -w` keeps the branch of every entry it copies.
+        if (m.seq == 0 and m.branch.len != 0) m.seq = 0x8000_0000 | @as(u32, @intCast(@min(index + 1, 0x7fff_ffff)));
         try writeEntryLine(allocator, out, self.entries.items[index], m);
         if (m.failed) try out.appendSlice(allocator, "=\t1\t0\n");
     }
@@ -1544,6 +1549,32 @@ test "history records the branch in a side line and round-trips it, tabs include
     try std.testing.expectEqualStrings("feat/we\tird", r.meta.items[0].branch);
     try std.testing.expectEqualStrings("", r.meta.items[1].branch);
     try std.testing.expectEqualStrings("/w", r.meta.items[1].cwd);
+}
+
+test "history -w keeps the branch of entries loaded from the file" {
+    const a = std.testing.allocator;
+    var dir: TestDir = .{};
+    try dir.init("wbranch");
+    const path = try dir.file("history");
+    const copy = try dir.file("copy");
+    defer dir.deinit(&.{ "history", "copy" });
+    var w = History{};
+    defer w.deinit(a);
+    const entry = (try w.recordEntered(a, "make test", .{}, "/w")).?.entry;
+    w.meta.items[0].branch = try a.dupe(u8, "feat/x");
+    try w.appendToFile(a, path, entry);
+
+    var loaded = History{};
+    defer loaded.deinit(a);
+    try loaded.load(a, path);
+    try loaded.writeFile(a, copy);
+
+    var again = History{};
+    defer again.deinit(a);
+    try again.load(a, copy);
+    try std.testing.expectEqual(@as(usize, 1), again.count());
+    try std.testing.expectEqualStrings("make test", again.get(0));
+    try std.testing.expectEqualStrings("feat/x", again.meta.items[0].branch);
 }
 
 test "a v4 file loads with its branch and becomes v3 with side lines on the first append" {
