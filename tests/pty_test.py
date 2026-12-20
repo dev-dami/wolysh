@@ -516,7 +516,7 @@ def main():
           s.read_until(("WHICH=" + venv_root + "/.venv/bin/venvpython").encode()))
 
     s.clear()
-    s.send("cd /tmp\r")
+    s.send(f"cd {os.getcwd()}\r")
     s.read_until(b"\xe2\x9d\xaf")
     # Outside the project again, `env` is what the shell would give a child:
     # no VIRTUAL_ENV and no virtualenv on PATH. The typed lines avoid `$`, so
