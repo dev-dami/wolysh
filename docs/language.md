@@ -204,8 +204,27 @@ built-in colour.
 | Home / End, `Ctrl-A` / `Ctrl-E` | Start / end of the current line; End and `Ctrl-E` at the end accept the suggestion |
 | `Ctrl-U` / `Ctrl-K` | Kill to the start / end of the current line |
 | Alt-Enter | Insert a new line without running the command |
+| `Ctrl-_` / Alt-/ / `Ctrl-Shift-Z` | Undo / redo (Alt-/ and Ctrl-Shift-Z, where the terminal sends it; vi normal mode uses `u` and `Ctrl-R`) |
+| Alt-R | Bring back the line `Ctrl-C` cancelled (`recall-cancelled`) |
 | `Ctrl-C` / `Ctrl-D` | Cancel line / exit on empty input |
 | `Ctrl-Z` | Suspend the foreground job |
+
+`Ctrl-C` keeps the line it cancels (it never enters history). At the next
+prompt, Up on an empty line offers that line first and then your history, and
+Alt-R brings it back too. Only one line is kept; running any command drops it.
+Redo steps forward after an undo; typing anything else clears what undo could
+redo.
+
+While a word under the cursor has an unquoted `*`, `?` or `[...]` and is an
+argument, a dim hint after the line shows how many paths it matches
+(`→ 12 files`, `→ no match`, `→ 1000+ files`). It is worked out once per word,
+stops counting at 1000, and is skipped for `**` patterns and for directories on
+network file systems. A history suggestion takes the place of the hint, and Tab
+completes the word as before.
+
+Enter on an unfinished command (an open quote, `if` or `{`, a trailing `|`,
+`&&`, `||` or `\`, an open heredoc) starts the next line, indented by the
+nesting so far, instead of running it. `Ctrl-C` cancels.
 
 When Tab finds several candidates and no longer common prefix to insert, a
 completion menu opens below the command line. It lays the candidates out in

@@ -29,6 +29,9 @@ pub const Options = struct {
     nocase: bool = false,
     globstar: bool = true,
     extglob: bool = true,
+    /// Stop collecting once this many matches are found; 0 means no limit.
+    /// The line editor's preview uses it to count without listing a tree.
+    limit: usize = 0,
 
     fn matching(self: Options) MatchOptions {
         return .{ .nocase = self.nocase, .extglob = self.extglob };
@@ -343,6 +346,10 @@ const Ctx = struct {
     opts: Options,
     /// The pattern ended in `/`: only directories match, printed with it.
     dir_only: bool,
+
+    fn full(self: *const Ctx) bool {
+        return self.opts.limit != 0 and self.out.items.len >= self.opts.limit;
+    }
 };
 
 const Listed = struct { name: []const u8, kind: fs.Kind };
@@ -366,6 +373,7 @@ fn hiddenAllowed(ctx: *const Ctx, seg: []const u8, name: []const u8) bool {
 }
 
 fn emit(ctx: *Ctx, full: []const u8, kind: fs.Kind) WalkError!void {
+    if (ctx.full()) return;
     if (!ctx.dir_only) return ctx.out.append(ctx.arena, full);
     if (!try isDirFollow(ctx.arena, full, kind)) return;
     try ctx.out.append(ctx.arena, try std.fmt.allocPrint(ctx.arena, "{s}/", .{full}));
@@ -391,6 +399,7 @@ fn walk(ctx: *Ctx, base: []const u8, segs: []const []const u8, si: usize) WalkEr
     }
 
     for (try listDir(ctx, base)) |entry| {
+        if (ctx.full()) return;
         if (!hiddenAllowed(ctx, seg, entry.name)) continue;
         if (!matchFrom(seg, 0, entry.name, 0, ctx.opts.matching())) continue;
         const full = try joinPath(ctx.arena, base, entry.name);
@@ -418,6 +427,7 @@ fn walkGlobstar(ctx: *Ctx, base: []const u8, segs: []const []const u8, si: usize
 
 fn descend(ctx: *Ctx, base: []const u8, segs: []const []const u8, si: usize) WalkError!void {
     for (try listDir(ctx, base)) |entry| {
+        if (ctx.full()) return;
         if (!hiddenAllowed(ctx, "", entry.name)) continue;
         const full = try joinPath(ctx.arena, base, entry.name);
         if (!try isRealDir(ctx.arena, full, entry.kind)) continue;
@@ -428,6 +438,7 @@ fn descend(ctx: *Ctx, base: []const u8, segs: []const []const u8, si: usize) Wal
 
 fn listTree(ctx: *Ctx, base: []const u8) WalkError!void {
     for (try listDir(ctx, base)) |entry| {
+        if (ctx.full()) return;
         if (!hiddenAllowed(ctx, "", entry.name)) continue;
         const full = try joinPath(ctx.arena, base, entry.name);
         try emit(ctx, full, entry.kind);
