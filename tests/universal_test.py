@@ -280,6 +280,71 @@ class ConcurrentWrites(UniversalCase):
         self.assertFalse(self.store.exists())
 
 
+class StoreRobustness(UniversalCase):
+    """Round-4 review: session-only path changes never touch storage, lock
+    failures name their cause, and a store is never written past its limit."""
+
+    def test_path_add_session_touches_no_storage(self):
+        missing = self.home / "nowhere" / "cfg"
+        r = self.wsh(f'path add --session {self.home}; echo "$PATH"', XDG_CONFIG_HOME=str(missing))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout.strip(), f"{self.home}:{BASE_PATH}")
+        self.assertFalse((self.home / "nowhere").exists())
+
+    def test_path_add_session_works_when_the_config_dir_cannot_be_made(self):
+        blocker = self.home / "blocker"
+        blocker.write_text("a file, not a directory")
+        r = self.wsh(f'path add --session {self.home}; echo "$PATH"', XDG_CONFIG_HOME=str(blocker))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout.strip(), f"{self.home}:{BASE_PATH}")
+        self.assertEqual(blocker.read_text(), "a file, not a directory")
+
+    def test_a_lock_that_cannot_be_created_names_its_cause(self):
+        blocker = self.home / "blocker"
+        blocker.write_text("x")
+        r = self.wsh("universal X=1", XDG_CONFIG_HOME=str(blocker))
+        self.assertEqual(r.returncode, 1)
+        self.assertNotIn("another shell", r.stderr)
+        self.assertIn("lock file", r.stderr)
+        self.assertIn("NOTDIR", r.stderr)
+
+    def test_a_lock_path_that_is_a_directory_fails_at_once(self):
+        import time
+        self.store.parent.mkdir(parents=True)
+        (self.home / "config/wsh/universal.lock").mkdir()
+        start = time.monotonic()
+        r = self.wsh("universal X=1; echo rc=$?")
+        self.assertLess(time.monotonic() - start, 1.0)
+        self.assertEqual(r.stdout, "rc=1\n")
+        self.assertNotIn("another shell", r.stderr)
+        self.assertIn("ISDIR", r.stderr)
+        r = self.wsh(f"path add {self.home}; echo rc=$?")
+        self.assertNotIn("another shell", r.stderr)
+        self.assertIn("ISDIR", r.stderr)
+
+    def test_a_write_past_the_read_limit_is_refused(self):
+        self.store.parent.mkdir(parents=True)
+        head = "# wsh universal variables: FLAG<TAB>NAME<TAB>VALUE. Edit with `universal`.\n"
+        target = (8 << 20) - 3
+        lines = []
+        size = len(head)
+        n = 0
+        while size < target:
+            fixed = len(f"-\tV{n:06d}\t") + 1
+            vlen = min(1000, target - size - fixed)
+            line = f"-\tV{n:06d}\t" + "x" * vlen + "\n"
+            lines.append(line)
+            size += len(line)
+            n += 1
+        text = head + "".join(lines)
+        self.assertEqual(len(text.encode()), target)
+        self.store.write_text(text)
+        r = self.wsh("universal A=1; echo rc=$?")
+        self.assertEqual(r.stdout, "rc=1\n", r.stderr)
+        self.assertIn("too large", r.stderr)
+        self.assertEqual(self.store.read_text(), text)
+
+
 class UniversalUnreadableStore(UniversalCase):
     def test_a_store_that_cannot_be_read_is_not_replaced(self):
         self.store.parent.mkdir(parents=True)
