@@ -332,6 +332,39 @@ class CommandStringTests(unittest.TestCase):
         self.check("(exit 5) & sleep 0.1; x=$(echo y); wait $!; echo $? $x")
 
 
+class JobTableTests(unittest.TestCase):
+    """The `jobs` listing, `jobs -l`, the `+` and `-` marks and fg/bg without
+    job control must match bash, under -c and as a script file."""
+
+    def check(self, script):
+        with tempfile.TemporaryDirectory() as workdir:
+            path = pathlib.Path(workdir) / "case.sh"
+            path.write_text(script + "\n")
+            for mode in ("-c", "file"):
+                out = []
+                for shell in (BASH, str(SHELL)):
+                    command = [shell, "--no-config"] if shell == str(SHELL) else [shell]
+                    command += ["-c", script] if mode == "-c" else [str(path)]
+                    done = subprocess.run(command, env=ENV, capture_output=True, stdin=subprocess.DEVNULL,
+                                          cwd=workdir, timeout=20, check=False)
+                    stdout = re.sub(rb"\b\d{3,}\b", b"PID", done.stdout)
+                    stderr = re.sub(rb"(?m)^[^\n]*?: (line \d+: )?", b"sh: ", done.stderr)
+                    out.append((done.returncode, stdout, stderr))
+                self.assertEqual(out[1], out[0], (mode, script))
+
+    def test_jobs_lists_two_jobs_with_marks(self):
+        self.check("sleep 5 & sleep 6 & sleep 0.1; jobs; jobs -l; jobs -p; kill %1 %2")
+
+    def test_jobs_long_pipeline_continuation(self):
+        self.check("sleep 5 | sleep 6 | cat & sleep 0.1; jobs; jobs -l; kill %1")
+
+    def test_current_and_previous_specs(self):
+        self.check("sleep 5 & sleep 6 & sleep 7 & sleep 0.1; jobs %+; jobs %-; jobs %%; jobs %1; kill %1 %2 %3")
+
+    def test_fg_and_bg_without_job_control(self):
+        self.check("fg; echo rc=$?; bg; echo rc=$?; sleep 5 & sleep 0.1; fg %1; echo rc=$?; bg %1; echo rc=$?; kill %1")
+
+
 class NativeSyntaxTests(unittest.TestCase):
     """wsh's own statements keep working next to their Bash namesakes."""
 

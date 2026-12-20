@@ -500,7 +500,7 @@ def main():
           started and s.read_until(b"\xe2\x9d\xaf", timeout=TIMEOUT))
     s.clear()
     s.send("jobs\r")
-    check("jobs lists the stopped parallel scheduler", s.read_until(b"Stopped  parallel"))
+    check("jobs lists the stopped parallel scheduler", s.read_until(b"Stopped                 parallel"))
     s.clear()
     s.send("fg\r")
     s.wait_for_job_terminal()
@@ -724,6 +724,42 @@ def main():
           any(r.startswith("W" * 80) for r in rows) and any(r.startswith("WW") and r.endswith("> echo wide-ok") for r in rows),
           repr(rows[:6]))
     w.close()
+
+    # 11z. job notices and marks follow bash: `[1]+  Stopped`, `[2]-  Terminated`,
+    # and `Done` without a mark once a newer job is current.
+    j = Session()
+    j.read_until(b"\xe2\x9d\xaf")
+    j.clear()
+    j.send("sleep 10\r")
+    j.wait_for_job_terminal()
+    j.send(b"\x1a")
+    check("Ctrl-Z prints the Stopped notice in bash's layout",
+          j.read_until(rb"\[1\]\+  Stopped {17}sleep 10", regex=True))
+    j.clear()
+    j.send("sleep 10 &\r")
+    j.read_until(b"\xe2\x9d\xaf")
+    j.clear()
+    j.send("kill %2\r")
+    j.drain(0.5)
+    j.send("jobs\r")
+    check("a killed background job reports Terminated with the minus mark",
+          j.read_until(rb"\[2\]-  Terminated {14}sleep 10", regex=True))
+    check("the stopped job stays current in the jobs listing",
+          j.read_until(rb"\[1\]\+  Stopped {17}sleep 10", regex=True))
+    j.clear()
+    j.send("kill -9 %1; sleep 0.2 &\r")
+    j.read_until(b"\xe2\x9d\xaf")
+    j.clear()
+    j.drain(0.7)
+    j.clear()
+    j.send("sleep 7 &\r")
+    check("a job that finished before the next one started prints Done with no mark",
+          j.read_until(rb"\[\d+\]   Done {20}sleep 0\.2", regex=True))
+    j.read_until(b"\xe2\x9d\xaf")
+    j.clear()
+    j.send("echo bg-out-$((6*7)) &\r")
+    check("a background job's output is shown", j.read_until(b"bg-out-42"))
+    j.close()
 
     # 12. exit
     s.clear()

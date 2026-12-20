@@ -513,46 +513,66 @@ fn exitStatus(text: []const u8) ?u8 {
 
 // --- jobs ------------------------------------------------------------------
 
+/// Resolves a job spec; no spec means the current job (`%+`).
 fn resolveJob(ctx: Ctx, spec: ?[]const u8) ?*jobs.Job {
-    const text = spec orelse return ctx.sh.jobs.mostRecent();
-    if (text.len == 0) return ctx.sh.jobs.mostRecent();
-    return switch (ctx.sh.jobs.lookup(text)) {
+    const text = spec orelse "%+";
+    return switch (ctx.sh.jobs.lookup(if (text.len == 0) "%+" else text)) {
         .found => |job| job,
         .none, .ambiguous => null,
     };
 }
 
+/// The job `fg` or `bg` acts on, reporting a missing one as Bash words it.
+fn jobForResume(ctx: Ctx, builtin: []const u8) ?*jobs.Job {
+    const spec = ctx.arg(1);
+    if (resolveJob(ctx, spec)) |job| return job;
+    ctx.errFmt("wsh: {s}: {s}: no such job\n", .{ builtin, spec orelse "current" });
+    return null;
+}
+
 fn builtinFg(ctx: Ctx) u8 {
-    ctx.sh.reapJobs();
-    const job = resolveJob(ctx, ctx.arg(1)) orelse {
-        ctx.err("wsh: fg: no such job\n");
+    // Without job control (a script or `-c`) Bash refuses `fg` and `bg`.
+    if (!ctx.sh.job_control) {
+        ctx.err("wsh: fg: no job control\n");
         return 1;
-    };
+    }
+    ctx.sh.reapJobs();
+    const job = jobForResume(ctx, "fg") orelse return 1;
     ctx.outFmt("{s}\n", .{job.command});
     return resumeJob(ctx, job, true);
 }
 
 fn builtinBg(ctx: Ctx) u8 {
-    ctx.sh.reapJobs();
-    const job = resolveJob(ctx, ctx.arg(1)) orelse {
-        ctx.err("wsh: bg: no such job\n");
+    if (!ctx.sh.job_control) {
+        ctx.err("wsh: bg: no job control\n");
         return 1;
-    };
+    }
+    ctx.sh.reapJobs();
+    const job = jobForResume(ctx, "bg") orelse return 1;
+    if (job.state == .running) {
+        ctx.errFmt("wsh: bg: job {d} already in background\n", .{job.id});
+        return 0;
+    }
     return resumeJob(ctx, job, false);
 }
 
 fn resumeJob(ctx: Ctx, job: *jobs.Job, foreground: bool) u8 {
     job.state = .running;
     job.notified = false;
+    // `fg` makes the job current; `bg` leaves the marks alone and prints
+    // the one the job has, `[1]+ sleep 10 &`, as Bash's `start_job` does.
+    if (foreground) ctx.sh.jobs.setCurrent(job.id);
     proc.signalGroup(job.pgid, .CONT);
     if (!foreground) {
-        ctx.outFmt("[{d}] {s}\n", .{ job.id, job.command });
+        const mark = [1]u8{ctx.sh.jobs.marker(job)};
+        const shown: []const u8 = if (mark[0] == ' ') "" else &mark;
+        ctx.outFmt("[{d}]{s} {s} &\n", .{ job.id, shown, job.command });
         return 0;
     }
+    job.foreground = true;
     const outcome = ctx.sh.waitForeground(job);
     if (outcome.stopped) {
-        job.state = .stopped;
-        job.foreground = false;
+        ctx.sh.reportStopped(job);
         return outcome.status;
     }
     if (ctx.sh.jobs.indexOf(job)) |index| ctx.sh.jobs.removeAt(ctx.sh.gpa, index);
@@ -586,7 +606,7 @@ fn finishJob(ctx: Ctx, job: *jobs.Job) u8 {
         return job.status;
     }
     const outcome = ctx.sh.waitForeground(job);
-    job.state = if (outcome.stopped) .stopped else .done;
+    if (outcome.stopped) ctx.sh.jobs.markStopped(job) else job.state = .done;
     job.status = outcome.status;
     job.notified = !outcome.stopped;
     return outcome.status;

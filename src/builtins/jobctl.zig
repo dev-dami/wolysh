@@ -17,12 +17,6 @@ fn leaderPid(ctx: Ctx, job: *const Job) i32 {
     return job.last_pid;
 }
 
-fn marker(ctx: Ctx, job: *const Job) u8 {
-    if (ctx.sh.jobs.current() == job) return '+';
-    if (ctx.sh.jobs.previous() == job) return '-';
-    return ' ';
-}
-
 const Select = struct {
     running: bool = false,
     stopped: bool = false,
@@ -40,10 +34,12 @@ const Select = struct {
 const Format = enum { normal, long, pids };
 
 fn show(ctx: Ctx, job: *Job, format: Format) void {
-    switch (format) {
-        .pids => ctx.outFmt("{d}\n", .{leaderPid(ctx, job)}),
-        .long => ctx.outFmt("[{d}] {c} {d} {s}  {s}\n", .{ job.id, marker(ctx, job), leaderPid(ctx, job), job.state.label(), job.command }),
-        .normal => ctx.outFmt("[{d}] {c} {s}  {s}\n", .{ job.id, marker(ctx, job), job.state.label(), job.command }),
+    if (format == .pids) {
+        ctx.outFmt("{d}\n", .{leaderPid(ctx, job)});
+    } else {
+        var buf: [4096]u8 = undefined;
+        const kind: jobs.Format = if (format == .long) .long else .short;
+        ctx.out(jobs.formatJob(&buf, job, ctx.sh.jobs.marker(job), kind));
     }
     job.notified = job.notified or job.state == .done;
 }
