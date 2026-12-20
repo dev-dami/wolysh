@@ -222,8 +222,7 @@ pub fn run(sh: *Shell, argv: []const []const u8, run_source: RunSource) u8 {
         return 1;
     };
     const job = sh.jobs.add(sh.gpa, launched.pgid, launched.pids, "parallel", true) catch {
-        proc.signalProcess(launched.pids[0], .KILL);
-        _ = proc.waitPid(launched.pids[0], 0);
+        proc.abortLaunch(launched.pids, launched.pgid, if (sh.job_control) sh.tty_fd else -1);
         return 1;
     };
     const outcome = sh.waitForeground(job);
