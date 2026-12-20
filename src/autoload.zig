@@ -123,6 +123,20 @@ fn mtimeOf(path: [:0]const u8) ?struct { i64, u32 } {
     return .{ st.mtime.sec, st.mtime.nsec };
 }
 
+/// Whether lookup runs: at an interactive prompt, or when a script opts in
+/// with `wsh_autoload=1`. Scripts and `-c` otherwise behave as Bash does,
+/// where a file in a config directory never turns an unknown command into a
+/// function.
+pub fn enabled(sh: *const Shell) bool {
+    if (sh.interactive) return true;
+    if (sh.getVar("wsh_autoload")) |v| switch (v) {
+        .string => |text| return std.mem.eql(u8, text, "1"),
+        else => {},
+    };
+    if (sh.getEnv("wsh_autoload")) |text| return std.mem.eql(u8, text, "1");
+    return false;
+}
+
 /// Brings the cache in line with the variable and the directories.
 fn refresh(sh: *Shell) void {
     const state = &sh.autoload;
@@ -190,7 +204,7 @@ fn list(sh: *Shell, dir: *Dir, z: [:0]const u8) void {
 /// The path of the `NAME.wsh` that autoloads `name`, in `arena`; null when no
 /// directory has one or it was already tried.
 pub fn find(sh: *Shell, arena: std.mem.Allocator, name: []const u8) ?[]const u8 {
-    if (!validName(name)) return null;
+    if (!enabled(sh) or !validName(name)) return null;
     refresh(sh);
     if (sh.autoload.tried.contains(name)) return null;
     for (sh.autoload.dirs.items) |dir| {

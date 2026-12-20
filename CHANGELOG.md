@@ -33,6 +33,8 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
   meaning, and `get`, `set`, `unset`, `path` and `edit` change the config
   file without opening it. `set` checks the value's type and rewrites the
   file atomically; a mistyped name suggests the closest setting.
+- Autoloading runs only in interactive shells (opt in for scripts with
+  `wsh_autoload=1`), and a pipeline stage sources its file in its own process.
 - Autoloaded functions: a command that is not a function, builtin or alias
   is looked up as `NAME.wsh` in each directory of `$wsh_function_path`
   (default `$XDG_CONFIG_HOME/wsh/functions`) before `PATH`. `funcsave` saves
@@ -141,6 +143,15 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
   its own child as a job stop and sent `SIGSTOP` to the whole group, so the
   scheduler was stopped again after `SIGCONT`. Without job control a stopped
   child is now just waited on, as Bash does.
+- `funcsave` and the other atomic writers create their temporary file with a
+  random name, exclusively and without following symlinks, and `funcsave` no
+  longer writes through a symlinked `NAME.wsh` (the link is replaced).
+- `universal` and `path add` in a script or `-c` command no longer import the
+  whole universal store (including `wsh_user_paths`) into that shell; only
+  interactive shells keep in step with the store.
+- The suggestion feedback file is compacted when it grows past a few hundred
+  lines, under the history lock so concurrent notes are kept, and is read from
+  its last megabyte only.
 
 ## [0.7.0] - 2026-12-01
 

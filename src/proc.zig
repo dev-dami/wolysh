@@ -457,6 +457,11 @@ fn childRun(stage: Stage, fd_in: i32, fd_out: i32, pipes: []const [2]i32, group:
         _ = linux.write(2, msg.ptr, msg.len);
         linux.exit(127);
     };
+    execReplace(e);
+}
+
+/// Replaces the forked child with `e`, reporting a failure the way bash does.
+pub fn execReplace(e: *const Exec) noreturn {
     const err = linux.errno(linux.execve(e.path, e.argv, e.envp));
     if (err == .NOEXEC) {
         if (e.shell_path) |sh| {

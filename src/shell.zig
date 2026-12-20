@@ -241,6 +241,8 @@ pub const Shell = struct {
     command_cache: command_cache.Cache = .{},
     /// Autoloaded-function directory listings and misses (`autoload.zig`).
     autoload: autoload.State = .{},
+    /// The memory behind `config.prompt`, owned by the shell.
+    prompt_owned: []u8 = &.{},
 
     cwd: []u8,
     last_status: u8 = 0,
@@ -536,6 +538,7 @@ pub const Shell = struct {
         self.hist.deinit(self.gpa);
         self.command_cache.deinit(self.gpa);
         self.autoload.deinit(self.gpa);
+        if (self.prompt_owned.len != 0) self.gpa.free(self.prompt_owned);
         if (self.cwd.len != 0) self.gpa.free(self.cwd);
         if (self.hostname.len != 0) self.gpa.free(self.hostname);
         if (self.history_path.len != 0) self.gpa.free(self.history_path);
@@ -1511,9 +1514,19 @@ pub const Shell = struct {
         inline for (@typeInfo(@TypeOf(self.config.theme)).@"struct".fields) |f| {
             @field(self.config.theme, f.name).len = 0;
         }
+        // Likewise a prompt that is no longer set falls back to the built-in.
+        self.setPromptCopy("");
         inline for (settings.all) |s| {
             if (self.getVar(s.name())) |v| self.applySetting(s.id, v);
         }
+    }
+
+    fn setPromptCopy(self: *Shell, text: []const u8) void {
+        if (std.mem.eql(u8, self.config.prompt, text)) return;
+        const copy: []u8 = if (text.len == 0) &.{} else self.gpa.dupe(u8, text) catch return;
+        if (self.prompt_owned.len != 0) self.gpa.free(self.prompt_owned);
+        self.prompt_owned = copy;
+        self.config.prompt = copy;
     }
 
     /// One arm per setting in `settings.zig`; the switch is exhaustive, so a
@@ -1521,7 +1534,10 @@ pub const Shell = struct {
     fn applySetting(self: *Shell, id: settings.Id, v: value.Value) void {
         switch (id) {
             .prompt => {
-                if (std.meta.activeTag(v) == .string) self.config.prompt = v.string;
+                // A copy, not the variable's own string: a universal refresh
+                // or an `unset` frees that one while the editor still holds
+                // `config.prompt`.
+                if (std.meta.activeTag(v) == .string) self.setPromptCopy(v.string);
             },
             .git_prompt => self.config.git_prompt = v.truthy(),
             .autosuggest => self.config.autosuggest = v.truthy(),
@@ -1799,6 +1815,23 @@ pub fn freeValue(allocator: std.mem.Allocator, v: value.Value) void {
         },
         else => {},
     }
+}
+
+test "config.prompt survives its variable changing or going away" {
+    var sh = try Shell.initBare(std.testing.allocator);
+    defer sh.deinit();
+    try sh.setVar("prompt", .{ .string = "one> " });
+    sh.applyConfig();
+    try std.testing.expectEqualStrings("one> ", sh.config.prompt);
+    // What a universal refresh does between applyConfig and the next prompt.
+    try sh.setVar("prompt", .{ .string = "two> " });
+    try std.testing.expectEqualStrings("one> ", sh.config.prompt);
+    sh.applyConfig();
+    try std.testing.expectEqualStrings("two> ", sh.config.prompt);
+    _ = sh.unsetVar("prompt");
+    try std.testing.expectEqualStrings("two> ", sh.config.prompt);
+    sh.applyConfig();
+    try std.testing.expectEqualStrings("", sh.config.prompt);
 }
 
 test "variables are deep-copied and freed" {

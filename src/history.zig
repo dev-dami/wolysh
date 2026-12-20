@@ -589,45 +589,29 @@ pub const History = struct {
     /// The record for `prefix` and `text`, made when there is none, dropping
     /// the oldest record once the table is full.
     fn feedbackFor(self: *History, prefix: u32, text: u32, stamp: i64) *Feedback {
-        for (self.feedback[0..self.feedback_len]) |*f| {
-            if (f.prefix == prefix and f.text == text) return f;
-        }
-        var slot = self.feedback_len;
-        if (slot == feedback_slots) {
-            slot = 0;
-            for (self.feedback, 0..) |f, at| {
-                if (f.time < self.feedback[slot].time) slot = at;
-            }
-        } else {
-            self.feedback_len += 1;
-        }
-        self.feedback[slot] = .{ .prefix = prefix, .text = text, .time = stamp };
-        return &self.feedback[slot];
+        return tableFor(&self.feedback, &self.feedback_len, prefix, text, stamp);
     }
 
     /// Reads the feedback sidecar at `path` and rewrites it with one line per
     /// record, so it stays small. A missing file is no feedback. The shell
-    /// owns `path`.
+    /// owns `path`. Only the last `feedback_read_max` bytes are read.
     pub fn loadFeedback(self: *History, allocator: std.mem.Allocator, path: []const u8) !void {
         self.feedback_path = path;
         if (path.len == 0) return;
         // The shell's own directory; a sidecar nobody can read is no feedback.
         makeParents(allocator, path) catch return;
-        const data = (try readFile(allocator, path)) orelse return;
+        // Read and rewrite under one lock, so a note another shell appends in
+        // between is not lost to the replace.
+        const lock = lockFor(allocator, path);
+        defer unlock(lock);
+        const data = (try readTail(allocator, path, feedback_read_max)) orelse return;
         defer allocator.free(data);
-        var lines: usize = 0;
-        var it = std.mem.splitScalar(u8, data, '\n');
-        while (it.next()) |line| {
-            const read = parseFeedback(line) orelse continue;
-            lines += 1;
-            const f = self.feedbackFor(read.prefix, read.text, read.time);
-            f.net += read.net;
-            f.time = @max(f.time, read.time);
-        }
+        const lines = foldFeedback(data, &self.feedback, &self.feedback_len);
         if (lines > self.feedback_len) self.saveFeedback(allocator) catch {};
     }
 
-    /// Appends one delta to the sidecar, for the next session.
+    /// Appends one delta to the sidecar, for the next session. Once the file
+    /// outgrows `feedback_compact_bytes` it is folded to one line per record.
     fn appendFeedback(self: *History, prefix: u32, text: u32, delta: i32, stamp: i64) void {
         if (self.feedback_path.len == 0) return;
         var line_buf: [96]u8 = undefined;
@@ -637,24 +621,113 @@ pub const History = struct {
         @memcpy(path_buf[0..self.feedback_path.len], self.feedback_path);
         path_buf[self.feedback_path.len] = 0;
         const z: [:0]const u8 = path_buf[0..self.feedback_path.len :0];
-        // One short `O_APPEND` write: shells interleave whole lines.
+        // Appends and compaction take the directory lock, so a compaction
+        // never replaces the file under a note appended after it read it.
+        var lock_mem: [1024]u8 = undefined;
+        var lock_alloc = std.heap.FixedBufferAllocator.init(&lock_mem);
+        const lock = lockFor(lock_alloc.allocator(), self.feedback_path);
+        defer unlock(lock);
         const fd = openHistory(z, .{ .ACCMODE = .WRONLY, .CREAT = true, .APPEND = true, .CLOEXEC = true }) orelse return;
         defer _ = linux.close(fd);
         _ = sys.writeAll(fd, line);
+        const size = linux.lseek(fd, 0, linux.SEEK.END);
+        if (linux.errno(size) == .SUCCESS and size > feedback_compact_bytes) self.compactFeedback();
+    }
+
+    /// Folds the sidecar to one line per record. The caller holds the lock.
+    fn compactFeedback(self: *History) void {
+        const allocator = std.heap.page_allocator;
+        const data = (readTail(allocator, self.feedback_path, feedback_read_max) catch return) orelse return;
+        defer allocator.free(data);
+        var table: [feedback_slots]Feedback = [_]Feedback{.{}} ** feedback_slots;
+        var len: usize = 0;
+        _ = foldFeedback(data, &table, &len);
+        writeFeedbackTable(allocator, self.feedback_path, table[0..len]) catch {};
     }
 
     /// Replaces the sidecar with one line per record; their `net` holds the
     /// sum of the deltas the file had, so nothing is lost.
     fn saveFeedback(self: *History, allocator: std.mem.Allocator) Error!void {
         if (self.feedback_path.len == 0) return;
-        var out: std.ArrayList(u8) = .empty;
-        defer out.deinit(allocator);
-        for (self.feedback[0..self.feedback_len]) |f| {
-            try out.print(allocator, "+{d}\t{d}\t{x}\t{x}\n", .{ f.time, f.net, f.prefix, f.text });
-        }
-        try replaceFile(allocator, self.feedback_path, out.items);
+        try writeFeedbackTable(allocator, self.feedback_path, self.feedback[0..self.feedback_len]);
     }
 };
+
+/// The sidecar is read from its tail, at most this many bytes.
+const feedback_read_max = 1024 * 1024;
+/// A sidecar past this size is compacted by the next append (about 256 lines,
+/// four times the table).
+const feedback_compact_bytes = 8 * 1024;
+
+/// The record for `prefix` and `text` in a table of `feedback_slots`, made
+/// when there is none, dropping the oldest once it is full.
+fn tableFor(table: *[feedback_slots]Feedback, len: *usize, prefix: u32, text: u32, stamp: i64) *Feedback {
+    for (table[0..len.*]) |*f| {
+        if (f.prefix == prefix and f.text == text) return f;
+    }
+    var slot = len.*;
+    if (slot == feedback_slots) {
+        slot = 0;
+        for (table, 0..) |f, at| {
+            if (f.time < table[slot].time) slot = at;
+        }
+    } else {
+        len.* += 1;
+    }
+    table[slot] = .{ .prefix = prefix, .text = text, .time = stamp };
+    return &table[slot];
+}
+
+/// Adds every line of the sidecar text `data` to `table`. Returns the number
+/// of lines that parsed.
+fn foldFeedback(data: []const u8, table: *[feedback_slots]Feedback, len: *usize) usize {
+    var lines: usize = 0;
+    var it = std.mem.splitScalar(u8, data, '\n');
+    while (it.next()) |line| {
+        const read = parseFeedback(line) orelse continue;
+        lines += 1;
+        const f = tableFor(table, len, read.prefix, read.text, read.time);
+        f.net += read.net;
+        f.time = @max(f.time, read.time);
+    }
+    return lines;
+}
+
+fn writeFeedbackTable(allocator: std.mem.Allocator, path: []const u8, records: []const Feedback) Error!void {
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(allocator);
+    for (records) |f| {
+        try out.print(allocator, "+{d}\t{d}\t{x}\t{x}\n", .{ f.time, f.net, f.prefix, f.text });
+    }
+    try replaceFile(allocator, path, out.items);
+}
+
+/// The last `max` bytes of the file, starting at a line boundary. Null when
+/// the file is missing.
+fn readTail(allocator: std.mem.Allocator, path: []const u8, max: usize) !?[]u8 {
+    const z = try allocator.dupeZ(u8, path);
+    defer allocator.free(z);
+    const fd = openHistory(z, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }) orelse return null;
+    defer _ = linux.close(fd);
+    const end = linux.lseek(fd, 0, linux.SEEK.END);
+    if (linux.errno(end) != .SUCCESS) return null;
+    const start: usize = if (end > max) end - max else 0;
+    _ = linux.lseek(fd, @intCast(start), linux.SEEK.SET);
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    var buf: [8192]u8 = undefined;
+    while (out.items.len < max) {
+        const n = sys.readSome(fd, &buf) orelse break;
+        if (n == 0) break;
+        try out.appendSlice(allocator, buf[0..n]);
+    }
+    if (start == 0) return try out.toOwnedSlice(allocator);
+    // The cut usually lands inside a line; drop that partial line.
+    const skip = if (std.mem.indexOfScalar(u8, out.items, '\n')) |nl| nl + 1 else out.items.len;
+    const tail = try allocator.dupe(u8, out.items[skip..]);
+    out.deinit(allocator);
+    return tail;
+}
 
 /// The candidate slot for `entry`, or a free one for it; null once every slot
 /// is taken, which ends a ranking.
@@ -1670,4 +1743,98 @@ test "ranking looks at no more than its scan window" {
     // window, not by the history.
     try std.testing.expectEqualStrings("cmd 49999 --flag", h.get(h.suggest("cmd 499", "/w", .context).?));
     try std.testing.expectEqual(@as(usize, scan_window), h.scan_count);
+}
+
+test "the feedback sidecar stays bounded however many notes are made" {
+    const a = std.testing.allocator;
+    var t = TestDir{};
+    try t.init("feedbackbound");
+    defer t.deinit(&.{"history.feedback"});
+    const path = try a.dupe(u8, try t.file("history.feedback"));
+    defer a.free(path);
+
+    var h = History{};
+    defer h.deinit(a);
+    try h.loadFeedback(a, path);
+    _ = try h.recordEntered(a, "make test", .{}, "/w");
+    _ = try h.recordEntered(a, "make tidy", .{}, "/w");
+    const tidy = h.suggest("make t", "/w", .context).?;
+    var i: usize = 0;
+    while (i < 1000) : (i += 1) {
+        if (i % 2 == 0) h.noteAccepted(tidy) else h.noteRejected(tidy);
+        if (i == 0) h.noteAccepted(tidy);
+    }
+    // 500 accepts + 1 extra, 500 rejects: net +1.
+    const data = (try readFile(a, path)).?;
+    defer a.free(data);
+    try std.testing.expect(data.len <= 16 * 1024);
+
+    var again = History{};
+    defer again.deinit(a);
+    try again.loadFeedback(a, path);
+    try std.testing.expectEqual(@as(usize, 1), again.feedback_len);
+    try std.testing.expectEqual(@as(i32, 1), again.feedback[0].net);
+}
+
+test "compaction keeps notes another shell appended" {
+    const a = std.testing.allocator;
+    var t = TestDir{};
+    try t.init("feedbackconc");
+    defer t.deinit(&.{"history.feedback"});
+    const path = try a.dupe(u8, try t.file("history.feedback"));
+    defer a.free(path);
+
+    var one = History{};
+    defer one.deinit(a);
+    var two = History{};
+    defer two.deinit(a);
+    try one.loadFeedback(a, path);
+    try two.loadFeedback(a, path);
+    for ([_]*History{ &one, &two }) |h| {
+        _ = try h.recordEntered(a, "make test", .{}, "/w");
+        _ = try h.recordEntered(a, "make tidy", .{}, "/w");
+        _ = h.suggest("make t", "/w", .context);
+    }
+    const tidy = one.suggest("make t", "/w", .context).?;
+    const tidy2 = two.suggest("make t", "/w", .context).?;
+    var i: usize = 0;
+    while (i < 600) : (i += 1) {
+        one.noteAccepted(tidy);
+        two.noteAccepted(tidy2);
+    }
+    var third = History{};
+    defer third.deinit(a);
+    try third.loadFeedback(a, path);
+    try std.testing.expectEqual(@as(i32, 1200), third.feedback[0].net);
+}
+
+test "an oversized sidecar is read from its tail only" {
+    const a = std.testing.allocator;
+    var t = TestDir{};
+    try t.init("feedbackbig");
+    defer t.deinit(&.{"history.feedback"});
+    const path = try a.dupe(u8, try t.file("history.feedback"));
+    defer a.free(path);
+    const path_z = try a.dupeZ(u8, path);
+    defer a.free(path_z);
+
+    var big: std.ArrayList(u8) = .empty;
+    defer big.deinit(a);
+    var i: usize = 0;
+    while (big.items.len < 3 * 1024 * 1024) : (i += 1) {
+        try big.print(a, "+{d}\t1\t{x}\t{x}\n", .{ 1000 + i, i % 7, 99 });
+    }
+    try std.testing.expect(fs.writeFile(path_z, big.items));
+
+    var h = History{};
+    defer h.deinit(a);
+    try h.loadFeedback(a, path);
+    try std.testing.expect(h.feedback_len > 0);
+    // Only the last megabyte counted: well under all `i` lines.
+    var total: i64 = 0;
+    for (h.feedback[0..h.feedback_len]) |f| total += f.net;
+    try std.testing.expect(total > 0 and total < @as(i64, @intCast(i * 3 / 4)));
+    const after = (try readFile(a, path)).?;
+    defer a.free(after);
+    try std.testing.expect(after.len < 1024);
 }

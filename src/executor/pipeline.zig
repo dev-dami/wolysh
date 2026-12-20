@@ -35,6 +35,9 @@ const ChildPayload = struct {
     argv: []const []const u8,
     command_runtime: command.Runtime,
     scope: assign.State,
+    /// The name may be an autoloadable function: source its file here, in the
+    /// stage's own process, and fall through to `PATH` when it defines nothing.
+    autoload: bool = false,
 };
 
 const MissingCommandPayload = struct { message: []const u8 };
@@ -56,6 +59,16 @@ fn childExecute(ctx_ptr: *anyopaque) noreturn {
     sh.should_exit = false;
     strict.enterSubshell(sh);
     payload.scope.apply() catch linux.exit(1);
+    if (payload.autoload) {
+        command.autoloadFunction(sh, payload.argv[0], payload.command_runtime.run_source);
+        if (!command.isInternal(sh, payload.argv[0])) {
+            const arena = sh.scratch();
+            const stage = launchStage(sh, arena, payload.argv, &.{}) catch linux.exit(126);
+            if (stage.child_fn) |f| f(stage.child_ctx.?);
+            if (stage.exec) |e| proc.execReplace(e);
+            linux.exit(127);
+        }
+    }
     strict.exitChild(sh, command.dispatch(sh, payload.argv, payload.command_runtime));
 }
 
@@ -293,10 +306,12 @@ fn makeStage(
     scope: assign.State,
     runtime: Runtime,
 ) Error!proc.Stage {
-    command.autoloadFunction(sh, argv[0], runtime.command.run_source);
-    if (command.isInternal(sh, argv[0])) {
+    // A pipeline stage runs in a forked child, so an autoloaded file is
+    // sourced there and never changes the parent shell while it is built.
+    const autoloadable = command.isAutoloadable(sh, argv[0]);
+    if (autoloadable or command.isInternal(sh, argv[0])) {
         const payload = try arena.create(ChildPayload);
-        payload.* = .{ .sh = sh, .argv = argv, .command_runtime = runtime.command, .scope = scope };
+        payload.* = .{ .sh = sh, .argv = argv, .command_runtime = runtime.command, .scope = scope, .autoload = autoloadable };
         return .{
             .child_fn = childExecute,
             .child_ctx = payload,

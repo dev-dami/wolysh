@@ -95,6 +95,15 @@ class UniversalVariables(UniversalCase):
         self.wsh("universal SKIPPED=1")
         self.assertEqual(self.wsh('echo "[$SKIPPED]"').stdout, "[]\n")
 
+    def test_set_in_a_non_interactive_shell_does_not_import_the_store(self):
+        d = self.home / "extra"
+        d.mkdir()
+        self.wsh(f"path add {d}; universal OTHER=1")
+        r = self.wsh('universal TEST=1; echo "[$OTHER] $TEST $PATH"')
+        self.assertEqual(r.stdout, f"[] 1 {BASE_PATH}\n", r.stderr)
+        r = self.wsh('universal -e TEST; echo "[$OTHER] $PATH"')
+        self.assertEqual(r.stdout, f"[] {BASE_PATH}\n", r.stderr)
+
     def test_invalid_usage(self):
         self.assertEqual(self.wsh("universal 1bad=x").returncode, 1)
         self.assertEqual(self.wsh("universal -e").returncode, 2)

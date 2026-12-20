@@ -158,21 +158,43 @@ pub fn validName(name: []const u8) bool {
 }
 
 /// Writes `bytes` to `path` through a temporary file and `rename(2)`, so a
-/// reader sees either the old content or the new, never a partial file.
+/// reader sees either the old content or the new, never a partial file. The
+/// file is private (0600).
 pub fn writeAtomic(arena: std.mem.Allocator, path: []const u8, bytes: []const u8) bool {
+    return writeAtomicMode(arena, path, bytes, 0o600);
+}
+
+/// `writeAtomic` with an explicit creation mode. The temporary file has a
+/// random name and is created with `O_EXCL | O_NOFOLLOW`, so a planted file or
+/// symlink at a guessable name is never written through. `rename(2)` replaces
+/// a symlinked `path` itself rather than following it.
+pub fn writeAtomicMode(arena: std.mem.Allocator, path: []const u8, bytes: []const u8, mode: linux.mode_t) bool {
     const dir_end = std.mem.lastIndexOfScalar(u8, path, '/') orelse return false;
-    const tmp = std.fmt.allocPrintSentinel(arena, "{s}/.{s}.{d}", .{ path[0..dir_end], path[dir_end + 1 ..], linux.getpid() }, 0) catch return false;
     const final = arena.dupeZ(u8, path) catch return false;
-    const rc = linux.openat(linux.AT.FDCWD, tmp.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true, .CLOEXEC = true }, 0o600);
-    if (linux.errno(rc) != .SUCCESS) return false;
-    const fd: i32 = @intCast(rc);
-    const ok = sys.writeAll(fd, bytes) == .ok;
-    _ = linux.close(fd);
-    if (!ok or linux.errno(linux.renameat(linux.AT.FDCWD, tmp.ptr, linux.AT.FDCWD, final.ptr)) != .SUCCESS) {
-        _ = linux.unlinkat(linux.AT.FDCWD, tmp.ptr, 0);
-        return false;
+    var attempt: u8 = 0;
+    while (attempt < 8) : (attempt += 1) {
+        var rnd: [8]u8 = undefined;
+        if (linux.errno(linux.getrandom(&rnd, rnd.len, 0)) != .SUCCESS) return false;
+        const tmp = std.fmt.allocPrintSentinel(arena, "{s}/.{s}.{x}", .{ path[0..dir_end], path[dir_end + 1 ..], std.mem.readInt(u64, &rnd, .little) }, 0) catch return false;
+        const rc = linux.openat(linux.AT.FDCWD, tmp.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true, .NOFOLLOW = true, .CLOEXEC = true }, mode);
+        switch (linux.errno(rc)) {
+            .SUCCESS => {},
+            .EXIST => continue,
+            else => return false,
+        }
+        const fd: i32 = @intCast(rc);
+        // The creation mode is masked by umask; make it exact.
+        _ = linux.fchmod(fd, mode);
+        const ok = sys.writeAll(fd, bytes) == .ok;
+        if (ok) _ = linux.fsync(fd);
+        _ = linux.close(fd);
+        if (!ok or linux.errno(linux.renameat(linux.AT.FDCWD, tmp.ptr, linux.AT.FDCWD, final.ptr)) != .SUCCESS) {
+            _ = linux.unlinkat(linux.AT.FDCWD, tmp.ptr, 0);
+            return false;
+        }
+        return true;
     }
-    return true;
+    return false;
 }
 
 /// Opens a directory for `flock(2)`. Null when it does not exist.

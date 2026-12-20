@@ -95,6 +95,8 @@ fn run(sh: *Shell, hook: Hook, args: []const []const u8) void {
 pub fn beforePrompt(sh: *Shell) void {
     // One stat; picks up universal variables another terminal has set.
     universal.refresh(sh);
+    // A refreshed `prompt` or colour reaches the editor before it is drawn.
+    sh.applyConfig();
     // Before the hooks, so they see the PATH of this directory's Node and
     // its virtualenv.
     node.switchVersion(sh);

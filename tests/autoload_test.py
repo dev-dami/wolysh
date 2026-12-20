@@ -23,9 +23,12 @@ class AutoloadTests(unittest.TestCase):
         self.funcs = self.config / "wsh" / "functions"
         self.funcs.mkdir(parents=True)
 
-    def wsh(self, script, env=None, args=()):
+    def wsh(self, script, env=None, args=(), autoload=True):
         full = dict(os.environ)
         full.pop("wsh_function_path", None)
+        full.pop("wsh_autoload", None)
+        if autoload:
+            full["wsh_autoload"] = "1"
         full["XDG_CONFIG_HOME"] = str(self.config)
         full["HOME"] = str(self.home)
         full.update(env or {})
@@ -33,6 +36,29 @@ class AutoloadTests(unittest.TestCase):
             [str(SHELL), "--no-config", *args, "-c", script],
             cwd=self.home, capture_output=True, text=True, timeout=10, env=full,
         )
+
+    def test_scripts_and_dash_c_do_not_autoload_by_default(self):
+        marker = self.home / "marker"
+        (self.funcs / "greet.wsh").write_text(f"echo sourced >> {marker}\ngreet() {{ echo hi; }}\n")
+        r = self.wsh("greet; echo rc=$?", autoload=False)
+        self.assertEqual(r.stdout, "rc=127\n")
+        self.assertIn("command not found", r.stderr)
+        self.assertFalse(marker.exists())
+        r = self.wsh("type greet", autoload=False)
+        self.assertNotIn("autoloaded", r.stdout)
+        # An interactive shell autoloads without any opt-in.
+        r = self.wsh("greet", autoload=False, args=("-i",))
+        self.assertEqual(r.stdout, "hi\n", r.stderr)
+
+    def test_pipeline_stage_sources_in_its_own_process(self):
+        (self.funcs / "stage.wsh").write_text("cd /\nPARENT_LEAK=1\nstage() { cat; }\n")
+        r = self.wsh("echo x | stage; pwd; echo leak=${PARENT_LEAK:-none}")
+        self.assertEqual(r.stdout, f"x\n{self.home}\nleak=none\n", r.stderr)
+
+    def test_pipeline_stage_falls_through_to_path(self):
+        (self.funcs / "tr.wsh").write_text("other() { :; }\n")
+        r = self.wsh("echo abc | tr a-z A-Z")
+        self.assertEqual(r.stdout, "ABC\n", r.stderr)
 
     def test_default_dir_autoloads_and_passes_arguments(self):
         (self.funcs / "greet.wsh").write_text('greet() { echo "hello $1 $#"; }\n')
@@ -122,6 +148,19 @@ class AutoloadTests(unittest.TestCase):
         self.assertTrue((target / "g.wsh").exists() and (target / "h.wsh").exists())
         r = self.wsh("g", env={"wsh_function_path": str(target)})
         self.assertEqual(r.stdout, "g\n", r.stderr)
+
+    def test_funcsave_keeps_a_symlinked_target_and_is_world_readable(self):
+        victim = self.home / "victim"
+        victim.write_text("precious\n")
+        self.funcs.mkdir(parents=True, exist_ok=True)
+        (self.funcs / "f.wsh").symlink_to(victim)
+        r = self.wsh("f() { echo saved; }; funcsave f; echo rc=$?")
+        self.assertEqual(r.stdout, "rc=0\n", r.stderr)
+        self.assertEqual(victim.read_text(), "precious\n")
+        saved = self.funcs / "f.wsh"
+        self.assertFalse(saved.is_symlink())
+        self.assertIn("f() { echo saved", saved.read_text())
+        self.assertEqual(saved.stat().st_mode & 0o777, 0o644)
 
     def test_funcsave_of_a_non_function_fails(self):
         r = self.wsh("funcsave nope; echo rc=$?")

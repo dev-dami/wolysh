@@ -8,6 +8,7 @@ const builtins = @import("../builtins.zig");
 const options = @import("options.zig");
 const autoload = @import("../autoload.zig");
 const fs = @import("../fs.zig");
+const state = @import("../agent/state.zig");
 
 const Ctx = builtins.Ctx;
 
@@ -67,7 +68,7 @@ fn save(ctx: Ctx, arena: std.mem.Allocator, dir: []const u8, name: []const u8) b
         source
     else
         std.mem.concat(arena, u8, &.{ source, "\n" }) catch return false;
-    if (!fs.writeFile(path, text)) {
+    if (!state.writeAtomicMode(arena, path, text, 0o644)) {
         ctx.errFmt("wsh: funcsave: {s}: cannot write\n", .{path});
         return false;
     }
@@ -116,4 +117,37 @@ test "funcsave writes the source and refuses a non-function" {
 
     const bad = run(.{ .sh = &sh, .argv = &.{ "funcsave", "-d", dir, "missing" }, .stderr = -1 });
     try testing.expectEqual(@as(u8, 1), bad);
+}
+
+test "funcsave does not follow a symlinked NAME.wsh" {
+    var sh = try Shell.initBare(testing.allocator);
+    defer sh.deinit();
+    try sh.defineFunc("greet", "greet() { echo hi; }");
+
+    var dir_buf: [96]u8 = undefined;
+    const dir = try std.fmt.bufPrint(&dir_buf, "/tmp/wsh-funcsave-link-{d}", .{linux.getpid()});
+    var link_buf: [128]u8 = undefined;
+    const link = try std.fmt.bufPrintZ(&link_buf, "{s}/greet.wsh", .{dir});
+    var victim_buf: [128]u8 = undefined;
+    const victim = try std.fmt.bufPrintZ(&victim_buf, "{s}/victim", .{dir});
+    defer {
+        _ = linux.unlink(link.ptr);
+        _ = linux.unlink(victim.ptr);
+        var z: [96:0]u8 = undefined;
+        @memcpy(z[0..dir.len], dir);
+        z[dir.len] = 0;
+        _ = linux.rmdir(&z);
+    }
+    var dz: [96:0]u8 = undefined;
+    @memcpy(dz[0..dir.len], dir);
+    dz[dir.len] = 0;
+    _ = linux.mkdir(&dz, 0o755);
+    try testing.expect(fs.writeFile(victim, "precious\n"));
+    try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.symlink(victim.ptr, link.ptr)));
+
+    const rc = run(.{ .sh = &sh, .argv = &.{ "funcsave", "-d", dir, "greet" }, .stderr = -1 });
+    try testing.expectEqual(@as(u8, 0), rc);
+    const data = (try fs.readFileAlloc(testing.allocator, victim, 4096)) orelse return error.TestUnexpectedResult;
+    defer testing.allocator.free(data);
+    try testing.expectEqualStrings("precious\n", data);
 }
