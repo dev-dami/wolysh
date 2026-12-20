@@ -55,6 +55,20 @@ class AutoloadTests(unittest.TestCase):
         r = self.wsh("echo x | stage; pwd; echo leak=${PARENT_LEAK:-none}")
         self.assertEqual(r.stdout, f"x\n{self.home}\nleak=none\n", r.stderr)
 
+    def test_pipeline_stage_file_that_exits_never_runs_path_program(self):
+        # `tr` exists on PATH; a file that runs `exit 7` ends the stage there.
+        (self.funcs / "tr.wsh").write_text("exit 7\n")
+        r = self.wsh("echo abc | tr a-z A-Z; echo rc=$?")
+        self.assertEqual(r.stdout, "rc=7\n", r.stderr)
+
+    def test_background_command_sources_in_the_child(self):
+        (self.funcs / "bgjob.wsh").write_text("cd /\nPARENT_LEAK=1\nbgjob() { echo ran; }\n")
+        r = self.wsh("bgjob & wait; pwd; echo leak=${PARENT_LEAK:-none}; declare -F bgjob; echo f=$?")
+        self.assertEqual(r.stdout, f"ran\n{self.home}\nleak=none\nf=1\n", r.stderr)
+        (self.funcs / "tr.wsh").write_text("cd /\nPARENT_LEAK=1\n")
+        r = self.wsh("echo abc | { tr a-z A-Z & wait; }; tr x y </dev/null & wait; pwd; echo leak=${PARENT_LEAK:-none}")
+        self.assertEqual(r.stdout, f"ABC\n{self.home}\nleak=none\n", r.stderr)
+
     def test_pipeline_stage_falls_through_to_path(self):
         (self.funcs / "tr.wsh").write_text("other() { :; }\n")
         r = self.wsh("echo abc | tr a-z A-Z")
