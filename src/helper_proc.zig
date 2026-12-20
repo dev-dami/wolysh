@@ -46,8 +46,11 @@ pub fn run(
     // the moment it exits, so its pid, and the group id, would stop being
     // ours before the kill. Keep it a zombie for the whole call.
     var saved: linux.Sigaction = undefined;
+    // A failed query leaves `saved` undefined, so return before any field of
+    // it is read.
+    if (!chld_query(&saved)) return null;
     const swapped = switch (prepareChld(
-        linux.errno(linux.sigaction(.CHLD, null, &saved)) == .SUCCESS,
+        true,
         saved.handler.handler == linux.SIG.IGN or saved.flags & linux.SA.NOCLDWAIT != 0,
         setChldDefault,
     )) {
@@ -62,6 +65,14 @@ pub fn run(
         _ = linux.sigaction(.CHLD, &saved, null);
     };
     return runLeader(arena, path, argv, envp, options);
+}
+
+/// Reads the current SIGCHLD action into `out`; false when the query fails.
+/// A variable so a test can make the real query path fail.
+var chld_query: *const fn (*linux.Sigaction) bool = queryChld;
+
+fn queryChld(out: *linux.Sigaction) bool {
+    return linux.errno(linux.sigaction(.CHLD, null, out)) == .SUCCESS;
 }
 
 const ChldPlan = enum { unchanged, swapped, unavailable };
@@ -350,6 +361,25 @@ test "an unreadable or unswitchable SIGCHLD disposition makes the helper unavail
     try testing.expectEqual(ChldPlan.unavailable, prepareChld(true, true, failSet));
     try testing.expectEqual(ChldPlan.swapped, prepareChld(true, true, okSet));
     try testing.expectEqual(ChldPlan.unchanged, prepareChld(true, false, failSet));
+}
+
+test "a failed SIGCHLD query returns null without launching or reading the saved action" {
+    const Hook = struct {
+        var calls: u32 = 0;
+        fn fail(_: *linux.Sigaction) bool {
+            calls += 1;
+            return false;
+        }
+    };
+    const real = chld_query;
+    chld_query = Hook.fail;
+    defer chld_query = real;
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const envp: [*:null]const ?[*:0]const u8 = &.{null};
+    const out = run(arena_state.allocator(), "/bin/echo", &.{ "echo", "hi" }, envp, .{ .timeout_ms = 2000, .max_output = 100 });
+    try testing.expect(out == null);
+    try testing.expectEqual(@as(u32, 1), Hook.calls);
 }
 
 test "a helper that closes stdout and keeps running is killed at the deadline" {
