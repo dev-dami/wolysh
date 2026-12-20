@@ -257,6 +257,8 @@ class Term:
         for name in files:
             open(os.path.join(self.tmp.name, name), "w").close()
         self.screen = Screen(cols, rows, reflow)
+        # Every byte wsh wrote, for tests that look at the sequences.
+        self.raw = bytearray()
         self.pid, self.fd = pty.fork()
         if self.pid == 0:
             os.chdir(self.tmp.name)
@@ -272,6 +274,7 @@ class Term:
                 chunk = os.read(self.fd, 65536)
             except OSError:
                 return
+            self.raw += chunk
             self.screen.feed(chunk)
 
     def wait(self, predicate, timeout=TIMEOUT):
@@ -295,6 +298,7 @@ class Term:
                     chunk = os.read(self.fd, 65536)
                 except OSError:
                     return
+                self.raw += chunk
                 self.screen.feed(chunk)
                 last = time.time()
 
@@ -609,6 +613,36 @@ class EditorRenderTests(unittest.TestCase):
         t.send(b"\x15")
         t.type("a*")
         self.assertNotIn("\u2192", t.screen.lines()[t.screen.y])
+
+    def test_typing_draws_only_what_changed(self):
+        # After the first character, a printable one at the end of the line
+        # writes itself (and its colour), never an erase: no flicker.
+        t = self.term(cols=40)
+        t.type("e")
+        del t.raw[:]
+        t.type("cho hello")
+        self.expect(t, ["$ echo hello"], cursor=(0, 12))
+        self.assertNotRegex(bytes(t.raw), rb"\x1b\[[012]?[JK]")
+        self.assertLess(len(t.raw), 9 * 40, bytes(t.raw))
+
+    def test_typing_over_a_suggestion_and_deleting_stay_correct(self):
+        t = self.term(cols=40, history=["echo hello world"])
+        t.type("echo he")
+        self.expect(t, ["$ echo hello world"], cursor=(0, 9))
+        t.send(b"\x7f")
+        t.send(b"\x7f")
+        self.expect(t, ["$ echo hello world"], cursor=(0, 7))
+        t.type("x")
+        self.expect(t, ["$ echo x"], cursor=(0, 8))
+        t.send(LEFT)
+        t.type("Y")
+        self.expect(t, ["$ echo Yx"], cursor=(0, 8))
+        t.send(CTRL_U)
+        t.send(CTRL_K)
+        t.type("\u65e5\u672c")
+        self.expect(t, ["$ \u65e5\u672c"], cursor=(0, 6))
+        t.send(b"\x7f")
+        self.expect(t, ["$ \u65e5"], cursor=(0, 4))
 
     def test_enter_on_an_open_quote_continues_the_command(self):
         t = self.term(cols=40)

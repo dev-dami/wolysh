@@ -236,6 +236,89 @@ fn writeRows(out: *std.Io.Writer, frame: []const u8, width: usize, first: usize,
     }
 }
 
+/// The last place at or before `limit` where `frame` can be cut cleanly (not
+/// inside an escape sequence or a character cluster), and the cell the
+/// layout reaches there.
+fn cutPoint(frame: []const u8, limit: usize, width: usize) struct { at: usize, pos: Pos } {
+    var pos: Pos = .{};
+    var i: usize = 0;
+    while (i < frame.len) {
+        var next: usize = undefined;
+        var at = pos;
+        switch (frame[i]) {
+            0x1b => next = escapeEnd(frame, i),
+            '\r' => {
+                next = i + 1;
+                at.col = 0;
+            },
+            '\n' => {
+                next = i + 1;
+                at = .{ .row = pos.row + 1 };
+            },
+            else => {
+                const step = layoutStep(pos, frame, i, width, .prompt);
+                next = step.next;
+                at = step.pos;
+            },
+        }
+        if (next > limit) break;
+        pos = at;
+        i = next;
+    }
+    return .{ .at = i, .pos = pos };
+}
+
+/// Moves the terminal cursor from one cell of a frame to another with
+/// relative sequences; both cells are on rows the frame already drew.
+fn moveCursor(out: *std.Io.Writer, from: Pos, to: Pos) void {
+    if (to.row < from.row) out.print("\x1b[{d}A", .{from.row - to.row}) catch {};
+    if (to.row > from.row) out.print("\x1b[{d}B", .{to.row - from.row}) catch {};
+    if (to.col > from.col) out.print("\x1b[{d}C", .{to.col - from.col}) catch {};
+    if (to.col < from.col) out.print("\x1b[{d}D", .{from.col - to.col}) catch {};
+}
+
+/// Writes to `out` what turns the drawn frame `old` (cursor left at
+/// `old_cursor`) into `new` (cursor wanted at `new_cursor`) on a terminal
+/// `width` columns wide, touching only the cells that changed: it starts at
+/// the first differing cell (backed up to the start of an escape sequence or
+/// character) and erases to the end of the row only when `new` ends before
+/// `old`. Returns false, writing nothing, when it is not sure: a changed
+/// part that spans rows or reaches the right margin, where wrapping and wide
+/// characters make the cell arithmetic unsafe. The caller then redraws the
+/// whole frame. Both frames are the command rows only (no menu).
+fn diffFrames(out: *std.Io.Writer, old: []const u8, new: []const u8, old_cursor: Pos, new_cursor: Pos, width: usize) bool {
+    if (width < 2) return false;
+    var b: usize = 0;
+    const limit = @min(old.len, new.len);
+    while (b < limit and old[b] == new[b]) b += 1;
+    var start: Pos = .{};
+    while (true) {
+        const o = cutPoint(old, b, width);
+        const n = cutPoint(new, b, width);
+        start = o.pos;
+        const cut = @min(o.at, n.at);
+        if (cut == b) break;
+        b = cut;
+    }
+    const old_tail = old[b..];
+    const new_tail = new[b..];
+    if (std.mem.indexOfAny(u8, old_tail, "\r\n") != null) return false;
+    if (std.mem.indexOfAny(u8, new_tail, "\r\n") != null) return false;
+    const old_end = layout(start, old_tail, width, .prompt);
+    const new_end = layout(start, new_tail, width, .prompt);
+    if (old_tail.len + new_tail.len > 0) {
+        if (old_end.row != start.row or new_end.row != start.row) return false;
+        if (old_end.col >= width or new_end.col >= width) return false;
+        moveCursor(out, old_cursor, start);
+        out.writeAll(new_tail) catch return false;
+        if (old_end.col > new_end.col) out.writeAll("\x1b[K") catch return false;
+        moveCursor(out, new_end, new_cursor);
+    } else {
+        moveCursor(out, old_cursor, new_cursor);
+    }
+    return true;
+}
+
 /// The row the cursor is on, counted from the top of `drawn` (the bytes of
 /// a frame drawn `old_width` columns wide, with the cursor left at
 /// `cursor`), after a terminal that reflows on resize re-wraps it at
@@ -369,6 +452,13 @@ pub const Editor = struct {
     drawn_width: usize = 0,
     drawn_window: bool = false,
     drawn_cursor: Pos = .{},
+    drawn_height: usize = 0,
+    /// The command rows last drawn, kept so the next frame can be written as
+    /// a difference (`diffFrames`). Only valid while `prev_valid` holds: it is
+    /// cleared by any frame that was windowed, had a menu, or was the final
+    /// one of a line.
+    prev_frame: std.ArrayList(u8) = .empty,
+    prev_valid: bool = false,
     /// The frame ends on a row of its own below its last line (that line
     /// filled its last row), so output after the frame starts right there.
     end_fresh: bool = false,
@@ -467,6 +557,7 @@ pub const Editor = struct {
         self.body.deinit();
         self.frame.deinit();
         self.visible_scratch.deinit(gpa);
+        self.prev_frame.deinit(gpa);
         for (self.kill_ring.items) |entry| gpa.free(entry);
         self.kill_ring.deinit(gpa);
         self.clearUndo();
@@ -1245,41 +1336,66 @@ pub const Editor = struct {
         if (menu_open) menu_rows = self.writeMenuRows(last - first + 1);
         self.end_fresh = self.end_fresh and last == end.row and menu_rows == 0;
 
-        self.write("\r");
-        if (self.command_frame_active and self.command_cursor_row > 0) {
-            var up: [64]u8 = undefined;
-            const sequence = std.fmt.bufPrint(&up, "\x1b[{d}A", .{self.command_cursor_row}) catch "";
-            self.write(sequence);
-        }
-        self.write("\x1b[J");
-        self.drawn_width = width;
-        self.drawn_window = !(first == 0 and last == end.row);
-        if (!self.drawn_window) {
-            self.write(self.frame.writer.buffered());
-        } else {
-            const frame = self.frame.writer.buffered();
+        const whole = first == 0 and last == end.row and menu_rows == 0;
+        var end_row = last - first + menu_rows;
+        const cursor_row = cursor_cell.row - first;
+        // Typing usually changes only the cells at the end of the line, so
+        // when the frame on screen and this one are both whole, short, and
+        // drawn at the same size, write just the difference.
+        var diffed = false;
+        if (whole and self.prev_valid and self.command_frame_active and !self.drawn_window and
+            width == self.drawn_width and self.height == self.drawn_height and
+            end_row < screen_rows and self.command_cursor_row == self.drawn_cursor.row)
+        {
             self.body.writer.end = 0;
-            writeRows(&self.body.writer, frame[0..command_len], width, first, last);
-            tryWrite(&self.body.writer, frame[command_len..]);
-            self.write(self.body.writer.buffered());
+            diffed = diffFrames(&self.body.writer, self.prev_frame.items, self.frame.writer.buffered()[0..command_len], self.drawn_cursor, .{ .row = cursor_row, .col = cursor_cell.col }, width);
+            if (diffed) self.write(self.body.writer.buffered());
+        }
+        self.prev_valid = false;
+        if (whole and self.hints and end_row < screen_rows) {
+            self.prev_frame.clearRetainingCapacity();
+            self.prev_frame.appendSlice(self.sh.gpa, self.frame.writer.buffered()[0..command_len]) catch {};
+            self.prev_valid = self.prev_frame.items.len == command_len;
         }
 
-        // Rows are counted from the top of what was drawn from here on.
-        const cursor_row = cursor_cell.row - first;
-        self.drawn_cursor = .{ .row = cursor_row, .col = cursor_cell.col };
-        var end_row = last - first + menu_rows;
-        self.write("\r");
-        var scratch: [64]u8 = undefined;
-        if (end_row > cursor_row) {
-            const sequence = std.fmt.bufPrint(&scratch, "\x1b[{d}A", .{end_row - cursor_row}) catch "";
-            self.write(sequence);
-        } else if (cursor_row > end_row) {
-            const sequence = std.fmt.bufPrint(&scratch, "\x1b[{d}B", .{cursor_row - end_row}) catch "";
-            self.write(sequence);
+        if (!diffed) {
+            self.write("\r");
+            if (self.command_frame_active and self.command_cursor_row > 0) {
+                var up: [64]u8 = undefined;
+                const sequence = std.fmt.bufPrint(&up, "\x1b[{d}A", .{self.command_cursor_row}) catch "";
+                self.write(sequence);
+            }
+            self.write("\x1b[J");
+            if (first == 0 and last == end.row) {
+                self.write(self.frame.writer.buffered());
+            } else {
+                const frame = self.frame.writer.buffered();
+                self.body.writer.end = 0;
+                writeRows(&self.body.writer, frame[0..command_len], width, first, last);
+                tryWrite(&self.body.writer, frame[command_len..]);
+                self.write(self.body.writer.buffered());
+            }
         }
-        if (cursor_cell.col > 0) {
-            const sequence = std.fmt.bufPrint(&scratch, "\x1b[{d}C", .{cursor_cell.col}) catch "";
-            self.write(sequence);
+        self.drawn_width = width;
+        self.drawn_height = self.height;
+        self.drawn_window = !(first == 0 and last == end.row);
+
+        // Rows are counted from the top of what was drawn from here on.
+        self.drawn_cursor = .{ .row = cursor_row, .col = cursor_cell.col };
+        if (!diffed) {
+            self.write("\r");
+            var scratch: [64]u8 = undefined;
+            if (end_row > cursor_row) {
+                const sequence = std.fmt.bufPrint(&scratch, "\x1b[{d}A", .{end_row - cursor_row}) catch "";
+                self.write(sequence);
+            } else if (cursor_row > end_row) {
+                const sequence = std.fmt.bufPrint(&scratch, "\x1b[{d}B", .{cursor_row - end_row}) catch "";
+                self.write(sequence);
+            }
+            if (cursor_cell.col > 0) {
+                const sequence = std.fmt.bufPrint(&scratch, "\x1b[{d}C", .{cursor_cell.col}) catch "";
+                self.write(sequence);
+            }
         }
 
         // A whole frame taller than the screen scrolled its top away: the
@@ -3030,4 +3146,65 @@ test "reflowedCursorRow re-wraps each drawn line at the new width" {
     try testing.expectEqual(@as(usize, 4), reflowedCursorRow(frame, 10, 5, .{ .row = 3, .col = 4 }));
     try testing.expectEqual(@as(usize, 6), reflowedCursorRow(frame, 10, 5, .{ .row = 4, .col = 4 }));
     try testing.expectEqual(@as(usize, 2), reflowedCursorRow(frame, 10, 5, .{ .row = 1, .col = 0 }));
+}
+
+fn diffOutput(buf: []u8, old: []const u8, new: []const u8, old_col: usize, new_col: usize, width: usize) ?[]const u8 {
+    var w: std.Io.Writer = .fixed(buf);
+    if (!diffFrames(&w, old, new, .{ .col = old_col }, .{ .col = new_col }, width)) return null;
+    return w.buffered();
+}
+
+test "frame diff appends only the new character" {
+    var buf: [128]u8 = undefined;
+    try testing.expectEqualStrings("o", diffOutput(&buf, "$ ech", "$ echo", 5, 6, 80).?);
+    // Nothing changed but the cursor.
+    try testing.expectEqualStrings("\x1b[2D", diffOutput(&buf, "$ echo", "$ echo", 6, 4, 80).?);
+    try testing.expectEqualStrings("", diffOutput(&buf, "$ echo", "$ echo", 6, 6, 80).?);
+}
+
+test "frame diff redraws from an insert in the middle" {
+    var buf: [128]u8 = undefined;
+    // "c" typed after "e" in "$ eho": the cursor moves back to the changed
+    // cell, the rest of the line is rewritten, and the cursor returns.
+    try testing.expectEqualStrings("\x1b[1Dcho\x1b[1D", diffOutput(&buf, "$ eho", "$ echo", 4, 5, 80).?);
+}
+
+test "frame diff erases only when the line gets shorter" {
+    var buf: [128]u8 = undefined;
+    try testing.expectEqualStrings("\x1b[1D\x1b[K", diffOutput(&buf, "$ echo", "$ ech", 6, 5, 80).?);
+    // Same length, different text: overwritten, no erase.
+    try testing.expectEqualStrings("\x1b[1Dx", diffOutput(&buf, "$ echo", "$ echx", 6, 6, 80).?);
+}
+
+test "frame diff recolours from the start of the word when its class changes" {
+    var buf: [128]u8 = undefined;
+    const old = "$ \x1b[31mgi\x1b[0m";
+    const new = "$ \x1b[32mgit\x1b[0m";
+    // The common prefix ends inside the colour sequence, so the cut backs up
+    // to its start (column 2) and the whole word is drawn again.
+    try testing.expectEqualStrings("\x1b[2D\x1b[32mgit\x1b[0m", diffOutput(&buf, old, new, 4, 5, 80).?);
+}
+
+test "frame diff draws and removes a suggestion" {
+    var buf: [128]u8 = undefined;
+    try testing.expectEqualStrings("\x1b[2mit\x1b[0m\x1b[2D", diffOutput(&buf, "$ g", "$ g\x1b[2mit\x1b[0m", 3, 3, 80).?);
+    try testing.expectEqualStrings("\x1b[K", diffOutput(&buf, "$ g\x1b[2mit\x1b[0m", "$ g", 3, 3, 80).?);
+}
+
+test "frame diff counts a wide character as two columns" {
+    var buf: [128]u8 = undefined;
+    try testing.expectEqualStrings("日", diffOutput(&buf, "$ a", "$ a日", 3, 5, 80).?);
+    // Deleting it erases two cells, and the cursor lands where it was.
+    try testing.expectEqualStrings("\x1b[2D\x1b[K", diffOutput(&buf, "$ a日", "$ a", 5, 3, 80).?);
+    // A combining mark joins the character before it, so the cut backs up.
+    try testing.expectEqualStrings("\x1b[1De\u{301}", diffOutput(&buf, "$ e", "$ e\u{301}", 3, 3, 80).?);
+}
+
+test "frame diff falls back near the margin and across rows" {
+    var buf: [128]u8 = undefined;
+    // The new text reaches column 10 of 10: wrapping is pending.
+    try testing.expect(diffOutput(&buf, "$ abcdefg", "$ abcdefgh", 9, 10, 10) == null);
+    // The changed part holds a line break (a multi-line buffer).
+    try testing.expect(diffOutput(&buf, "$ a", "$ a\r\n> b", 3, 3, 80) == null);
+    try testing.expect(diffOutput(&buf, "$ a\r\n> b", "$ a\r\n> bc", 3, 3, 80) != null);
 }
