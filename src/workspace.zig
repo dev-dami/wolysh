@@ -157,7 +157,7 @@ fn detect(arena: Allocator, cwd: []const u8, list: *std.ArrayList(Watched)) Allo
         const cargo = try parseCargoToml(arena, text);
         project.kinds.insert(.cargo);
         project.cargo_name = cargo.package;
-        project.members = cargo.members;
+        project.members = try memberPackages(arena, list, root, cargo.members);
         project.bins = cargo.bins;
     }
     if (fs.exists(try joinPath(arena, root, "build.zig"))) {
@@ -190,6 +190,42 @@ fn detect(arena: Allocator, cwd: []const u8, list: *std.ArrayList(Watched)) Allo
         project.branch = git.branch;
     }
     return project;
+}
+
+/// The Cargo package names of a workspace's `members`, which are paths:
+/// `cargo -p` takes the package name from each member's own `Cargo.toml`. A
+/// trailing `/*` lists the subdirectories that hold one. A member that has no
+/// readable manifest is left out, since `-p` would reject its path. The path
+/// stays in the description.
+fn memberPackages(arena: Allocator, list: *std.ArrayList(Watched), root: []const u8, members: []const Named) Allocator.Error![]const Named {
+    var out: std.ArrayList(Named) = .empty;
+    for (members) |member| {
+        if (std.mem.endsWith(u8, member.name, "/*")) {
+            const base = member.name[0 .. member.name.len - 2];
+            const dir_path = try joinPath(arena, root, base);
+            try watchDir(arena, list, dir_path);
+            var handle = fs.openDir(dir_path) orelse continue;
+            defer handle.close();
+            var found: std.ArrayList(Named) = .empty;
+            while (handle.next()) |entry| {
+                if (entry.kind != .dir and entry.kind != .unknown) continue;
+                const path = try std.fmt.allocPrint(arena, "{s}/{s}", .{ base, entry.name });
+                if (try memberPackage(arena, list, root, path)) |named| try found.append(arena, named);
+            }
+            sortNamed(found.items);
+            try out.appendSlice(arena, found.items);
+        } else if (try memberPackage(arena, list, root, member.name)) |named| {
+            try out.append(arena, named);
+        }
+    }
+    return out.items;
+}
+
+fn memberPackage(arena: Allocator, list: *std.ArrayList(Watched), root: []const u8, path: []const u8) Allocator.Error!?Named {
+    const dir = try joinPath(arena, root, path);
+    const text = (try readMarker(arena, list, dir, "Cargo.toml")) orelse return null;
+    const package = (try parseCargoToml(arena, text)).package orelse return null;
+    return .{ .name = package, .description = path };
 }
 
 fn appendNamed(arena: Allocator, list: []const Named, name: []const u8) Allocator.Error![]const Named {
@@ -1490,6 +1526,27 @@ test "a failed step listing is tried again on the next call" {
     const steps = try zigSteps(&sh);
     try testing.expectEqual(@as(usize, 1), steps.len);
     try testing.expectEqualStrings("sparkle", steps[0].name);
+
+    removeTree(arena, root);
+}
+
+test "workspace members complete as package names, not paths" {
+    var state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    const root = try scratch(arena, "members");
+    try fixture(arena, root, "Cargo.toml", "[workspace]\nmembers = [\"crates/core\", \"tools/*\"]\n");
+    try fixture(arena, root, "crates/core/Cargo.toml", "[package]\nname = \"my-core\"\n");
+    try fixture(arena, root, "tools/gen/Cargo.toml", "[package]\nname = \"my-gen\"\n");
+    var sh = try shellAt(root);
+    defer sh.deinit();
+    defer reset();
+
+    const members = (try current(&sh)).members;
+    try testing.expectEqual(@as(usize, 2), members.len);
+    try testing.expectEqualStrings("my-core", members[0].name);
+    try testing.expectEqualStrings("crates/core", members[0].description);
+    try testing.expectEqualStrings("my-gen", members[1].name);
 
     removeTree(arena, root);
 }

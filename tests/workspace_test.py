@@ -136,11 +136,15 @@ class WorkspaceTests(unittest.TestCase):
             '[workspace]\nmembers = ["crates/core", "crates/cli"]\n\n'
             '[package]\nname = "shop"\n\n[[bin]]\nname = "shop"\n',
         )
+        # `cargo -p` takes package names, so the members are listed by the
+        # name in each member's own manifest, not by path.
+        self.write("crates/core/Cargo.toml", '[package]\nname = "shop-core"\n')
+        self.write("crates/cli/Cargo.toml", '[package]\nname = "shop-cli"\n')
         result = self.workspace()
         self.assertEqual(0, result.returncode, result.stderr)
         lines = result.stdout.splitlines()
         self.assertIn("  cargo: shop", lines)
-        self.assertIn("  members: crates/core crates/cli", lines)
+        self.assertIn("  members: shop-core shop-cli", lines)
         self.assertIn("  bins: shop", lines)
 
     def test_a_detached_head_shows_the_commit(self):
