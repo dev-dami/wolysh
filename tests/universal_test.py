@@ -279,6 +279,24 @@ class ConcurrentWrites(UniversalCase):
         self.assertIn("locked", r.stderr)
         self.assertFalse(self.store.exists())
 
+    def test_a_failed_path_add_leaves_path_alone_and_a_retry_adds_it(self):
+        import fcntl
+        self.store.parent.mkdir(parents=True)
+        d = self.home / "retrydir"
+        d.mkdir()
+        script = (f'path add {d}; echo "rc=$?"; echo "P1=$PATH"; read _; '
+                  f'path add {d}; echo "rc=$?"; echo "P2=$PATH"')
+        with open(str(self.store) + ".lock", "w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            p = subprocess.Popen([str(SHELL), "--no-config", "-c", script], env=self.env(),
+                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                 stderr=subprocess.PIPE, text=True)
+            lines = [p.stdout.readline() for _ in range(2)]
+            self.assertEqual(lines, ["rc=1\n", f"P1={BASE_PATH}\n"])
+        out, err = p.communicate("go\n", timeout=20)
+        self.assertEqual(out, f"rc=0\nP2={d}:{BASE_PATH}\n", err)
+        self.assertIn(str(d), self.store.read_text())
+
 
 class StoreRobustness(UniversalCase):
     """Round-4 review: session-only path changes never touch storage, lock

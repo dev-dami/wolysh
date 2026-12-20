@@ -704,6 +704,9 @@ fn executeExpressionCall(sh: *Shell, arena: std.mem.Allocator, callee: []const u
     defer sh.condition_depth -= 1;
 
     command.autoloadFunction(sh, callee, runSource);
+    // A file that ran `exit N` ends the shell with N; nothing else runs, as
+    // in a pipeline stage.
+    if (sh.should_exit) return Value{ .boolean = false };
     if (command.isInternal(sh, callee)) {
         return Value{ .boolean = command.dispatch(sh, argv, commandRuntime()) == 0 };
     }

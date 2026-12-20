@@ -61,6 +61,12 @@ class AutoloadTests(unittest.TestCase):
         r = self.wsh("echo abc | tr a-z A-Z; echo rc=$?")
         self.assertEqual(r.stdout, "rc=7\n", r.stderr)
 
+    def test_expression_call_whose_file_exits_never_runs_path_program(self):
+        (self.funcs / "touch.wsh").write_text("exit 7\n")
+        r = self.wsh('let ok = touch("marker"); echo after')
+        self.assertEqual((r.returncode, r.stdout), (7, ""), r.stderr)
+        self.assertFalse((self.home / "marker").exists())
+
     def test_background_command_sources_in_the_child(self):
         (self.funcs / "bgjob.wsh").write_text("cd /\nPARENT_LEAK=1\nbgjob() { echo ran; }\n")
         r = self.wsh("bgjob & wait; pwd; echo leak=${PARENT_LEAK:-none}; declare -F bgjob; echo f=$?")

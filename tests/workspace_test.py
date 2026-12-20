@@ -101,6 +101,15 @@ class WorkspaceTests(unittest.TestCase):
         # Scripts are listed, and in a stable order.
         self.assertIn("  scripts: dev test", lines)
 
+    def test_a_fifo_named_like_a_marker_does_not_stall(self):
+        os.mkfifo(self.root / "package.json")
+        self.write(".git/HEAD", "ref: refs/heads/main\n")
+        result = run_shell(["--no-config", "-c", "workspace"], self.root, timeout=8)
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertNotIn("node:", result.stdout)
+        result = run_shell(["--no-config", "-c", f"cd {self.root}; workspace"], "/", timeout=8)
+        self.assertEqual(0, result.returncode, result.stderr)
+
     def test_a_subdirectory_reports_the_same_root(self):
         self.write("package.json", '{"name":"shop"}')
         (self.root / "src" / "deep").mkdir(parents=True)

@@ -44,6 +44,10 @@ pub fn run(
 ) ?[]const u8 {
     const null_fd = sys.openRead("/dev/null") orelse return null;
     defer sys.closeFd(null_fd);
+    // stderr gets its own descriptor opened for writing: a helper that
+    // prints diagnostics must not get EBADF from a read-only /dev/null.
+    const err_fd = sys.openWrite("/dev/null", true) orelse return null;
+    defer sys.closeFd(err_fd);
     var fds: [2]i32 = undefined;
     if (linux.errno(linux.pipe2(&fds, .{ .CLOEXEC = true })) != .SUCCESS) return null;
     var read_open = true;
@@ -66,7 +70,7 @@ pub fn run(
     };
     const stage = proc.Stage{
         .exec = exec,
-        .stdio = .{ .in = null_fd, .out = fds[1], .err = if (options.merge_stderr) fds[1] else null_fd },
+        .stdio = .{ .in = null_fd, .out = fds[1], .err = if (options.merge_stderr) fds[1] else err_fd },
     };
     const launched = proc.launch(arena, &.{stage}, .{ .new_group = true }) catch {
         sys.closeFd(fds[1]);
@@ -111,12 +115,23 @@ pub fn run(
 /// leader goes too, and the leader is reaped. The leader is only reaped after
 /// the kill, so its group id cannot have been reused. True when the leader
 /// exited on its own in time.
+///
+/// Ownership rule: the group is only signalled while the leader is proven
+/// ours, that is still running or left as a zombie by `WNOWAIT` (its pid, and
+/// so the group id, cannot be reused until we reap it). If `waitid` fails for
+/// any other reason (ECHILD when SIGCHLD is ignored or `trap '' CHLD` made the
+/// kernel auto-reap it), the leader is gone and the pid may already belong to
+/// someone else, so nothing is signalled and nothing is reaped.
 fn waitBy(pid: i32, pgid: i32, deadline: i64) bool {
     var exited = false;
     while (true) {
-        if (leaderGone(pid)) {
-            exited = true;
-            break;
+        switch (leaderState(pid)) {
+            .lost => return true,
+            .zombie => {
+                exited = true;
+                break;
+            },
+            .running => {},
         }
         if (monotonicMs() >= deadline) break;
         const nap = linux.timespec{ .sec = 0, .nsec = 2_000_000 };
@@ -128,15 +143,18 @@ fn waitBy(pid: i32, pgid: i32, deadline: i64) bool {
     return exited;
 }
 
-/// True when `pid` has exited. It is left unreaped (`WNOWAIT`).
-fn leaderGone(pid: i32) bool {
+const LeaderState = enum { running, zombie, lost };
+
+/// `.zombie` when `pid` has exited and is left unreaped (`WNOWAIT`, so still
+/// ours); `.lost` when `waitid` fails for a reason other than EINTR.
+fn leaderState(pid: i32) LeaderState {
     var info = std.mem.zeroes(linux.siginfo_t);
     while (true) {
         const rc = linux.waitid(.PID, pid, &info, linux.W.EXITED | linux.W.NOHANG | linux.W.NOWAIT, null);
         const err = linux.errno(rc);
         if (err == .INTR) continue;
-        if (err != .SUCCESS) return true;
-        return info.fields.common.first.piduid.pid != 0;
+        if (err != .SUCCESS) return .lost;
+        return if (info.fields.common.first.piduid.pid != 0) .zombie else .running;
     }
 }
 
@@ -157,7 +175,7 @@ fn scriptPath(arena: std.mem.Allocator, name: []const u8, text: []const u8) ![:0
     return path;
 }
 
-fn pidAlive(pid: i32) bool {
+pub fn pidAlive(pid: i32) bool {
     return linux.errno(linux.kill(pid, @enumFromInt(0))) == .SUCCESS and !isZombie(pid);
 }
 
@@ -170,6 +188,13 @@ fn isZombie(pid: i32) bool {
     const n = sys.readSome(fd, &data) orelse return false;
     const close = std.mem.lastIndexOfScalar(u8, data[0..n], ')') orelse return false;
     return close + 2 < n and data[close + 2] == 'Z';
+}
+
+/// Fails when the test process has any child left, running or zombie.
+pub fn expectNoChildren() !void {
+    var status: u32 = 0;
+    const rc = linux.wait4(-1, &status, linux.W.NOHANG, null);
+    try testing.expectEqual(linux.E.CHILD, linux.errno(rc));
 }
 
 fn readPid(path: [:0]const u8) !i32 {
@@ -208,6 +233,7 @@ fn expectKilled(name: []const u8, script_text: []const u8, timeout_ms: i64) !voi
         _ = linux.nanosleep(&.{ .sec = 0, .nsec = 5_000_000 }, null);
     }
     try testing.expect(!pidAlive(pid));
+    try expectNoChildren();
 }
 
 test "a helper that answers in time is read" {
@@ -216,6 +242,46 @@ test "a helper that answers in time is read" {
     const arena = arena_state.allocator();
     const out = run(arena, "/bin/echo", &.{ "echo", "hi" }, try testEnvp(arena), .{ .timeout_ms = 2000, .max_output = 4096 });
     try testing.expectEqualStrings("hi\n", out.?);
+    try expectNoChildren();
+}
+
+test "a helper that writes to stderr still returns its stdout" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const script = try scriptPath(arena, "stderr", "echo diag >&2 || exit 9\necho out\n");
+    defer _ = linux.unlink(script.ptr);
+    const out = run(arena, "/bin/sh", &.{ "sh", script }, try testEnvp(arena), .{ .timeout_ms = 2000, .max_output = 4096 });
+    try testing.expectEqualStrings("out\n", out.?);
+    try expectNoChildren();
+}
+
+test "a leader the kernel already reaped is not signalled and the call returns" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const pidfile = try std.fmt.allocPrintSentinel(arena, "/tmp/wsh-helper-{d}-lost.pid", .{linux.getpid()}, 0);
+    defer _ = linux.unlink(pidfile.ptr);
+    const body = try replacePid(arena, "sleep 30 &\necho $! > %s\nexit 0\n", pidfile);
+    const script = try scriptPath(arena, "lost", body);
+    defer _ = linux.unlink(script.ptr);
+
+    // SIGCHLD ignored: the kernel reaps the leader itself, so waitid says
+    // ECHILD and the pid is no longer ours to signal.
+    var old: linux.Sigaction = undefined;
+    var ign = std.mem.zeroes(linux.Sigaction);
+    ign.handler = .{ .handler = linux.SIG.IGN };
+    _ = linux.sigaction(.CHLD, &ign, &old);
+    defer _ = linux.sigaction(.CHLD, &old, null);
+
+    const started = monotonicMs();
+    _ = run(arena, "/bin/sh", &.{ "sh", script }, try testEnvp(arena), .{ .timeout_ms = 400, .max_output = 4096 });
+    try testing.expect(monotonicMs() - started < 2500);
+    const pid = try readPid(pidfile);
+    // Nothing signalled the group: the descendant is still running. Clean up.
+    const alive = pidAlive(pid);
+    _ = linux.kill(pid, .KILL);
+    try testing.expect(alive);
 }
 
 test "a helper that closes stdout and keeps running is killed at the deadline" {

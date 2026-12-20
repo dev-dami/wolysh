@@ -168,6 +168,30 @@ pub fn readFileAlloc(allocator: std.mem.Allocator, path: [:0]const u8, max: usiz
     return try out.toOwnedSlice(allocator);
 }
 
+/// Like `readFileAlloc`, but only for a regular file: the open is
+/// non-blocking and the descriptor's `statx` must say regular before anything is read, so a
+/// FIFO or device named like a project marker cannot stall the caller. Null
+/// for anything else.
+pub fn readRegularAlloc(allocator: std.mem.Allocator, path: [:0]const u8, max: usize) !?[]u8 {
+    const rc = linux.openat(linux.AT.FDCWD, path.ptr, .{ .ACCMODE = .RDONLY, .CLOEXEC = true, .NONBLOCK = true }, 0);
+    if (linux.errno(rc) != .SUCCESS) return null;
+    const fd: sys.fd_t = @intCast(rc);
+    defer _ = linux.close(fd);
+    var st: linux.Statx = undefined;
+    if (linux.errno(linux.statx(fd, "", linux.AT.EMPTY_PATH, .{ .TYPE = true, .MODE = true }, &st)) != .SUCCESS) return null;
+    if (kindFromMode(st.mode) != .file) return null;
+
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    var buf: [8192]u8 = undefined;
+    while (out.items.len < max) {
+        const n = sys.readSome(fd, &buf) orelse break;
+        if (n == 0) break;
+        try out.appendSlice(allocator, buf[0..n]);
+    }
+    return try out.toOwnedSlice(allocator);
+}
+
 pub const ReadError = error{ OutOfMemory, Unreadable, TooLarge };
 
 /// Reads a whole file that a caller is about to rewrite. A missing file is an
