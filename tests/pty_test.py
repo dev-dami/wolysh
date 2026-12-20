@@ -503,7 +503,9 @@ def main():
     s.read_until(b"\xe2\x9d\xaf")
     s.clear()
     s.send(f"cd {venv_root}\r")
-    check("entering a project announces its virtualenv", s.read_until(b"wsh: venv .venv"))
+    s.read_until(b"\xe2\x9d\xaf")
+    check("entering a project prints nothing about its virtualenv",
+          b"wsh: venv" not in s.buf)
     s.clear()
     s.send("echo VENV=$VIRTUAL_ENV\r")
     check("VIRTUAL_ENV names the project's virtualenv",

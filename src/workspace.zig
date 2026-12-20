@@ -363,9 +363,6 @@ fn announce(sh: *Shell, arena: Allocator, venv: ?[]const u8) !void {
     try setPathEntry(sh, arena, if (venv != null) bin else null);
     if (venv) |dir| {
         try sh.setEnv("VIRTUAL_ENV", dir);
-        const name = std.fs.path.basename(dir);
-        const line = try std.fmt.allocPrint(arena, "wsh: venv {s}\n", .{if (name.len > 0) name else dir});
-        sys.writeStr(sh.default_err, line);
     } else {
         if (saved_any) try sh.setEnv("VIRTUAL_ENV", saved_virtual_env.items) else _ = sh.unsetEnv("VIRTUAL_ENV");
     }
