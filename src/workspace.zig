@@ -977,11 +977,16 @@ fn fixture(arena: Allocator, dir: []const u8, name: []const u8, text: []const u8
     if (!fs.writeFile(try arena.dupeZ(u8, path), text)) return error.WriteFailed;
 }
 
-/// Long enough for a second write in the same directory to land on a
-/// different mtime, which is what the cache compares.
-fn sleepMs(ms: i64) void {
-    var req: linux.timespec = .{ .sec = @divTrunc(ms, 1000), .nsec = @rem(ms, 1000) * std.time.ns_per_ms };
-    _ = linux.nanosleep(&req, null);
+/// Sets a path's mtime to `sec` seconds past the epoch. A test that needs two
+/// looks to differ must set the times itself: a second write can land in the
+/// same filesystem timestamp tick under load, and a sleep only makes that rarer.
+fn setMtime(arena: Allocator, path: []const u8, sec: i64) !void {
+    const z = try arena.dupeZ(u8, path);
+    const times = [2]linux.timespec{
+        .{ .sec = sec, .nsec = 0 },
+        .{ .sec = sec, .nsec = 0 },
+    };
+    if (linux.errno(linux.utimensat(linux.AT.FDCWD, z.ptr, &times, 0)) != .SUCCESS) return error.SetMtimeFailed;
 }
 
 fn removeTree(arena: Allocator, path: []const u8) void {
@@ -1039,15 +1044,17 @@ test "a marker created after the first look is noticed" {
     const arena = state.allocator();
     const root = try scratch(arena, "later");
     try fixture(arena, root, "package.json", "{\"name\":\"first\"}");
+    try setMtime(arena, root, 1_000_000_000);
     var sh = try shellAt(root);
     defer sh.deinit();
     defer reset();
 
     try testing.expectEqualStrings("first", (try current(&sh)).name.?);
     // The directory's own mtime changes when a file is added, which is what
-    // saves a walk up the tree on every keystroke.
-    sleepMs(2);
+    // saves a walk up the tree on every keystroke. Set it, so the change does
+    // not depend on the filesystem's timestamp tick.
     try fixture(arena, root, "Cargo.toml", "[package]\nname = \"later\"\n");
+    try setMtime(arena, root, 1_000_000_100);
     const project = try current(&sh);
     try testing.expect(project.kinds.contains(.cargo));
     try testing.expectEqualStrings("later", project.cargo_name.?);

@@ -396,9 +396,11 @@ def main():
           repr(strip_ansi(s.buf[-200:])))
     s.clear()
     s.send("WSH_LITERAL\r")
-    body_seen = s.read_until(heredoc_body.encode())
-    output = strip_ansi(s.buf).replace(b"\r\n", b"\n")
     expected_body = b"first heredoc line\n" + heredoc_body.encode() + b"\n"
+    # Wait for the whole body, newline included: cat's output can arrive in
+    # more than one read, so seeing the last line alone is not enough.
+    body_seen = s.read_until(expected_body.replace(b"\n", b"\r\n"))
+    output = strip_ansi(s.buf).replace(b"\r\n", b"\n")
     check("multiline heredoc body is emitted literally", body_seen and expected_body in output,
           repr(output[-300:]))
 

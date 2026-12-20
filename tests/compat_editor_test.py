@@ -174,22 +174,25 @@ class EditorTests(unittest.TestCase):
 
     def test_kill_ring_alt_d_and_yank(self):
         s = self.session()
+        # Each step waits for the next prompt: keys sent while the previous
+        # command is still running are echoed by the cooked terminal (^Y)
+        # instead of reaching the editor.
         # Ctrl-A, Alt-F past "echo", Alt-D kills " alpha" forward, Ctrl-E,
         # Ctrl-Y yanks it back at the end.
         s.buf = b""
         s.send(b"echo alpha beta\x01\x1bf\x1bd\x05\x19\r")
-        self.assertTrue(s.read_until(b"beta alpha\n", plain=True), s.plain()[-300:])
+        self.assertTrue(s.read_until(b"beta alpha\n" + PROMPT, plain=True), s.plain()[-300:])
 
         # Alt-D at the start of the line kills forward, not backward.
         s.buf = b""
         s.send(b"Xecho kept\x01\x1bdecho\r")
-        self.assertTrue(s.read_until(b"\nkept\n", plain=True), s.plain()[-300:])
+        self.assertTrue(s.read_until(b"\nkept\n" + PROMPT, plain=True), s.plain()[-300:])
 
         # Ctrl-W twice builds one kill ("one two"); Ctrl-Y yanks it and Alt-Y
         # rotates to the older kill "Xecho".
         s.buf = b""
         s.send(b"echo one two\x17\x17\x19\x1by\r")
-        self.assertTrue(s.read_until(b"\nXecho\n", plain=True), s.plain()[-300:])
+        self.assertTrue(s.read_until(b"\nXecho\n" + PROMPT, plain=True), s.plain()[-300:])
 
     def test_yank_last_argument_walks_history(self):
         s = self.session()
