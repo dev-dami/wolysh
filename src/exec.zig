@@ -1124,6 +1124,9 @@ test "isComplete distinguishes open constructs from real errors" {
     try testing.expect(isComplete("cat <<EOF\n}\"\nEOF\n"));
     try testing.expect(isComplete("# a comment <<NOT_A_HEREDOC\n"));
     try testing.expect(isComplete("cat <<EOF |\ncat\nbody\nEOF\n"));
+    // Nothing is special in single quotes, so `$(` there opens nothing.
+    try testing.expect(isComplete("echo '$(' '${'"));
+    try testing.expect(isComplete("let x = 'a$(b'"));
     try testing.expect(!isComplete("(echo hi"));
     try testing.expect(isComplete("(echo hi)"));
     try testing.expect(!isComplete("echo hi |"));

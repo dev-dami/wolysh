@@ -123,6 +123,19 @@ class ConfigCommandTests(unittest.TestCase):
         self.assertFalse(mark.exists(), "a config value was executed")
         self.assertIn(f"$(touch {mark})|`touch {mark}`|it's $(touch {mark})", r.stdout, r.stderr)
 
+    def test_an_unmatched_substitution_opener_loads_as_literal_text(self):
+        for value in ("a$(b", "x${y", "p`q"):
+            with self.subTest(value=value):
+                self.assertEqual(self.wsh("set", "color_command", value).returncode, 0)
+                self.assertEqual(self.wsh("get", "color_command").stdout, value + "\n")
+                e = dict(os.environ, HOME=str(self.home), XDG_CONFIG_HOME=str(self.home / "cfg"))
+                r = subprocess.run(
+                    [str(SHELL), "-i", "-c", "echo \"$color_command\""],
+                    capture_output=True, text=True, env=e, timeout=20,
+                )
+                self.assertEqual(r.stdout, value + "\n", r.stderr)
+                self.assertEqual(r.stderr, "")
+
     def test_set_refuses_to_replace_an_unreadable_config(self):
         self.config.parent.mkdir(parents=True)
         self.config.mkdir()  # a directory where the file should be: open or read fails
