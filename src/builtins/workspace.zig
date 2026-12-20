@@ -33,8 +33,9 @@ pub fn run(ctx: Ctx) u8 {
     const arena = arena_state.allocator();
 
     // Steps come from the same source as Tab (build.zig read as text, or
-    // `zig build -l` under `workspace_exec`), cached per `build.zig`.
-    _ = workspace.zigSteps(ctx.sh) catch {};
+    // `zig build -l` under `workspace_exec`), cached per `build.zig`. Asked
+    // for by name, so a running listing is waited for longer than Tab does.
+    _ = workspace.zigStepsWithin(ctx.sh, workspace.builtin_wait_ms) catch {};
     const project = workspace.current(ctx.sh) catch {
         ctx.err("wsh: workspace: out of memory\n");
         return 1;

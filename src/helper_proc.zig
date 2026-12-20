@@ -10,6 +10,9 @@
 //! so a helper that closed stdout, flooded it, or exited and left a descendant
 //! holding the pipe is still gone by the deadline. There is no blocking
 //! `waitpid` before the kill.
+//!
+//! `Background` runs one the shell does not wait for at all (`zig build -l`
+//! and `zig build --help` for Tab): see its comment.
 
 const std = @import("std");
 const linux = std.os.linux;
@@ -220,6 +223,202 @@ fn leaderState(pid: i32) LeaderState {
     }
 }
 
+// --- in the background --------------------------------------------------------
+
+/// How long after a run's deadline its leader's alarm goes off.
+const alarm_slack_ms = 1000;
+
+/// A helper that runs while the shell goes on: started by `start`, read a
+/// little at a time by `poll`, and ended by `stop`. Tab uses it for answers
+/// that can take seconds (`zig build -l` on a cold cache), so the editor
+/// never waits on them.
+///
+/// The leader is not the shell's child (`proc.launchDetached`, a double
+/// fork): `wait`, `wait -n`, job reaping and `parallel` can neither reap it
+/// nor wait for it, `jobs` and `$!` never show it, and init reaps it, so it
+/// never becomes the shell's zombie. Its exit is seen on a pidfd. The group
+/// is killed only while the leader is alive or the output is still open, so
+/// the group id is still in use by the run when the signal goes out. The
+/// shell kills it when it exits (`stop`); if the shell dies by SIGKILL, the
+/// leader's own alarm still ends it at the limit (`launchDetached`).
+pub const Background = struct {
+    /// The leader and its group; 0 once it is done with.
+    pid: i32,
+    pidfd: i32,
+    /// The process that started it; a forked subshell must not touch it.
+    owner: i32,
+    out_fd: i32,
+    /// Monotonic ms after which the group is killed and the run failed.
+    deadline: i64,
+    max_output: usize,
+    output: std.ArrayList(u8) = .empty,
+    eof: bool = false,
+    exited: bool = false,
+
+    pub const State = enum { running, done, failed };
+
+    /// Starts `path` with stdin and stderr on /dev/null and stdout on a pipe.
+    /// Null when it cannot start.
+    pub fn start(
+        arena: std.mem.Allocator,
+        path: []const u8,
+        argv: []const []const u8,
+        envp: [*:null]const ?[*:0]const u8,
+        limit_ms: i64,
+        max_output: usize,
+    ) ?Background {
+        const null_fd = sys.openRead("/dev/null") orelse return null;
+        defer sys.closeFd(null_fd);
+        const err_fd = sys.openWrite("/dev/null", true) orelse return null;
+        defer sys.closeFd(err_fd);
+        var fds: [2]i32 = undefined;
+        if (linux.errno(linux.pipe2(&fds, .{ .CLOEXEC = true, .NONBLOCK = true })) != .SUCCESS) return null;
+        defer sys.closeFd(fds[1]);
+        // Only our end is non-blocking; the helper's stdout blocks as usual.
+        _ = linux.fcntl(fds[1], linux.F.SETFL, 0);
+        const exec = arena.create(proc.Exec) catch return closed(fds[0]);
+        exec.* = .{
+            .path = (arena.dupeZ(u8, path) catch return closed(fds[0])).ptr,
+            .argv = proc.buildArgv(arena, argv) catch return closed(fds[0]),
+            .envp = envp,
+        };
+        const stage = proc.Stage{ .exec = exec, .stdio = .{ .in = null_fd, .out = fds[1], .err = err_fd } };
+        // The leader's own alarm, a little past the deadline, is for when the
+        // shell is gone: while it lives, `poll` kills the whole group first.
+        const launched = proc.launchDetached(stage, @intCast(@max(limit_ms, 0) + alarm_slack_ms)) catch return closed(fds[0]);
+        return .{
+            .pid = launched.pid,
+            .pidfd = launched.pidfd,
+            .owner = linux.getpid(),
+            .out_fd = fds[0],
+            .deadline = monotonicMs() + limit_ms,
+            .max_output = max_output,
+        };
+    }
+
+    fn closed(fd: i32) ?Background {
+        sys.closeFd(fd);
+        return null;
+    }
+
+    /// Whether this process started it; only the owner may poll or stop it.
+    pub fn owned(self: *const Background) bool {
+        return self.owner == linux.getpid();
+    }
+
+    /// Reads what is ready, waiting up to `wait_ms` for the run to finish.
+    /// `.done` once the output reached EOF (or the cap) and the leader exited;
+    /// `output` holds what it printed. `.failed` once the deadline passed: the
+    /// group is killed.
+    pub fn poll(self: *Background, gpa: std.mem.Allocator, wait_ms: i64) State {
+        const until = @min(monotonicMs() + wait_ms, self.deadline);
+        while (true) {
+            if (!self.eof) self.drain(gpa);
+            if (!self.exited) self.exited = pidfdReady(self.pidfd, 0);
+            if (self.eof and self.exited) {
+                self.finish(false);
+                return .done;
+            }
+            const now = monotonicMs();
+            if (now >= self.deadline) {
+                self.finish(true);
+                return .failed;
+            }
+            if (now >= until) return .running;
+            var fds: [2]linux.pollfd = undefined;
+            var count: usize = 0;
+            if (!self.eof) {
+                fds[count] = .{ .fd = self.out_fd, .events = linux.POLL.IN, .revents = 0 };
+                count += 1;
+            }
+            if (!self.exited) {
+                fds[count] = .{ .fd = self.pidfd, .events = linux.POLL.IN, .revents = 0 };
+                count += 1;
+            }
+            _ = linux.poll(&fds, @intCast(count), @intCast(until - now));
+        }
+    }
+
+    fn drain(self: *Background, gpa: std.mem.Allocator) void {
+        var buf: [4096]u8 = undefined;
+        while (true) {
+            const rc = linux.read(self.out_fd, &buf, buf.len);
+            switch (linux.errno(rc)) {
+                .SUCCESS => {},
+                .INTR => continue,
+                .AGAIN => return,
+                else => return self.closeOutput(),
+            }
+            if (rc == 0) return self.closeOutput();
+            const room = self.max_output -| self.output.items.len;
+            self.output.appendSlice(gpa, buf[0..@min(rc, room)]) catch return self.closeOutput();
+            // Past the cap the rest is dropped: closing our end lets the
+            // helper's next write fail, and it exits.
+            if (rc > room) return self.closeOutput();
+        }
+    }
+
+    fn closeOutput(self: *Background) void {
+        if (self.eof) return;
+        sys.closeFd(self.out_fd);
+        self.eof = true;
+    }
+
+    /// With `kill`, kills the group, so a descendant that outlived the leader
+    /// goes too, but only while the leader is alive or something still holds
+    /// the output open: then the group id is still the run's. Releases both
+    /// descriptors.
+    fn finish(self: *Background, kill: bool) void {
+        if (kill) {
+            if (!self.exited) self.exited = pidfdReady(self.pidfd, 0);
+            const open = !self.eof and !pipeClosed(self.out_fd);
+            if (!self.exited or open) proc.signalGroup(self.pid, .KILL);
+        }
+        self.closeOutput();
+        sys.closeFd(self.pidfd);
+        self.pid = 0;
+    }
+
+    /// Ends a run that is still going and releases everything it holds. In a
+    /// process that did not start it (a forked subshell) only the copies of
+    /// the descriptors and output are released.
+    pub fn stop(self: *Background, gpa: std.mem.Allocator) void {
+        if (self.pid != 0) {
+            if (self.owned()) {
+                self.finish(true);
+            } else {
+                self.closeOutput();
+                sys.closeFd(self.pidfd);
+                self.pid = 0;
+            }
+        }
+        self.output.deinit(gpa);
+        self.output = .empty;
+    }
+};
+
+/// Whether `fd` (a pidfd) is readable, that is the process exited, within
+/// `wait_ms`.
+fn pidfdReady(fd: i32, wait_ms: i32) bool {
+    var fds = [_]linux.pollfd{.{ .fd = fd, .events = linux.POLL.IN, .revents = 0 }};
+    while (true) {
+        const rc = linux.poll(&fds, 1, wait_ms);
+        switch (linux.errno(rc)) {
+            .SUCCESS => return rc > 0 and fds[0].revents != 0,
+            .INTR => continue,
+            // Cannot tell: treat it as exited, so nothing is signalled.
+            else => return true,
+        }
+    }
+}
+
+/// Whether every writer of the pipe whose read end is `fd` has gone.
+fn pipeClosed(fd: i32) bool {
+    var fds = [_]linux.pollfd{.{ .fd = fd, .events = linux.POLL.IN, .revents = 0 }};
+    const rc = linux.poll(&fds, 1, 0);
+    return linux.errno(rc) == .SUCCESS and fds[0].revents & linux.POLL.HUP != 0;
+}
+
 // --- tests -----------------------------------------------------------------
 
 const testing = std.testing;
@@ -423,4 +622,21 @@ test "output past max_output is cut at the limit, not dropped with its chunk" {
     try testing.expectEqual(@as(usize, 4096), out.?.len);
     try testing.expectEqual(@as(u8, 'a'), out.?[0]);
     try testing.expectEqual(@as(u8, 'b'), out.?[4095]);
+}
+
+test "a background run outlives no shell: its alarm ends it past the limit unpolled" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const started = monotonicMs();
+    const bg = Background.start(arena, "/bin/sleep", &.{ "sleep", "30" }, try testEnvp(arena), 200, 4096) orelse return error.NoStart;
+    // Never polled or stopped, as when the shell was killed by SIGKILL: only
+    // the alarm armed before `execve` can end it.
+    defer {
+        sys.closeFd(bg.out_fd);
+        sys.closeFd(bg.pidfd);
+    }
+    try expectGone(bg.pid);
+    try testing.expect(monotonicMs() - started < 200 + alarm_slack_ms + 2000);
+    try testing.expect(pidfdReady(bg.pidfd, 0));
 }

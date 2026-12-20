@@ -47,6 +47,7 @@ const bind_builtin = @import("builtins/bind.zig");
 const out_builtin = @import("builtins/out.zig");
 const ports_builtin = @import("builtins/ports.zig");
 const workspace_builtin = @import("builtins/workspace.zig");
+const workspace = @import("workspace.zig");
 
 const Shell = shellmod.Shell;
 
@@ -1037,6 +1038,9 @@ fn builtinExec(ctx: Ctx) u8 {
         if (fd != target) _ = linux.dup3(fd, @intCast(target), 0);
     }
 
+    // A `zig build` run Tab started would outlive the shell it belongs to,
+    // unseen by the new program: end it first.
+    workspace.stopSteps(ctx.sh.gpa);
     // Children get the default dispositions back; exec does not fork.
     proc.resetSignals();
     const err = linux.errno(linux.execve(path.ptr, argv, envp));

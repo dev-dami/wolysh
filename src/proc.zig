@@ -514,6 +514,100 @@ fn interpreterOf(path: [:0]const u8, buf: []u8) ?[]const u8 {
     return trimmed[0..end];
 }
 
+/// A program `launchDetached` started: its pid, which is also its process
+/// group, and a pidfd that turns readable once it has exited.
+pub const Detached = struct { pid: i32, pidfd: i32 };
+
+/// Starts `stage` as the leader of a new process group that is not the
+/// shell's child, by a double fork: an intermediate child forks the program
+/// and exits at once, and the shell reaps the intermediate before returning.
+/// The program is then init's (or a subreaper's) child, so `waitpid(-1)`
+/// never sees it: `wait`, `wait -n`, job reaping and `parallel` cannot reap
+/// it or block on it, and it never becomes the shell's zombie. A pipe tells
+/// the shell its pid; it execs only after the shell holds a pidfd on it, so
+/// the pid cannot be reused before the shell can tell whether it exited.
+/// A clone child with no exit signal looked simpler, but `execve` resets the
+/// exit signal to SIGCHLD (seen in `/proc/PID/stat`), so it does not stay
+/// hidden.
+///
+/// `limit_ms` (0 for none) arms an ITIMER_REAL alarm in the program before it
+/// execs. The timer survives `execve` and SIGALRM's default action ends the
+/// process, so the limit holds even when the shell is gone: nothing like
+/// PR_SET_PDEATHSIG survives the double fork, and a shell killed by SIGKILL
+/// can no longer stop a listing that hangs.
+pub fn launchDetached(stage: Stage, limit_ms: u64) error{ForkFailed}!Detached {
+    // The shell tells the program to go on (`go`); the intermediate tells the
+    // shell the program's pid (`report`).
+    var go: [2]i32 = undefined;
+    if (linux.errno(linux.pipe2(&go, .{ .CLOEXEC = true })) != .SUCCESS) return error.ForkFailed;
+    var report: [2]i32 = undefined;
+    if (linux.errno(linux.pipe2(&report, .{ .CLOEXEC = true })) != .SUCCESS) {
+        sys.closeFd(go[0]);
+        sys.closeFd(go[1]);
+        return error.ForkFailed;
+    }
+    const rc = linux.fork();
+    if (linux.errno(rc) != .SUCCESS) {
+        for ([_]i32{ go[0], go[1], report[0], report[1] }) |fd| sys.closeFd(fd);
+        return error.ForkFailed;
+    }
+    if (rc == 0) {
+        sys.closeFd(go[1]);
+        sys.closeFd(report[0]);
+        const inner = linux.fork();
+        if (linux.errno(inner) != .SUCCESS) linux.exit(1);
+        if (inner == 0) {
+            sys.closeFd(report[1]);
+            _ = linux.setpgid(0, 0);
+            var byte: [1]u8 = undefined;
+            while (true) {
+                const n = linux.read(go[0], &byte, 1);
+                if (linux.errno(n) == .INTR) continue;
+                // EOF: the shell gave up on it.
+                if (linux.errno(n) != .SUCCESS or n != 1) linux.exit(127);
+                break;
+            }
+            sys.closeFd(go[0]);
+            if (limit_ms > 0) armAlarm(limit_ms);
+            childRun(stage, stage.stdio.in, stage.stdio.out, &.{}, null);
+        }
+        const child: i32 = @intCast(inner);
+        // Both set the group, so neither has to win the race.
+        _ = linux.setpgid(child, child);
+        _ = linux.write(report[1], std.mem.asBytes(&child), @sizeOf(i32));
+        linux.exit(0);
+    }
+    sys.closeFd(go[0]);
+    sys.closeFd(report[1]);
+    defer sys.closeFd(go[1]);
+    defer sys.closeFd(report[0]);
+    // The intermediate exits at once; reap it now so it never lingers.
+    var status: u32 = 0;
+    while (linux.errno(linux.wait4(@intCast(rc), &status, 0, null)) == .INTR) {}
+    var pid: i32 = 0;
+    const got = linux.read(report[0], std.mem.asBytes(&pid), @sizeOf(i32));
+    if (linux.errno(got) != .SUCCESS or got != @sizeOf(i32) or pid <= 0) return error.ForkFailed;
+    // Until the byte below, the program waits, so `pid` is still its own.
+    const fd_rc = linux.pidfd_open(pid, 0);
+    // Closing `go` unwritten (the defer) makes it exit without running.
+    if (linux.errno(fd_rc) != .SUCCESS) return error.ForkFailed;
+    _ = linux.write(go[1], "g", 1);
+    return .{ .pid = pid, .pidfd = @intCast(fd_rc) };
+}
+
+/// Kills the calling process by SIGALRM `ms` from now, across `execve`.
+fn armAlarm(ms: u64) void {
+    // A `trap '' ALRM` in the shell would be inherited as ignored.
+    setHandler(.ALRM, linux.SIG.DFL);
+    // The kernel reads a `struct itimerval` (seconds and microseconds).
+    const Timeval = extern struct { sec: isize, usec: isize };
+    const value = [2]Timeval{
+        .{ .sec = 0, .usec = 0 },
+        .{ .sec = @intCast(ms / 1000), .usec = @intCast((ms % 1000) * 1000) },
+    };
+    _ = linux.syscall3(.setitimer, @intFromEnum(linux.ITIMER.REAL), @intFromPtr(&value), 0);
+}
+
 /// Forks every stage, wiring the pipes between them, and returns the pids.
 /// The caller waits for the job or registers it as a background job.
 pub fn launch(arena: std.mem.Allocator, stages: []const Stage, options: LaunchOptions) Error!Launched {

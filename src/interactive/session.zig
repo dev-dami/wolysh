@@ -37,6 +37,8 @@ pub fn begin(sh: *Shell) void {
 }
 
 pub fn end(sh: *Shell) void {
+    // A `zig build -l` still running for Tab dies with the shell.
+    workspace.stopSteps(sh.gpa);
     session_pid = 0;
     known_cwd.deinit(sh.gpa);
     known_cwd = .empty;
@@ -104,6 +106,8 @@ pub fn beforePrompt(sh: *Shell) void {
     // its virtualenv.
     node.switchVersion(sh);
     workspace.switchVenv(sh);
+    // A `zig build -l` Tab started may have finished; never waits.
+    workspace.collectSteps(sh);
     run(sh, .precmd, &.{});
     run(sh, .PROMPT_COMMAND, &.{});
     integration = integrationEnabled(sh);
