@@ -583,6 +583,10 @@ pub const Editor = struct {
     /// line took it: what `noteAccepted` and `noteRejected` are told.
     hint_hist: ?usize = null,
     hint_taken: bool = false,
+    /// `History.generation` when `pred_hist`, `hint_hist` and `hist_index`
+    /// were taken; any other value means those indexes name entries that may
+    /// be gone (see `syncHistory`).
+    hist_gen: u64 = 0,
 
     const Snapshot = struct { text: []u8, cursor: usize };
 
@@ -1046,6 +1050,16 @@ pub const Editor = struct {
         }
         _ = sh.unsetVar("READLINE_LINE");
         _ = sh.unsetVar("READLINE_POINT");
+        // The command may have changed the history, the directory or the
+        // settings while the line stayed the same: nothing cached for the
+        // line still holds.
+        self.syncHistory();
+        self.pred_known = false;
+        self.pred_hist = null;
+        self.hint_hist = null;
+        self.hint_taken = false;
+        self.hint_known = false;
+        self.glob_known = false;
     }
 
     fn handleControlOrByte(self: *Editor, b: u8) Outcome {
@@ -1777,6 +1791,7 @@ pub const Editor = struct {
 
     /// True while the line is a history entry shown as it was recalled.
     fn browsingHistory(self: *Editor) bool {
+        self.syncHistory();
         const index = self.hist_index orelse return false;
         if (index >= self.sh.hist.count()) return false;
         return std.mem.eql(u8, self.buf.items, self.sh.hist.get(index));
@@ -2115,6 +2130,7 @@ pub const Editor = struct {
     // --- history ------------------------------------------------------------
 
     pub fn historyPrev(self: *Editor) void {
+        self.syncHistory();
         // First Up on an empty line: the line Ctrl-C threw away, then history.
         if (self.buf.items.len == 0 and self.hist_index == null and self.cancelled.items.len > 0 and !self.recall_used) {
             self.recallCancelled();
@@ -2134,6 +2150,7 @@ pub const Editor = struct {
     }
 
     pub fn historyNext(self: *Editor) void {
+        self.syncHistory();
         const index = self.hist_index orelse return;
         const count = self.sh.hist.count();
         if (index + 1 >= count) {
@@ -2147,6 +2164,7 @@ pub const Editor = struct {
 
     /// Shows history entry `index`, stashing the edited line the first time.
     pub fn showHistoryEntry(self: *Editor, index: usize) void {
+        self.syncHistory();
         if (self.hist_index == null) {
             self.stashed.clearRetainingCapacity();
             self.stashed.appendSlice(self.sh.gpa, self.buf.items) catch return;
@@ -2177,9 +2195,24 @@ pub const Editor = struct {
         return self.completionHint();
     }
 
+    /// Drops every history index the editor holds once the history has
+    /// changed under it: a `bind -x` command can run `history -c` or
+    /// `history -d` while a suggestion shows and the line stays the same.
+    fn syncHistory(self: *Editor) void {
+        const gen = self.sh.hist.generation;
+        if (gen == self.hist_gen) return;
+        self.hist_gen = gen;
+        self.pred_known = false;
+        self.pred_hist = null;
+        self.hint_hist = null;
+        self.hint_taken = false;
+        self.hist_index = null;
+    }
+
     /// The history suggestion for the line as it stands, ranked once per
     /// edit: the inline hint and the live list share it.
     fn prediction(self: *Editor) ?usize {
+        self.syncHistory();
         if (self.pred_known and std.mem.eql(u8, self.pred_line.items, self.buf.items)) return self.pred_hist;
         self.pred_known = false;
         self.pred_line.clearRetainingCapacity();
@@ -2269,6 +2302,7 @@ pub const Editor = struct {
     /// taken, typed out in full (with arguments or not), or passed over for
     /// something else.
     fn noteSuggestionRun(self: *Editor) void {
+        self.syncHistory();
         const index = self.hint_hist orelse return;
         self.hint_hist = null;
         const taken = self.hint_taken;
@@ -2851,6 +2885,39 @@ test "autosuggestion comes from history" {
     try testing.expectEqualStrings("eckout main", ed.currentSuggestion().?);
     ed.acceptSuggestionOrMoveRight();
     try testing.expectEqualStrings("git checkout main", ed.buf.items);
+}
+
+test "a suggestion cached before the history changes is dropped, not read" {
+    var sh = try Shell.initBare(testing.allocator);
+    defer sh.deinit();
+    sh.config.completion = false;
+    try sh.hist.add(sh.gpa, "git checkout main");
+
+    var ed = Editor.init(&sh, -1, -1);
+    defer ed.deinit();
+
+    ed.setLine("git ch");
+    try testing.expectEqualStrings("eckout main", ed.currentSuggestion().?);
+    // What `bind -x '...': history -c` does while the suggestion shows: the
+    // line is the same, the entry the cache points at is gone.
+    sh.hist.clear(sh.gpa);
+    try testing.expect(ed.currentSuggestion() == null);
+    ed.noteSuggestionRun();
+
+    // An entry replaced at the same index is not the cached one either.
+    try sh.hist.add(sh.gpa, "git cherry-pick x");
+    try testing.expectEqualStrings("erry-pick x", ed.currentSuggestion().?);
+    sh.hist.remove(sh.gpa, 0);
+    try sh.hist.add(sh.gpa, "git checkout dev");
+    try testing.expectEqualStrings("eckout dev", ed.currentSuggestion().?);
+
+    // Browsing state does not outlive the entries it points at.
+    ed.setLine("");
+    ed.historyPrev();
+    try testing.expectEqualStrings("git checkout dev", ed.buf.items);
+    sh.hist.clear(sh.gpa);
+    ed.historyPrev();
+    ed.historyNext();
 }
 
 test "Right and Alt-F on a history suggestion count as accepting it" {

@@ -54,7 +54,7 @@ pub fn report(sh: *Shell, fd: sys.fd_t, line: []const u8, status: u8) void {
     const arena = arena_state.allocator();
 
     // The socket table is read only when the line could name a port at all.
-    const named = portCandidates(arena, line) catch &.{};
+    const named = portEvidence(arena, line) catch &.{};
     const behaviour = Context{
         .line = line,
         .status = status,
@@ -154,7 +154,7 @@ fn directoryHint(arena: std.mem.Allocator, ctx: Context) !?Hint {
 /// evidence, so it is not consulted.
 fn portHint(arena: std.mem.Allocator, ctx: Context) !?Hint {
     if (ctx.status == 0) return null;
-    const named = try portCandidates(arena, ctx.line);
+    const named = try portEvidence(arena, ctx.line);
     for (named) |port| {
         if (try heldPortText(arena, ctx.listening, port)) |text| return text;
     }
@@ -267,6 +267,29 @@ fn lastOperand(line: []const u8, command: []const u8) ?[]const u8 {
         found = unquote(word);
     }
     return found;
+}
+
+/// The ports the failed command names, which is only known when the line is
+/// one simple command: after `;`, `&&`, a pipe or a substitution the status
+/// may belong to any part, so none of its ports is evidence.
+pub fn portEvidence(arena: std.mem.Allocator, line: []const u8) ![]const u16 {
+    var quote: u8 = 0;
+    var i: usize = 0;
+    while (i < line.len) : (i += 1) {
+        const c = line[i];
+        if (c == '\\' and quote != '\'') {
+            i += 1;
+        } else if (quote != 0) {
+            if (c == quote) quote = 0;
+            // Substitutions still run inside double quotes.
+            if (quote == '"' and (c == '`' or (c == '$' and i + 1 < line.len and line[i + 1] == '('))) return &.{};
+        } else switch (c) {
+            '\'', '"' => quote = c,
+            ';', '&', '|', '\n', '(', ')', '`' => return &.{},
+            else => {},
+        }
+    }
+    return portCandidates(arena, line);
 }
 
 /// Every port a line names, in the order it appears: `PORT=3000`,
@@ -666,6 +689,19 @@ test "a busy port names the process holding it" {
     });
     try testing.expectEqual(@as(usize, 1), hints.len);
     try testing.expectEqualStrings("port 3000 is used by node (pid 2841) — ports 3000 for details", hints[0]);
+}
+
+test "a port named by another command of the line is not evidence" {
+    var fixture = try Fixture.init();
+    defer fixture.deinit();
+    const listening = [_]ports.Listener{.{ .port = 3000, .pid = 2841, .comm = "node" }};
+    for ([_][]const u8{ "curl localhost:3000; false", "curl :3000 && false", "curl :3000 | cat", "echo $(curl :3000)" }) |line| {
+        const hints = try fixture.collect(.{ .line = line, .status = 1, .cwd = fixture.root, .listening = &listening });
+        try testing.expectEqual(@as(usize, 0), hints.len);
+        try testing.expectEqual(@as(usize, 0), (try portEvidence(fixture.arena(), line)).len);
+    }
+    // Operators inside quotes do not split the command.
+    try testing.expectEqual(@as(usize, 1), (try portEvidence(fixture.arena(), "curl 'http://h:3000/a;b'")).len);
 }
 
 test "an exported PORT the line never names is not evidence" {
