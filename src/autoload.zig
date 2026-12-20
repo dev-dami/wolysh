@@ -250,6 +250,7 @@ fn tmpDir(buf: []u8) ![:0]const u8 {
 test "find lists a directory once and honours misses" {
     var sh = try Shell.initBare(testing.allocator);
     defer sh.deinit();
+    sh.interactive = true; // lookup is off outside an interactive shell
     var dir_buf: [128]u8 = undefined;
     const dir = try tmpDir(&dir_buf);
     defer {
