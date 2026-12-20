@@ -583,6 +583,9 @@ pub const Editor = struct {
     /// line took it: what `noteAccepted` and `noteRejected` are told.
     hint_hist: ?usize = null,
     hint_taken: bool = false,
+    /// Whether the suggestion last shown came from history, not completion:
+    /// only then is accepting it credit for `hint_hist`.
+    hint_is_hist: bool = false,
     /// `History.generation` when `pred_hist`, `hint_hist` and `hist_index`
     /// were taken; any other value means those indexes name entries that may
     /// be gone (see `syncHistory`).
@@ -1853,13 +1856,14 @@ pub const Editor = struct {
     fn moveWordRight(self: *Editor) void {
         if (self.cursor == self.buf.items.len and self.currentCachedCorrection() == null) {
             if (self.currentSuggestion()) |hint| {
+                const from_history = self.hint_is_hist;
                 var end: usize = 0;
                 while (end < hint.len and !isWordByte(hint[end])) end += 1;
                 while (end < hint.len and isWordByte(hint[end])) end += 1;
                 self.insertSlice(hint[0..end]);
                 // A word of a history suggestion is taking it, as Right is.
                 if (self.hint_hist) |index| {
-                    if (std.mem.startsWith(u8, self.sh.hist.get(index), self.buf.items)) {
+                    if (from_history and std.mem.startsWith(u8, self.sh.hist.get(index), self.buf.items)) {
                         self.sh.hist.noteAccepted(index);
                         self.hint_taken = true;
                     }
@@ -2176,6 +2180,7 @@ pub const Editor = struct {
     // --- autosuggestion -----------------------------------------------------
 
     fn currentSuggestion(self: *Editor) ?[]const u8 {
+        self.hint_is_hist = false;
         if (!self.sh.config.autosuggest) return null;
         if (self.cursor != self.buf.items.len) return null;
         if (self.buf.items.len == 0) return null;
@@ -2186,6 +2191,7 @@ pub const Editor = struct {
         }
 
         if (self.prediction()) |index| {
+            self.hint_is_hist = true;
             if (self.hint_hist != index) {
                 self.hint_hist = index;
                 self.hint_taken = false;
@@ -2288,11 +2294,12 @@ pub const Editor = struct {
             return true;
         }
         if (self.currentSuggestion()) |remaining| {
+            const from_history = self.hint_is_hist;
             self.insertSlice(remaining);
-            if (self.hint_hist) |index| {
+            if (self.hint_hist) |index| if (from_history) {
                 self.sh.hist.noteAccepted(index);
                 self.hint_taken = true;
-            }
+            };
             return true;
         }
         return false;
@@ -2967,6 +2974,29 @@ test "a completion is the hint when history has none, and Alt-F takes a word of 
     try testing.expectEqualStrings("ain.zig", ed.currentSuggestion().?);
     ed.moveWordRight();
     try testing.expectEqualStrings("cat src/main", ed.buf.items);
+}
+
+test "accepting a completion hint does not credit an earlier history hint" {
+    var sh = try Shell.initBare(testing.allocator);
+    defer sh.deinit();
+    try sh.hist.add(sh.gpa, "cat src/lexical");
+
+    var ed = Editor.init(&sh, -1, -1);
+    defer ed.deinit();
+
+    ed.setLine("cat src/lex");
+    try testing.expectEqualStrings("ical", ed.currentSuggestion().?);
+    // One more character leaves the history entry behind; the completion of
+    // `src/lexer.zig` is what Right takes now.
+    ed.setLine("cat src/lexe");
+    try testing.expectEqualStrings("r.zig", ed.currentSuggestion().?);
+    try testing.expect(ed.acceptSuggestion());
+    try testing.expectEqualStrings("cat src/lexer.zig", ed.buf.items);
+    try testing.expect(!ed.hint_taken);
+    try testing.expectEqual(@as(usize, 0), sh.hist.feedback_len);
+    // Running the line then tells the history its hint was passed over.
+    ed.noteSuggestionRun();
+    try testing.expectEqual(@as(i32, -1), sh.hist.feedback[0].net);
 }
 
 test "cached command correction appears inline and Right accepts it" {
