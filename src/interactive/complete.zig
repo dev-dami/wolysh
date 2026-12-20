@@ -483,18 +483,21 @@ pub fn live(sh: *Shell, arena: Allocator, line: []const u8) !Result {
     scan_left = globhint.max_entries;
     scan_exceeded = false;
     path_left = path_scan_limit;
+    path_exceeded = false;
     defer {
         live_bound = false;
         scan_left = std.math.maxInt(usize);
         scan_exceeded = false;
+        path_exceeded = false;
     }
     var first = (try completePass(sh, arena, line, line.len)).result;
     if (first.items.len > 0) {
-        first.partial = scan_exceeded;
+        first.partial = scan_exceeded or path_exceeded;
         return first;
     }
     scan_left = globhint.max_entries;
     scan_exceeded = false;
+    path_exceeded = false;
     path_left = path_scan_limit;
     match_mode = .substring;
     defer match_mode = .prefix;
@@ -502,7 +505,9 @@ pub fn live(sh: *Shell, arena: Allocator, line: []const u8) !Result {
     // A directory too big to scan within the bound shows nothing rather
     // than a partial, arbitrary list.
     if (scan_exceeded) return none;
-    return second;
+    var out = second;
+    out.partial = out.partial or path_exceeded;
+    return out;
 }
 
 /// Directory entries a live call may still read, and whether it ran out.
@@ -514,8 +519,12 @@ var scan_exceeded = false;
 /// Entries of `PATH` directories a live call may still read. A `PATH` is
 /// read in full (it is not a "directory too big"), so running out only
 /// stops the list there.
-const path_scan_limit = 4 * globhint.max_entries;
-var path_left: usize = path_scan_limit;
+/// A variable so a test can lower it.
+var path_scan_limit: usize = 4 * globhint.max_entries;
+var path_left: usize = 0;
+/// Set when the `PATH` budget ran out: the list may lack later matches, so
+/// the result is partial and offers no inline extension.
+var path_exceeded = false;
 
 /// Test counters: directory listings opened and entries read by the path
 /// completers.
@@ -818,7 +827,10 @@ fn commandNames(sh: *Shell, arena: Allocator, prefix: []const u8, out: *std.Arra
 
         while (handle.next()) |entry| {
             if (live_bound) {
-                if (path_left == 0) return;
+                if (path_left == 0) {
+                    path_exceeded = true;
+                    return;
+                }
                 path_left -= 1;
             }
             if (!wordMatches(entry.name, prefix)) continue;
@@ -3631,6 +3643,30 @@ test "a live scan that hit its budget offers no inline extension" {
     try testing.expect(result.items.len > 0);
     try testing.expect(result.partial);
     try testing.expect(hintOf(result, line) == null);
+}
+
+test "a live PATH scan that hit its budget is partial" {
+    var sh = try Shell.initBare(testing.allocator);
+    defer sh.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var big = BigDir{ .prefix = "pxq_" };
+    try big.init("pathbudget", 10);
+    defer big.deinit();
+    var z: [96]u8 = undefined;
+    for (0..10) |i| {
+        const f = try std.fmt.bufPrintZ(&z, "{s}/pxq_{d}", .{ big.path, i });
+        _ = linux.fchmodat(linux.AT.FDCWD, f.ptr, 0o700);
+    }
+    try sh.setEnv("PATH", big.path);
+    path_scan_limit = 4;
+    defer path_scan_limit = 4 * globhint.max_entries;
+
+    const result = try live(&sh, arena, "pxq");
+    try testing.expect(result.items.len > 0);
+    try testing.expect(result.partial);
+    try testing.expect(hintOf(result, "pxq") == null);
 }
 
 test "an exhausted live scan budget does not limit an explicit Tab" {

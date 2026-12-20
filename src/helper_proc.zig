@@ -42,6 +42,32 @@ pub fn run(
     envp: [*:null]const ?[*:0]const u8,
     options: Options,
 ) ?[]const u8 {
+    // With SIGCHLD ignored (or SA_NOCLDWAIT set) the kernel reaps the leader
+    // the moment it exits, so its pid, and the group id, would stop being
+    // ours before the kill. Keep it a zombie for the whole call.
+    var saved: linux.Sigaction = undefined;
+    var swapped = false;
+    if (linux.errno(linux.sigaction(.CHLD, null, &saved)) == .SUCCESS) {
+        const ignored = saved.handler.handler == linux.SIG.IGN;
+        if (ignored or saved.flags & linux.SA.NOCLDWAIT != 0) {
+            var dfl = std.mem.zeroes(linux.Sigaction);
+            dfl.handler = .{ .handler = linux.SIG.DFL };
+            swapped = linux.errno(linux.sigaction(.CHLD, &dfl, null)) == .SUCCESS;
+        }
+    }
+    defer if (swapped) {
+        _ = linux.sigaction(.CHLD, &saved, null);
+    };
+    return runLeader(arena, path, argv, envp, options);
+}
+
+fn runLeader(
+    arena: std.mem.Allocator,
+    path: []const u8,
+    argv: []const []const u8,
+    envp: [*:null]const ?[*:0]const u8,
+    options: Options,
+) ?[]const u8 {
     const null_fd = sys.openRead("/dev/null") orelse return null;
     defer sys.closeFd(null_fd);
     // stderr gets its own descriptor opened for writing: a helper that
@@ -115,6 +141,9 @@ pub fn run(
 /// leader goes too, and the leader is reaped. The leader is only reaped after
 /// the kill, so its group id cannot have been reused. True when the leader
 /// exited on its own in time.
+///
+/// `run` keeps SIGCHLD from auto-reaping the leader, so `.lost` is only a
+/// fallback (another thread or a failed sigaction).
 ///
 /// Ownership rule: the group is only signalled while the leader is proven
 /// ours, that is still running or left as a zombie by `WNOWAIT` (its pid, and
@@ -256,7 +285,7 @@ test "a helper that writes to stderr still returns its stdout" {
     try expectNoChildren();
 }
 
-test "a leader the kernel already reaped is not signalled and the call returns" {
+test "with SIGCHLD ignored the leader is still ours and the group is killed" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -266,8 +295,6 @@ test "a leader the kernel already reaped is not signalled and the call returns" 
     const script = try scriptPath(arena, "lost", body);
     defer _ = linux.unlink(script.ptr);
 
-    // SIGCHLD ignored: the kernel reaps the leader itself, so waitid says
-    // ECHILD and the pid is no longer ours to signal.
     var old: linux.Sigaction = undefined;
     var ign = std.mem.zeroes(linux.Sigaction);
     ign.handler = .{ .handler = linux.SIG.IGN };
@@ -278,10 +305,18 @@ test "a leader the kernel already reaped is not signalled and the call returns" 
     _ = run(arena, "/bin/sh", &.{ "sh", script }, try testEnvp(arena), .{ .timeout_ms = 400, .max_output = 4096 });
     try testing.expect(monotonicMs() - started < 2500);
     const pid = try readPid(pidfile);
-    // Nothing signalled the group: the descendant is still running. Clean up.
+    var tries: usize = 0;
+    while (pidAlive(pid) and tries < 100) : (tries += 1) {
+        _ = linux.nanosleep(&.{ .sec = 0, .nsec = 5_000_000 }, null);
+    }
     const alive = pidAlive(pid);
     _ = linux.kill(pid, .KILL);
-    try testing.expect(alive);
+    try testing.expect(!alive);
+    // The leader was reaped by us, and the ignore is back.
+    try expectNoChildren();
+    var now: linux.Sigaction = undefined;
+    _ = linux.sigaction(.CHLD, null, &now);
+    try testing.expect(now.handler.handler == linux.SIG.IGN);
 }
 
 test "a helper that closes stdout and keeps running is killed at the deadline" {
