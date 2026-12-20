@@ -21,6 +21,11 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
   meaning, and `get`, `set`, `unset`, `path` and `edit` change the config
   file without opening it. `set` checks the value's type and rewrites the
   file atomically; a mistyped name suggests the closest setting.
+- Autoloaded functions: a command that is not a function, builtin or alias
+  is looked up as `NAME.wsh` in each directory of `$wsh_function_path`
+  (default `$XDG_CONFIG_HOME/wsh/functions`) before `PATH`. `funcsave` saves
+  a function there. `type` and `which` report autoloadable names, and
+  highlighting and completion know them.
 
 ## [0.7.0] - 2026-12-01
 

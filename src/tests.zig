@@ -9,6 +9,7 @@ test {
     _ = @import("jobs.zig");
     _ = @import("proc.zig");
     _ = @import("command_cache.zig");
+    _ = @import("autoload.zig");
     _ = @import("fuzzy.zig");
     _ = @import("output_query.zig");
     _ = @import("builtins/out.zig");
@@ -30,6 +31,7 @@ test {
     _ = @import("builtins/options.zig");
     _ = @import("builtins/read.zig");
     _ = @import("builtins/describe.zig");
+    _ = @import("builtins/funcsave.zig");
     _ = @import("builtins/jobctl.zig");
     _ = @import("builtins/getopts.zig");
     _ = @import("builtins/help.zig");

@@ -293,6 +293,7 @@ fn makeStage(
     scope: assign.State,
     runtime: Runtime,
 ) Error!proc.Stage {
+    command.autoloadFunction(sh, argv[0], runtime.command.run_source);
     if (command.isInternal(sh, argv[0])) {
         const payload = try arena.create(ChildPayload);
         payload.* = .{ .sh = sh, .argv = argv, .command_runtime = runtime.command, .scope = scope };
@@ -511,6 +512,7 @@ fn runSingle(
     const name = call_argv[0];
     const text = pipelineText(arena, &.{cmd}) catch name;
     strict.traceCommand(sh, call_argv);
+    command.autoloadFunction(sh, name, runtime.command.run_source);
 
     if (sh.interactive and std.mem.eql(u8, name, "cat") and !command.isInternal(sh, name) and
         catHasNothingToRead(call_argv[1..]) and sys.isTty(prepared.fds.in))

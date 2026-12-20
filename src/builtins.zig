@@ -7,6 +7,7 @@
 const std = @import("std");
 const linux = std.os.linux;
 const sys = @import("sys.zig");
+const autoload = @import("autoload.zig");
 const shellmod = @import("shell.zig");
 const value = @import("value.zig");
 const fs = @import("fs.zig");
@@ -24,6 +25,7 @@ const complete_builtin = @import("builtins/complete.zig");
 const printf_builtin = @import("builtins/printf.zig");
 const read_builtin = @import("builtins/read.zig");
 const describe_builtin = @import("builtins/describe.zig");
+const funcsave_builtin = @import("builtins/funcsave.zig");
 const jobctl_builtin = @import("builtins/jobctl.zig");
 const getopts_builtin = @import("builtins/getopts.zig");
 const help_builtin = @import("builtins/help.zig");
@@ -896,6 +898,10 @@ fn builtinWhich(ctx: Ctx) u8 {
         var arena_state = std.heap.ArenaAllocator.init(ctx.sh.gpa);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
+        if (autoload.find(ctx.sh, arena, name)) |path| {
+            ctx.outFmt("{s}: shell function autoloaded from {s}\n", .{ name, path });
+            continue;
+        }
         const resolved = proc.resolve(arena, name, ctx.sh.pathEnv()) catch null;
         if (resolved) |path| {
             ctx.outFmt("{s}\n", .{path});
@@ -1089,6 +1095,7 @@ const table = [_]Builtin{
     .{ .name = "readonly", .summary = "mark variables readonly", .run = exports_builtin.readonlyBuiltin },
     .{ .name = "alias", .summary = "define or list aliases", .run = builtinAlias },
     .{ .name = "unalias", .summary = "remove an alias", .run = builtinUnalias },
+    .{ .name = "funcsave", .summary = "save functions to the autoload directory", .run = funcsave_builtin.run },
     .{ .name = "jobs", .summary = "list background jobs", .run = jobctl_builtin.jobsBuiltin },
     .{ .name = "wait", .summary = "wait for background jobs", .run = builtinWait },
     .{ .name = "parallel", .summary = "run commands with bounded concurrency", .run = builtinParallel },

@@ -5,6 +5,7 @@ const builtins = @import("../builtins.zig");
 const options = @import("options.zig");
 const proc = @import("../proc.zig");
 const exports = @import("exports.zig");
+const autoload = @import("../autoload.zig");
 
 const Ctx = builtins.Ctx;
 const Allocator = std.mem.Allocator;
@@ -42,6 +43,8 @@ const Kind = enum {
     keyword,
     builtin,
     function,
+    /// A function that `NAME.wsh` would define when first used.
+    autoload,
     file,
 };
 
@@ -72,7 +75,11 @@ fn resolve(ctx: Ctx, arena: Allocator, name: []const u8, how: Lookup) Allocator.
         if (how.functions) {
             if (ctx.sh.getFunc(name)) |source| try matches.append(arena, .{ .kind = .function, .detail = source });
         }
-        if (isBuiltinName(name)) try matches.append(arena, .{ .kind = .builtin });
+        if (isBuiltinName(name)) {
+            try matches.append(arena, .{ .kind = .builtin });
+        } else if (how.functions and ctx.sh.getFunc(name) == null) {
+            if (autoload.find(ctx.sh, arena, name)) |path| try matches.append(arena, .{ .kind = .autoload, .detail = path });
+        }
         if (matches.items.len != 0 and !how.all) return matches.items;
     }
 
@@ -110,6 +117,7 @@ fn writeVerbose(ctx: Ctx, name: []const u8, match: Match) void {
             ctx.out(match.detail);
             if (match.detail.len == 0 or match.detail[match.detail.len - 1] != '\n') ctx.out("\n");
         },
+        .autoload => ctx.outFmt("{s} is a function autoloaded from {s}\n", .{ name, match.detail }),
         .file => ctx.outFmt("{s} is {s}\n", .{ name, match.detail }),
     }
 }
@@ -160,7 +168,7 @@ pub fn typeBuiltin(ctx: Ctx) u8 {
                 continue;
             }
             if (terse) {
-                ctx.outFmt("{s}\n", .{@tagName(match.kind)});
+                ctx.outFmt("{s}\n", .{if (match.kind == .autoload) "function" else @tagName(match.kind)});
             } else {
                 writeVerbose(ctx, name, match);
             }
