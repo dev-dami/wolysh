@@ -661,7 +661,7 @@ fn loadConfig(sh: *Shell) void {
     if (sh.config_path.len == 0) return;
     const z = sh.gpa.dupeZ(u8, sh.config_path) catch return;
     defer sh.gpa.free(z);
-    const data = (fs.readFileAlloc(sh.gpa, z, 1 << 20) catch return) orelse return;
+    const data = (fs.readFileAlloc(sh.gpa, z, 16 << 20) catch return) orelse return;
     defer sh.gpa.free(data);
     _ = exec.runSource(sh, data);
     sh.last_status = 0;

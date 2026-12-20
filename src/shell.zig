@@ -1516,6 +1516,15 @@ pub const Shell = struct {
         }
         // Likewise a prompt that is no longer set falls back to the built-in.
         self.setPromptCopy("");
+        // Every other setting too: one that was unset (or `let` away) must
+        // not keep its old value.
+        const defaults: Config = .{};
+        inline for (@typeInfo(Config).@"struct".fields) |f| {
+            if (comptime !std.mem.eql(u8, f.name, "prompt") and !std.mem.eql(u8, f.name, "theme")) {
+                @field(self.config, f.name) = @field(defaults, f.name);
+            }
+        }
+        self.hist.limit = defaults.history_limit;
         inline for (settings.all) |s| {
             if (self.getVar(s.name())) |v| self.applySetting(s.id, v);
         }
@@ -1539,14 +1548,14 @@ pub const Shell = struct {
                 // `config.prompt`.
                 if (std.meta.activeTag(v) == .string) self.setPromptCopy(v.string);
             },
-            .git_prompt => self.config.git_prompt = v.truthy(),
-            .autosuggest => self.config.autosuggest = v.truthy(),
+            .git_prompt => self.config.git_prompt = settingBool(v, self.config.git_prompt),
+            .autosuggest => self.config.autosuggest = settingBool(v, self.config.autosuggest),
             .suggest => {
                 const recent = std.meta.activeTag(v) == .string and std.mem.eql(u8, v.string, "recent");
                 self.config.suggest = if (recent) .recent else .context;
             },
-            .highlight => self.config.highlight = v.truthy(),
-            .completion => self.config.completion = v.truthy(),
+            .highlight => self.config.highlight = settingBool(v, self.config.highlight),
+            .completion => self.config.completion = settingBool(v, self.config.completion),
             .autocomplete => {
                 self.config.autocomplete = switch (v) {
                     .boolean => |b| if (b) .always else .tab,
@@ -1559,11 +1568,11 @@ pub const Shell = struct {
                     if (n > 0) self.config.autocomplete_rows = @intCast(@min(n, 100));
                 }
             },
-            .node_bin => self.config.node_bin = v.truthy(),
-            .node_switch => self.config.node_switch = v.truthy(),
-            .recovery_hints => self.config.recovery_hints = v.truthy(),
-            .python_venv => self.config.python_venv = v.truthy(),
-            .workspace_exec => self.config.workspace_exec = v.truthy(),
+            .node_bin => self.config.node_bin = settingBool(v, self.config.node_bin),
+            .node_switch => self.config.node_switch = settingBool(v, self.config.node_switch),
+            .recovery_hints => self.config.recovery_hints = settingBool(v, self.config.recovery_hints),
+            .python_venv => self.config.python_venv = settingBool(v, self.config.python_venv),
+            .workspace_exec => self.config.workspace_exec = settingBool(v, self.config.workspace_exec),
             .history_limit => {
                 if (v.asInt()) |n| {
                     if (n > 0) {
@@ -1580,6 +1589,28 @@ pub const Shell = struct {
             .color_comment => setColor(&self.config.theme.comment, v),
             .color_suggestion => setColor(&self.config.theme.suggestion, v),
             .color_path => setColor(&self.config.theme.path, v),
+        }
+    }
+
+    /// A boolean setting: a real boolean, or the strings Bash-style scripts
+    /// write for one. Anything else (a non-empty "banana") keeps `fallback`
+    /// rather than counting as true, so `"false"` is false.
+    fn settingBool(v: value.Value, fallback: bool) bool {
+        switch (v) {
+            .boolean => |b| return b,
+            .int => |i| return switch (i) {
+                0 => false,
+                1 => true,
+                else => fallback,
+            },
+            .string => |text| {
+                const on = [_][]const u8{ "true", "1", "yes", "on" };
+                const off = [_][]const u8{ "false", "0", "no", "off" };
+                for (on) |w| if (std.ascii.eqlIgnoreCase(text, w)) return true;
+                for (off) |w| if (std.ascii.eqlIgnoreCase(text, w)) return false;
+                return fallback;
+            },
+            else => return fallback,
         }
     }
 
@@ -1832,6 +1863,38 @@ test "config.prompt survives its variable changing or going away" {
     try std.testing.expectEqualStrings("two> ", sh.config.prompt);
     sh.applyConfig();
     try std.testing.expectEqualStrings("", sh.config.prompt);
+}
+
+test "settings return to their defaults when unset and read booleans strictly" {
+    var sh = try Shell.initBare(std.testing.allocator);
+    defer sh.deinit();
+    // The string "false" is a false setting, not a truthy string.
+    try sh.setVar("workspace_exec", .{ .string = "true" });
+    try sh.setVar("node_bin", .{ .string = "false" });
+    try sh.setVar("git_prompt", .{ .string = "off" });
+    try sh.setVar("python_venv", .{ .string = "banana" });
+    try sh.setVar("history_limit", .{ .int = 77 });
+    sh.applyConfig();
+    try std.testing.expect(sh.config.workspace_exec);
+    try std.testing.expect(!sh.config.node_bin);
+    try std.testing.expect(!sh.config.git_prompt);
+    try std.testing.expect(!sh.config.python_venv);
+    try std.testing.expectEqual(@as(usize, 77), sh.config.history_limit);
+    // Unset, every one goes back to its default.
+    _ = sh.unsetVar("workspace_exec");
+    _ = sh.unsetVar("node_bin");
+    _ = sh.unsetVar("git_prompt");
+    _ = sh.unsetVar("history_limit");
+    sh.applyConfig();
+    try std.testing.expect(!sh.config.workspace_exec);
+    try std.testing.expect(sh.config.node_bin);
+    try std.testing.expect(sh.config.git_prompt);
+    try std.testing.expectEqual(@as(usize, 5000), sh.config.history_limit);
+    try std.testing.expectEqual(@as(usize, 5000), sh.hist.limit);
+    // A real boolean works too.
+    try sh.setVar("workspace_exec", .{ .boolean = false });
+    sh.applyConfig();
+    try std.testing.expect(!sh.config.workspace_exec);
 }
 
 test "variables are deep-copied and freed" {
