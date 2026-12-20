@@ -1,0 +1,170 @@
+#!/usr/bin/env python3
+"""End-to-end checks for autoloaded functions and `funcsave`."""
+import os
+import pathlib
+import re
+import subprocess
+import tempfile
+import unittest
+
+from compat_editor_test import Session
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+SHELL = ROOT / "zig-out" / "bin" / "wsh"
+
+
+class AutoloadTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(prefix="wsh-autoload-")
+        self.addCleanup(tmp.cleanup)
+        self.home = pathlib.Path(tmp.name)
+        self.config = self.home / "config"
+        self.funcs = self.config / "wsh" / "functions"
+        self.funcs.mkdir(parents=True)
+
+    def wsh(self, script, env=None, args=()):
+        full = dict(os.environ)
+        full.pop("wsh_function_path", None)
+        full["XDG_CONFIG_HOME"] = str(self.config)
+        full["HOME"] = str(self.home)
+        full.update(env or {})
+        return subprocess.run(
+            [str(SHELL), "--no-config", *args, "-c", script],
+            cwd=self.home, capture_output=True, text=True, timeout=10, env=full,
+        )
+
+    def test_default_dir_autoloads_and_passes_arguments(self):
+        (self.funcs / "greet.wsh").write_text('greet() { echo "hello $1 $#"; }\n')
+        r = self.wsh("greet world x; greet again")
+        self.assertEqual(r.stdout, "hello world 2\nhello again 1\n", r.stderr)
+
+    def test_wsh_syntax_file(self):
+        (self.funcs / "shout.wsh").write_text('fn shout(word) {\n    print "${word}!"\n}\n')
+        r = self.wsh("shout hey")
+        self.assertEqual(r.stdout, "hey!\n", r.stderr)
+
+    def test_home_fallback_without_xdg(self):
+        target = self.home / ".config" / "wsh" / "functions"
+        target.mkdir(parents=True)
+        (target / "hi.wsh").write_text("hi() { echo from-home; }\n")
+        r = self.wsh("hi", env={"XDG_CONFIG_HOME": ""})
+        self.assertEqual(r.stdout, "from-home\n", r.stderr)
+
+    def test_function_path_variable_overrides_default(self):
+        other = self.home / "other"
+        other.mkdir()
+        (other / "where.wsh").write_text("where() { echo other; }\n")
+        (self.funcs / "where.wsh").write_text("where() { echo default; }\n")
+        r = self.wsh("where", env={"wsh_function_path": str(other)})
+        self.assertEqual(r.stdout, "other\n", r.stderr)
+        r = self.wsh(f"wsh_function_path={other}:{self.funcs}; where")
+        self.assertEqual(r.stdout, "other\n", r.stderr)
+
+    def test_file_that_does_not_define_name_falls_through_to_path(self):
+        (self.funcs / "echo2.wsh").write_text("other_name() { echo no; }\n")
+        r = self.wsh("echo2 hi; echo status=$?")
+        self.assertIn("command not found", r.stderr)
+        self.assertEqual(r.stdout, "status=127\n")
+        (self.funcs / "true.wsh").write_text("other_name() { echo no; }\n")
+        r = self.wsh("true; echo status=$?")
+        self.assertEqual(r.stdout, "status=0\n", r.stderr)
+
+    def test_miss_is_cached_for_the_session(self):
+        marker = self.home / "marker"
+        (self.funcs / "noop.wsh").write_text(f"echo sourced >> {marker}\n")
+        r = self.wsh("noop; noop; noop")
+        self.assertEqual(marker.read_text(), "sourced\n", r.stderr)
+
+    def test_builtin_and_function_take_priority(self):
+        (self.funcs / "echo.wsh").write_text("echo() { command echo shadowed; }\n")
+        (self.funcs / "mine.wsh").write_text("mine() { echo autoloaded; }\n")
+        r = self.wsh("echo plain; mine() { echo defined; }; mine")
+        self.assertEqual(r.stdout, "plain\ndefined\n", r.stderr)
+
+    def test_autoload_in_pipeline_and_substitution(self):
+        (self.funcs / "up.wsh").write_text("up() { tr a-z A-Z; }\n")
+        (self.funcs / "val.wsh").write_text("val() { echo 42; }\n")
+        r = self.wsh("echo abc | up; x=$(val); echo $x")
+        self.assertEqual(r.stdout, "ABC\n42\n", r.stderr)
+
+    def test_no_directory_changes_nothing(self):
+        r = self.wsh("nosuchcmd", env={"XDG_CONFIG_HOME": str(self.home / "none")})
+        self.assertEqual(r.returncode, 127)
+        self.assertIn("command not found", r.stderr)
+
+    def test_new_file_is_found_after_the_directory_changes(self):
+        r = self.wsh(
+            f"late; echo first=$?; printf 'late() {{ echo now; }}\\n' > {self.funcs}/late.wsh; late"
+        )
+        self.assertIn("first=127", r.stdout)
+        self.assertTrue(r.stdout.endswith("now\n"), r.stdout + r.stderr)
+
+    def test_funcsave_round_trips(self):
+        r = self.wsh("f() { echo saved \"$@\"; }; funcsave f; echo rc=$?")
+        self.assertEqual(r.stdout, "rc=0\n", r.stderr)
+        saved = self.funcs / "f.wsh"
+        self.assertTrue(saved.exists())
+        r = self.wsh("declare -f f")
+        self.assertIn("f() { echo saved", saved.read_text())
+        r = self.wsh("f one two")
+        self.assertEqual(r.stdout, "saved one two\n", r.stderr)
+
+    def test_funcsave_creates_dir_and_takes_d(self):
+        target = self.home / "a" / "b"
+        r = self.wsh(f"g() {{ echo g; }}; h() {{ echo h; }}; funcsave -d {target} g h")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue((target / "g.wsh").exists() and (target / "h.wsh").exists())
+        r = self.wsh("g", env={"wsh_function_path": str(target)})
+        self.assertEqual(r.stdout, "g\n", r.stderr)
+
+    def test_funcsave_of_a_non_function_fails(self):
+        r = self.wsh("funcsave nope; echo rc=$?")
+        self.assertEqual(r.stdout, "rc=1\n")
+        self.assertIn("nope: not a function", r.stderr)
+        self.assertFalse((self.funcs / "nope.wsh").exists())
+
+    def test_type_and_which_report_the_autoload_path(self):
+        (self.funcs / "lazy.wsh").write_text("lazy() { echo hi; }\n")
+        path = self.funcs / "lazy.wsh"
+        r = self.wsh("type lazy; type -t lazy")
+        self.assertEqual(
+            r.stdout, f"lazy is a function autoloaded from {path}\nfunction\n", r.stderr
+        )
+        # Scripts get the `which` program; the builtin is for interactive use.
+        r = self.wsh("which lazy", args=("-i",))
+        self.assertEqual(r.stdout, f"lazy: shell function autoloaded from {path}\n", r.stderr)
+        r = self.wsh("lazy >/dev/null; type lazy")
+        self.assertTrue(r.stdout.startswith("lazy is a function\n"), r.stdout)
+
+    def test_script_without_directory_matches_bash(self):
+        r = self.wsh("echo hi; ls /nonexistent-dir-xyz 2>/dev/null; echo $?",
+                     env={"XDG_CONFIG_HOME": str(self.home / "none")})
+        self.assertEqual(r.stdout, "hi\n2\n")
+
+
+class AutoloadEditorTests(unittest.TestCase):
+    def test_highlight_and_completion_know_autoloadable_names(self):
+        tmp = tempfile.TemporaryDirectory(prefix="wsh-autoload-pty-")
+        self.addCleanup(tmp.cleanup)
+        funcs = pathlib.Path(tmp.name)
+        (funcs / "zzlazy.wsh").write_text("zzlazy() { echo hi; }\n")
+        s = Session(env={"wsh_function_path": str(funcs)})
+        self.addCleanup(s.close)
+        s.buf = b""
+        s.send("zzlazy")
+        s.drain(0.5)
+        self.assertIn(b"\x1b[1m\x1b[36mzzlazy", s.buf)
+        s.send(b"\x15")
+        s.buf = b""
+        s.send("zznope")
+        s.drain(0.5)
+        self.assertIn(b"\x1b[1m\x1b[31mzznope", s.buf)
+        s.send(b"\x15")
+        s.buf = b""
+        s.send("zzla\t")
+        s.drain(0.6)
+        self.assertIn(b"zzlazy", s.buf)
+
+
+if __name__ == "__main__":
+    unittest.main()

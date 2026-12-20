@@ -703,6 +703,7 @@ fn executeExpressionCall(sh: *Shell, arena: std.mem.Allocator, callee: []const u
     sh.condition_depth += 1;
     defer sh.condition_depth -= 1;
 
+    command.autoloadFunction(sh, callee, runSource);
     if (command.isInternal(sh, callee)) {
         return Value{ .boolean = command.dispatch(sh, argv, commandRuntime()) == 0 };
     }

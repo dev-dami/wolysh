@@ -26,6 +26,7 @@ const glob = @import("../glob.zig");
 const value = @import("../value.zig");
 const expand = @import("../expand.zig");
 const command_suggest = @import("../command_suggest.zig");
+const autoload = @import("../autoload.zig");
 const bindings = @import("bindings.zig");
 const set_builtin = @import("../builtins/set.zig");
 const shopt_builtin = @import("../builtins/shopt.zig");
@@ -696,6 +697,15 @@ fn commandNames(sh: *Shell, arena: Allocator, prefix: []const u8, out: *std.Arra
         try out.append(arena, try arena.dupe(u8, name.*));
     }
 
+    // Functions that `NAME.wsh` in the function path would define.
+    var autoloadable: std.ArrayList([]const u8) = .empty;
+    try autoload.names(sh, arena, prefix, &autoloadable);
+    for (autoloadable.items) |name| {
+        if (!wordMatches(name, prefix) or seen.contains(name)) continue;
+        try seen.put(name, {});
+        try out.append(arena, name);
+    }
+
     // Reserved words complete too, as `compgen -c` does in Bash; the
     // punctuation ones (`[[`, `{`, `!`) are left out.
     for (type_builtin.keywords) |word| {
@@ -809,6 +819,7 @@ fn describeCommand(sh: *Shell, arena: Allocator, item: []const u8) Allocator.Err
     if (sh.getAlias(name)) |text| return std.mem.concat(arena, u8, &.{ "alias: ", try visible(arena, text) });
     if (sh.getFunc(name) != null) return "function";
     if (builtins.lookup(name)) |b| return b.summary;
+    if (autoload.find(sh, arena, name) != null) return "function";
     if (type_builtin.isKeyword(name)) return "keyword";
     // Anything else came from PATH, unless it is a file here that PATH
     // does not have.

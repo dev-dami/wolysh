@@ -62,6 +62,26 @@ ends_with(s, suffix)  split(s, sep)  join(list, sep)
 Expression functions belong in expressions, not as command arguments. For
 example, use `let length = len("abc")`, not `print len("abc")`.
 
+### Autoloaded functions
+
+A command that is not a function, builtin or alias is looked up as
+`NAME.wsh` in each directory of `$wsh_function_path` (a `:`-separated list;
+the default is `$XDG_CONFIG_HOME/wsh/functions`, else
+`~/.config/wsh/functions`) before `PATH` is searched. The file is sourced
+once and, if it defines `NAME`, the function runs with the arguments. A file
+may use `name() { ... }` or `fn name ... { }`. A file that does not define
+`NAME` is not sourced again, and the command falls through to `PATH`. The
+directories are listed once and read again when a directory changes. This
+works in scripts and `-c` as well as at the prompt, and does nothing while
+the directory does not exist.
+
+`funcsave NAME...` writes each defined function's source (as
+`declare -f NAME` prints it) to `NAME.wsh` in the first directory,
+creating it; `funcsave -d DIR NAME` writes to `DIR`. A name that is not a
+function is an error with status 1. `type NAME` reports an autoloadable name
+as `a function autoloaded from PATH`. Highlighting treats such names as
+commands and completion offers them.
+
 ## Command words and expansions
 
 ```text

@@ -8,6 +8,7 @@ const std = @import("std");
 const lexer = @import("../lexer.zig");
 const shellmod = @import("../shell.zig");
 const builtins = @import("../builtins.zig");
+const autoload = @import("../autoload.zig");
 const proc = @import("../proc.zig");
 const sys = @import("../sys.zig");
 
@@ -153,7 +154,8 @@ fn writeCommandWord(out: *std.Io.Writer, sh: *Shell, word: []const u8) !void {
     const colour: []const u8 = if (builtins.isBuiltin(word) or
         sh.getFunc(word) != null or
         sh.getAlias(word) != null or
-        isExecBuiltin(word))
+        isExecBuiltin(word) or
+        isAutoloadable(sh, word))
         bold ++ cyan
     else if (resolves(sh, word))
         bold ++ green
@@ -164,6 +166,15 @@ fn writeCommandWord(out: *std.Io.Writer, sh: *Shell, word: []const u8) !void {
     try out.writeAll(word);
     try out.writeAll(reset);
 }
+
+/// A function that `NAME.wsh` in the function path would define.
+fn isAutoloadable(sh: *Shell, word: []const u8) bool {
+    var buf: [autoload_probe]u8 = undefined;
+    var fba = std.heap.FixedBufferAllocator.init(&buf);
+    return autoload.find(sh, fba.allocator(), word) != null;
+}
+
+const autoload_probe = 4096 + 300;
 
 fn isExecBuiltin(name: []const u8) bool {
     return std.mem.eql(u8, name, "source") or
