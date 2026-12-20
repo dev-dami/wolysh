@@ -4,6 +4,7 @@ directories: what it finds, how it finds it from a subdirectory, and that a
 script's environment stays as Bash would leave it."""
 import os
 import pathlib
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -11,6 +12,45 @@ import unittest
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 SHELL = ROOT / "zig-out" / "bin" / "wsh"
+
+
+FAKE_ZIG_SOURCE = r"""
+const std = @import("std");
+const linux = std.os.linux;
+
+fn append(path: [*:0]const u8, text: []const u8) void {
+    const rc = linux.open(path, .{ .ACCMODE = .WRONLY, .CREAT = true, .APPEND = true }, 0o644);
+    if (linux.errno(rc) != .SUCCESS) return;
+    const fd: i32 = @intCast(rc);
+    _ = linux.write(fd, text.ptr, text.len);
+    _ = linux.close(fd);
+}
+
+pub fn main(init: std.process.Init.Minimal) void {
+    var it = std.process.Args.Iterator.init(init.args);
+    _ = it.next();
+    var line: [1024]u8 = undefined;
+    var n: usize = 0;
+    while (it.next()) |arg| {
+        if (n + arg.len + 1 >= line.len) break;
+        @memcpy(line[n..][0..arg.len], arg);
+        n += arg.len;
+        line[n] = ' ';
+        n += 1;
+    }
+    if (n > 0) line[n - 1] = '\n' else {
+        line[0] = '\n';
+        n = 1;
+    }
+    append("@LOG@", line[0..n]);
+    if (std.mem.startsWith(u8, line[0..n], "build")) {
+        append("@MARKER@", "x");
+        return;
+    }
+    const help = "Usage: zig [command] [options]\n\nCommands:\n\n  build            Build project from build.zig\n  fetch            Copy a package into global cache and print its hash\n  run              Create executable and run immediately\n\nGeneral Options:\n\n  -h, --help       Print command-specific usage\n";
+    _ = linux.write(1, help.ptr, help.len);
+}
+"""
 
 
 def run_shell(args, cwd, env=None, timeout=30):
@@ -155,7 +195,7 @@ class WorkspaceTests(unittest.TestCase):
         self.assertIn("sparkle", result.stdout)
         self.assertFalse(marker.exists(), "build.zig was evaluated")
 
-    def tab_after_zig_build(self, config_text, wait=4, typed=b"zig build \t", fake_zig=None):
+    def tab_after_zig_build(self, config_text, wait=4, typed=b"zig build \t", fake_zig=None, fake_elf=None):
         """Types `zig build ` and Tab in an interactive shell started in the
         project and returns what the terminal showed."""
         import pty
@@ -180,6 +220,11 @@ class WorkspaceTests(unittest.TestCase):
             script = fakebin / "zig"
             script.write_text(f'#!/bin/sh\necho "$@" >> "{fake_zig}"\n')
             script.chmod(0o755)
+            env["PATH"] = f"{fakebin}:{env['PATH']}"
+        if fake_elf is not None:
+            fakebin = home / "fakebin"
+            fakebin.mkdir(exist_ok=True)
+            shutil.copy(fake_elf, fakebin / "zig")
             env["PATH"] = f"{fakebin}:{env['PATH']}"
         pid, fd = pty.fork()
         if pid == 0:
@@ -237,6 +282,61 @@ class WorkspaceTests(unittest.TestCase):
         self.assertFalse(marker.exists(), "--<Tab> evaluated build.zig")
         logged = calls.read_text() if calls.exists() else ""
         self.assertNotIn("build", logged, "--<Tab> ran `zig build`")
+
+    def realistic_zig(self):
+        """A real executable named zig that prints `zig --help` with a
+        Commands: section listing `build`, logs every call, and drops a
+        marker if it is ever asked to `build`."""
+        real = shutil.which("zig") or str(pathlib.Path("/root/.local/zig/zig-x86_64-linux-0.16.0/zig"))
+        if not pathlib.Path(real).exists():
+            self.skipTest("no zig to compile the fake with")
+        log = self.root / "fake-zig-log"
+        marker = self.root / "fake-zig-build-ran"
+        src = self.root / "fake_zig.zig"
+        src.write_text(FAKE_ZIG_SOURCE.replace("@LOG@", str(log)).replace("@MARKER@", str(marker)))
+        out = self.root / "fake-zig-bin"
+        built = subprocess.run(
+            [real, "build-exe", str(src), "-OReleaseSmall", f"-femit-bin={out}"],
+            cwd=str(self.root),
+            capture_output=True,
+            text=True,
+            timeout=120,
+            env=dict(os.environ, ZIG_LOCAL_CACHE_DIR=str(self.root / "zc")),
+        )
+        self.assertEqual(0, built.returncode, built.stderr)
+        return out, log, marker
+
+    def check_no_zig_build(self, typed):
+        """Tab with workspace_exec off never runs `zig build ...`, even when
+        discovery finds no steps and `zig --help` lists `build`."""
+        project_marker = self.root / "evaluated"
+        self.write(
+            "build.zig",
+            'const std = @import("std");\n'
+            "pub fn build(b: *std.Build) void {\n"
+            f'    _ = std.os.linux.open("{project_marker}", .{{ .ACCMODE = .WRONLY, .CREAT = true }}, 0o644);\n'
+            "    _ = b;\n"
+            "}\n",
+        )
+        elf, log, marker = self.realistic_zig()
+        self.tab_after_zig_build("", typed=typed, wait=3, fake_elf=elf)
+        logged = log.read_text() if log.exists() else ""
+        self.assertFalse(marker.exists(), f"{typed!r} ran `zig build`: {logged}")
+        self.assertFalse(project_marker.exists(), "build.zig was evaluated")
+        for call in logged.splitlines():
+            self.assertFalse(call.startswith("build"), f"{typed!r} ran `zig {call}`")
+
+    def test_tab_after_zig_build_without_steps_never_runs_build(self):
+        self.check_no_zig_build(b"zig build \t")
+
+    def test_tab_after_zig_build_dash_never_runs_build_via_help_discovery(self):
+        self.check_no_zig_build(b"zig build -\t")
+
+    def test_tab_after_zig_build_double_dash_never_runs_build_via_help_discovery(self):
+        self.check_no_zig_build(b"zig build --\t")
+
+    def test_tab_after_zig_build_word_never_runs_build(self):
+        self.check_no_zig_build(b"zig build x\t")
 
     def test_workspace_exec_lets_tab_run_zig_build(self):
         marker = self.zig_marker_project()

@@ -14,6 +14,7 @@
 //! blocks the editor for long. Completion never runs while it is disabled.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const linux = std.os.linux;
 const posix = std.posix;
 const shellmod = @import("../shell.zig");
@@ -471,12 +472,24 @@ pub fn live(sh: *Shell, arena: Allocator, line: []const u8) !Result {
     }
     helpers_allowed = false;
     defer helpers_allowed = true;
-    const first = (try completePass(sh, arena, line, line.len)).result;
-    if (first.items.len > 0) return first;
-    match_mode = .substring;
-    defer match_mode = .prefix;
+    // The scan bound belongs to this call alone: an explicit Tab, and the
+    // next live call, start with a full scan.
+    live_bound = true;
     scan_left = globhint.max_entries;
     scan_exceeded = false;
+    path_left = path_scan_limit;
+    defer {
+        live_bound = false;
+        scan_left = std.math.maxInt(usize);
+        scan_exceeded = false;
+    }
+    const first = (try completePass(sh, arena, line, line.len)).result;
+    if (first.items.len > 0) return first;
+    scan_left = globhint.max_entries;
+    scan_exceeded = false;
+    path_left = path_scan_limit;
+    match_mode = .substring;
+    defer match_mode = .prefix;
     const second = (try completePass(sh, arena, line, line.len)).result;
     // A directory too big to scan within the bound shows nothing rather
     // than a partial, arbitrary list.
@@ -484,20 +497,31 @@ pub fn live(sh: *Shell, arena: Allocator, line: []const u8) !Result {
     return second;
 }
 
-/// Directory entries the substring pass may still read, and whether it ran
-/// out. Only `live` sets them; other callers leave the scan unbounded.
+/// Directory entries a live call may still read, and whether it ran out.
+/// Only `live` sets them (`live_bound`); other callers leave the scan
+/// unbounded.
+var live_bound = false;
 var scan_left: usize = std.math.maxInt(usize);
 var scan_exceeded = false;
+/// Entries of `PATH` directories a live call may still read. A `PATH` is
+/// read in full (it is not a "directory too big"), so running out only
+/// stops the list there.
+const path_scan_limit = 4 * globhint.max_entries;
+var path_left: usize = path_scan_limit;
 
 /// Test counters: directory listings opened and entries read by the path
 /// completers.
 pub var dir_listings: usize = 0;
 pub var listed_entries: usize = 0;
 
+fn countListing() void {
+    if (builtin.is_test) dir_listings += 1;
+}
+
 /// Counts one entry read and reports whether the scan may go on.
 fn scanEntry() bool {
-    listed_entries += 1;
-    if (match_mode != .substring) return true;
+    if (builtin.is_test) listed_entries += 1;
+    if (!live_bound) return true;
     if (scan_left == 0) {
         scan_exceeded = true;
         return false;
@@ -785,6 +809,10 @@ fn commandNames(sh: *Shell, arena: Allocator, prefix: []const u8, out: *std.Arra
         defer handle.close();
 
         while (handle.next()) |entry| {
+            if (live_bound) {
+                if (path_left == 0) return;
+                path_left -= 1;
+            }
             if (!wordMatches(entry.name, prefix)) continue;
             if (entry.kind != .file and entry.kind != .unknown and entry.kind != .symlink) continue;
             if (seen.contains(entry.name)) continue;
@@ -1035,7 +1063,7 @@ fn completePaths(sh: *Shell, arena: Allocator, raw: []const u8, kind: PathKind, 
 fn listPaths(arena: Allocator, shown_dir: []const u8, dir: []const u8, base: []const u8, quote_char: ?u8, kind: PathKind, in_dir: bool, items: *std.ArrayList([]const u8)) !void {
     var handle = fs.openDir(try arena.dupeZ(u8, dir)) orelse return;
     defer handle.close();
-    dir_listings += 1;
+    countListing();
 
     const allow_hidden = base.len > 0 and base[0] == '.';
     while (handle.next()) |entry| {
@@ -1101,7 +1129,7 @@ fn expandAbbreviated(sh: *Shell, arena: Allocator, dir_part: []const u8) ![]cons
             var handle = fs.openDir(try arena.dupeZ(u8, listing)) orelse continue;
             defer handle.close();
             while (handle.next()) |entry| {
-                if (next.items.len >= abbreviation_limit) break;
+                if (next.items.len >= abbreviation_limit or !scanEntry()) break;
                 if (entry.name[0] == '.' and part[0] != '.') continue;
                 if (!startsWithIgnoreCase(entry.name, part) or !entryIsDir(arena, listing, entry)) continue;
                 try next.append(arena, .{
@@ -1129,7 +1157,7 @@ fn pathNames(sh: *Shell, arena: Allocator, word: []const u8, kind: PathKind, out
     const dir = if (dir_part.len == 0) "." else try sh.tildeExpand(arena, dir_part);
     var handle = fs.openDir(try arena.dupeZ(u8, dir)) orelse return;
     defer handle.close();
-    dir_listings += 1;
+    countListing();
 
     const allow_hidden = base.len > 0 and base[0] == '.';
     while (handle.next()) |entry| {
@@ -1201,6 +1229,14 @@ fn completeArgument(sh: *Shell, arena: Allocator, line: []const u8, cursor: usiz
     // live list, rather than files that do not belong there.
     if (!helpers_allowed and (eql(name, "git") or eql(name, "cargo") or eql(name, "zig") or eql(name, "systemctl"))) return true;
     if (try completeKnownCommand(sh, arena, ctx, name, previous, items, notes, kind)) |sort| return sort;
+    // `zig build` evaluates build.zig for anything it is asked, `--help`
+    // included, so with `workspace_exec` off its arguments are handled here
+    // (files only) and never reach the generic help discovery below.
+    if (zigBuildBlocked(sh, ctx)) {
+        kind.* = .paths;
+        try completePaths(sh, arena, ctx.raw, .all, items);
+        return true;
+    }
     // Without helpers (hints, the live list), only help output read
     // earlier counts: `cachedHelper` runs nothing then.
     const external = std.mem.indexOfScalar(u8, command, '/') == null and isExternal(sh, command);
@@ -1250,6 +1286,16 @@ fn completeArgument(sh: *Shell, arena: Allocator, line: []const u8, cursor: usiz
     kind.* = .paths;
     try completePaths(sh, arena, ctx.raw, .all, items);
     return true;
+}
+
+/// Whether the command being completed is `zig build` while running it is
+/// not allowed.
+fn zigBuildBlocked(sh: *Shell, ctx: Context) bool {
+    if (sh.config.workspace_exec) return false;
+    const command = ctx.words[ctx.command_index.?];
+    if (!eql(basename(command), "zig")) return false;
+    const sub = firstPositional(ctx) orelse return false;
+    return eql(sub, "build");
 }
 
 const HelpTarget = struct { key: []const u8, argv: []const []const u8 };
@@ -1855,6 +1901,9 @@ fn nowMs() i64 {
 /// stderr goes to /dev/null unless `merge_stderr` sends it to the output.
 fn runHelper(sh: *Shell, arena: Allocator, argv: []const []const u8, timeout_ms: i64, merge_stderr: bool) ?[]const u8 {
     if (!helpers_allowed) return null;
+    // The last line of defence for every path that reaches here: `zig build`
+    // runs the project's build.zig, whatever its arguments.
+    if (argv.len >= 2 and eql(basename(argv[0]), "zig") and eql(argv[1], "build") and !sh.config.workspace_exec) return null;
     const path = (proc.resolve(arena, argv[0], sh.pathEnv()) catch return null) orelse return null;
     const null_fd = sys.openRead("/dev/null") orelse return null;
     defer sys.closeFd(null_fd);
@@ -3592,4 +3641,36 @@ test "live completion leaves a glob word alone and bounds the substring scan" {
     try testing.expectEqual(@as(usize, 0), subs.items.len);
     try testing.expect(listed_entries <= 20000 + globhint.max_entries + 1);
     try testing.expect(listed_entries < 2 * 20000);
+}
+
+test "an exhausted live scan budget does not limit an explicit Tab" {
+    var sh = try Shell.initBare(testing.allocator);
+    defer sh.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var big = BigDir{};
+    try big.init("budget", 20000);
+    defer big.deinit();
+
+    var buf: [128]u8 = undefined;
+    // The live list gives up at its bound and leaves nothing behind.
+    const live_none = try live(&sh, arena, try std.fmt.bufPrint(&buf, "cat {s}/zzz", .{big.path}));
+    try testing.expectEqual(@as(usize, 0), live_none.items.len);
+    // `19999` is a substring of exactly one name, wherever it sits in the
+    // directory: an explicit Tab must read the whole directory to find it.
+    const found = try complete(&sh, arena, try std.fmt.bufPrint(&buf, "cat {s}/19999", .{big.path}), (try std.fmt.bufPrint(&buf, "cat {s}/19999", .{big.path})).len);
+    try testing.expectEqual(@as(usize, 1), found.items.len);
+}
+
+test "runHelper never runs zig build without workspace_exec" {
+    var sh = try Shell.initBare(testing.allocator);
+    defer sh.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    helpers_allowed = true;
+    sh.config.workspace_exec = false;
+    try testing.expect(runHelper(&sh, arena, &.{ "zig", "build", "--help" }, 1000, true) == null);
+    try testing.expect(runHelper(&sh, arena, &.{ "/usr/bin/zig", "build" }, 1000, true) == null);
 }
