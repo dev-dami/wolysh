@@ -142,6 +142,15 @@ class CommandLineTests(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(result.stdout, expected)
 
+    def test_an_oversized_configuration_is_skipped_not_run_as_a_prefix(self):
+        config = pathlib.Path(self.temp.name) / "wsh"
+        config.mkdir()
+        (config / "config").write_text('let from_config = "prefix"\n' + "# pad\n" * (3 << 20))  # over 16 MiB
+        result = run_shell(["-ic", "echo [$from_config]"], input=b"", env=self.env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, b"[]\n")
+        self.assertIn(b"too large", result.stderr)
+
     def test_shlvl_and_shell_are_exported(self):
         env = dict(self.env)
         env.pop("SHLVL", None)

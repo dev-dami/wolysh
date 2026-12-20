@@ -13,6 +13,7 @@
 
 const std = @import("std");
 const fuzzy = @import("fuzzy.zig");
+const lexer = @import("lexer.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -208,6 +209,10 @@ pub fn formatLine(arena: Allocator, setting: Setting, value: []const u8) Allocat
 
 pub const marker = "# set by wsh config";
 
+/// The largest config the shell runs and `wsh config` edits. `set` refuses
+/// to write more than this, so what it writes can always be read back.
+pub const max_config_bytes: usize = 16 << 20;
+
 /// A top-level `let NAME = VALUE` line: `let` in column 0.
 const Assignment = struct { name: []const u8, rest: []const u8 };
 
@@ -225,6 +230,135 @@ fn parseAssignment(line: []const u8) ?Assignment {
     return .{ .name = name, .rest = std.mem.trim(u8, line[i + 1 ..], " \t\r") };
 }
 
+/// Which lines of a config file are statements at the top level, found with
+/// the real lexer so quotes, heredocs and nesting are read as the shell reads
+/// them rather than guessed from the column.
+const Scan = struct {
+    /// The line starts a statement (its first token follows a newline) with
+    /// no `{`, `(`, `if`/`for`/`while`/`case` open around it.
+    stmt: []bool,
+    /// The line begins outside every string, heredoc body and open nesting,
+    /// so a comment there is a real top-level comment.
+    plain: []bool,
+    /// The line is inside a multi-line token or a heredoc body: text, not code.
+    interior: []bool,
+};
+
+fn isOpener(word: []const u8) bool {
+    const openers = [_][]const u8{ "if", "while", "until", "for", "select", "case" };
+    for (openers) |o| if (std.mem.eql(u8, word, o)) return true;
+    return false;
+}
+
+fn isCloser(word: []const u8) bool {
+    return std.mem.eql(u8, word, "fi") or std.mem.eql(u8, word, "done") or std.mem.eql(u8, word, "esac");
+}
+
+/// Words after which another command starts, so `then if x` still counts.
+fn keepsCommandPosition(word: []const u8) bool {
+    const words = [_][]const u8{ "then", "do", "else", "elif", "if", "while", "until", "!", "time" };
+    for (words) |w| if (std.mem.eql(u8, word, w)) return true;
+    return false;
+}
+
+fn lineOf(src: []const u8, from_pos: usize, from_line: usize, pos: usize) usize {
+    return from_line + std.mem.count(u8, src[from_pos..pos], "\n");
+}
+
+fn scanLines(arena: Allocator, content: []const u8) Allocator.Error!Scan {
+    const n_lines = std.mem.count(u8, content, "\n") + 1;
+    const stmt = try arena.alloc(bool, n_lines);
+    const plain = try arena.alloc(bool, n_lines);
+    const interior = try arena.alloc(bool, n_lines);
+    @memset(stmt, false);
+    @memset(plain, false);
+    @memset(interior, false);
+    const nest_at = try arena.alloc(i32, n_lines);
+    var filled: usize = 0; // lines below this have a nest value
+    var lx = lexer.Lexer.init(content);
+    var kw: i32 = 0;
+    var run_nest: i32 = 0; // the nesting after the previous token
+    var prev_newline = true; // the previous token ended a line
+    var cmd_pos = true;
+    var cur_pos: usize = 0;
+    var cur_line: usize = 0;
+    var pending: std.ArrayList([]const u8) = .empty;
+    var pending_strip: std.ArrayList(bool) = .empty;
+    var want_delim: ?bool = null; // strip flag while the next word is a heredoc delimiter
+    while (true) {
+        const t = lx.next();
+        if (t.tag == .eof or t.tag == .invalid) break;
+        const first_line = lineOf(content, cur_pos, cur_line, t.start);
+        cur_pos = t.start;
+        cur_line = first_line;
+        const before = run_nest;
+        // The nest at the start of every line up to this token's first line.
+        while (filled <= first_line and filled < n_lines) : (filled += 1) nest_at[filled] = before;
+        if (prev_newline and t.tag != .newline) stmt[first_line] = before == 0;
+        const end_line = lineOf(content, cur_pos, cur_line, lx.pos);
+        var l = first_line + 1;
+        while (t.tag != .newline and l <= end_line and l < n_lines) : (l += 1) {
+            interior[l] = true;
+            nest_at[l] = before;
+            filled = @max(filled, l + 1);
+        }
+        if (want_delim) |strip| {
+            want_delim = null;
+            var d = t.text;
+            if (d.len >= 2 and (d[0] == '\'' or d[0] == '"') and d[d.len - 1] == d[0]) d = d[1 .. d.len - 1];
+            try pending.append(arena, d);
+            try pending_strip.append(arena, strip);
+        }
+        switch (t.tag) {
+            .here_doc => want_delim = false,
+            .here_doc_strip => want_delim = true,
+            .newline => {
+                // Heredoc bodies follow the line that named them.
+                var line = end_line;
+                var pos = lx.pos;
+                for (pending.items, pending_strip.items) |delim, strip| {
+                    while (pos < content.len) {
+                        const eol = std.mem.indexOfScalarPos(u8, content, pos, '\n') orelse content.len;
+                        var text = content[pos..eol];
+                        if (strip) text = std.mem.trimStart(u8, text, "\t");
+                        if (line < n_lines) {
+                            interior[line] = true;
+                            nest_at[line] = before;
+                            filled = @max(filled, line + 1);
+                        }
+                        line += 1;
+                        pos = @min(eol + 1, content.len);
+                        if (std.mem.eql(u8, text, delim) or eol >= content.len) break;
+                    }
+                }
+                if (pending.items.len > 0) {
+                    lx.pos = pos;
+                    lx.line = line + 1;
+                    cur_pos = pos;
+                    cur_line = line;
+                    pending.clearRetainingCapacity();
+                    pending_strip.clearRetainingCapacity();
+                }
+            },
+            else => {},
+        }
+        if (t.tag == .word) {
+            if (cmd_pos) {
+                if (isOpener(t.text)) kw += 1 else if (isCloser(t.text)) kw = @max(0, kw - 1);
+            }
+            cmd_pos = cmd_pos and keepsCommandPosition(t.text);
+        } else cmd_pos = switch (t.tag) {
+            .newline, .semi, .dsemi, .semi_amp, .dsemi_amp, .amp, .ampamp, .pipepipe, .pipe, .pipe_amp, .lbrace, .lparen => true,
+            else => false,
+        };
+        prev_newline = t.tag == .newline;
+        run_nest = @as(i32, lx.depth) + @as(i32, lx.group_depth) + kw;
+    }
+    while (filled < n_lines) : (filled += 1) nest_at[filled] = run_nest;
+    for (0..n_lines) |i| plain[i] = !interior[i] and nest_at[i] == 0;
+    return .{ .stmt = stmt, .plain = plain, .interior = interior };
+}
+
 pub const Found = struct {
     /// The value as written after `=`.
     raw: []const u8,
@@ -238,16 +372,27 @@ pub const Found = struct {
 };
 
 /// The value of the last top-level `let NAME = ...` line, as the config would
-/// leave it unless something later changes it.
-pub fn find(content: []const u8, name: []const u8) ?Found {
+/// leave it unless something later changes it. Lines inside strings, heredocs,
+/// functions and blocks are not top-level.
+pub fn find(arena: Allocator, content: []const u8, name: []const u8) Allocator.Error!?Found {
+    const scan = try scanLines(arena, content);
     var found: ?Found = null;
     var lines = std.mem.splitScalar(u8, content, '\n');
-    while (lines.next()) |line| {
+    var i: usize = 0;
+    while (lines.next()) |line| : (i += 1) {
+        if (!scan.stmt[i]) continue;
         const a = parseAssignment(line) orelse continue;
         if (!std.mem.eql(u8, a.name, name)) continue;
         found = interpret(a.rest);
     }
     return found;
+}
+
+/// The line is, by itself, one `let NAME = <single literal>` statement at the
+/// top level, with at most a trailing comment: the only shape `set` and
+/// `unset` edit, because rewriting the line then changes nothing else.
+fn editable(scan: Scan, i: usize, a: Assignment) bool {
+    return scan.stmt[i] and interpret(a.rest).literal;
 }
 
 fn interpret(rest: []const u8) Found {
@@ -342,24 +487,30 @@ fn splitLines(arena: Allocator, content: []const u8) Allocator.Error!std.ArrayLi
 }
 
 /// `content` with `new_line` replacing the last top-level assignment of
-/// `name`. Without one it goes after the `# set by wsh config` block, which
-/// is created at the end of the file when missing.
+/// `name` when that line is nothing but the assignment. Otherwise (a line
+/// shared with other statements, or nested) the line stays as it is and
+/// `new_line` goes after the `# set by wsh config` block, which is created at
+/// the end of the file when missing: the last assignment wins at load.
 pub fn set(arena: Allocator, content: []const u8, name: []const u8, new_line: []const u8) Allocator.Error![]u8 {
     var lines = try splitLines(arena, content);
-    var last: ?usize = null;
+    const scan = try scanLines(arena, content);
+    var last_top: ?usize = null;
+    var last_ok = false;
     for (lines.items, 0..) |l, i| {
-        if (parseAssignment(l)) |a| {
-            if (std.mem.eql(u8, a.name, name)) last = i;
-        }
+        if (!scan.stmt[i]) continue;
+        const a = parseAssignment(l) orelse continue;
+        if (!std.mem.eql(u8, a.name, name)) continue;
+        last_top = i;
+        last_ok = editable(scan, i, a);
     }
-    if (last) |i| {
+    if (last_top) |i| if (last_ok) {
         lines.items[i] = new_line;
         return join(arena, lines.items);
-    }
+    };
     for (lines.items, 0..) |l, i| {
-        if (!std.mem.eql(u8, std.mem.trimEnd(u8, l, " \t\r"), marker)) continue;
+        if (!scan.plain[i] or !std.mem.eql(u8, std.mem.trimEnd(u8, l, " \t\r"), marker)) continue;
         var at = i + 1;
-        while (at < lines.items.len and parseAssignment(lines.items[at]) != null) at += 1;
+        while (at < lines.items.len and scan.stmt[at] and parseAssignment(lines.items[at]) != null) at += 1;
         try lines.insert(arena, at, new_line);
         return join(arena, lines.items);
     }
@@ -369,31 +520,47 @@ pub fn set(arena: Allocator, content: []const u8, name: []const u8, new_line: []
     return join(arena, lines.items);
 }
 
-/// `content` without every top-level assignment of `name`; null when there
-/// is none.
-pub fn unset(arena: Allocator, content: []const u8, name: []const u8) Allocator.Error!?[]u8 {
+pub const Unset = union(enum) {
+    /// The new content, without the assignments of the name.
+    removed: []u8,
+    /// There is none.
+    absent,
+    /// A statement that is more than the assignment (a shared line, or one
+    /// nested in a block or function) sets it; the 1-based line.
+    blocked: usize,
+};
+
+/// `content` without every line that is only a top-level assignment of
+/// `name`. Nothing else changes, so when the name is also set by a line that
+/// is not only that assignment, nothing is removed and `blocked` names it.
+pub fn unset(arena: Allocator, content: []const u8, name: []const u8) Allocator.Error!Unset {
     const lines = try splitLines(arena, content);
+    const scan = try scanLines(arena, content);
+    const drop = try arena.alloc(bool, lines.items.len);
+    @memset(drop, false);
+    var any = false;
+    for (lines.items, 0..) |l, i| {
+        if (scan.interior[i]) continue;
+        const a = parseAssignment(l) orelse continue;
+        if (!std.mem.eql(u8, a.name, name)) continue;
+        if (!editable(scan, i, a)) return .{ .blocked = i + 1 };
+        drop[i] = true;
+        any = true;
+    }
+    if (!any) return .absent;
+    // A marker left with nothing under it goes too, when this removed what
+    // sat under it.
+    for (lines.items, 0..) |l, i| {
+        if (!scan.plain[i] or !std.mem.eql(u8, std.mem.trimEnd(u8, l, " \t\r"), marker)) continue;
+        var j = i + 1;
+        var removed_under = false;
+        while (j < lines.items.len and drop[j]) : (j += 1) removed_under = true;
+        const still = j < lines.items.len and scan.stmt[j] and parseAssignment(lines.items[j]) != null;
+        if (removed_under and !still) drop[i] = true;
+    }
     var kept: std.ArrayList([]const u8) = .empty;
-    var removed = false;
-    for (lines.items) |l| {
-        if (parseAssignment(l)) |a| {
-            if (std.mem.eql(u8, a.name, name)) {
-                removed = true;
-                continue;
-            }
-        }
-        try kept.append(arena, l);
-    }
-    if (!removed) return null;
-    // A marker left with nothing under it goes too.
-    var i: usize = 0;
-    while (i < kept.items.len) {
-        const is_marker = std.mem.eql(u8, std.mem.trimEnd(u8, kept.items[i], " \t\r"), marker);
-        if (is_marker and (i + 1 >= kept.items.len or parseAssignment(kept.items[i + 1]) == null)) {
-            _ = kept.orderedRemove(i);
-        } else i += 1;
-    }
-    return try join(arena, kept.items);
+    for (lines.items, 0..) |l, i| if (!drop[i]) try kept.append(arena, l);
+    return .{ .removed = try join(arena, kept.items) };
 }
 
 const testing = std.testing;
@@ -445,12 +612,15 @@ test "a formatted value reads back whole" {
     const a = arena.allocator();
     const value = "it's $(x) `y` \\ \"q\"''";
     const line = try formatLine(a, lookup("prompt").?, value);
-    const found = find(line, "prompt").?;
+    const found = (try find(a, line, "prompt")).?;
     try testing.expect(found.literal);
     try testing.expectEqualStrings(value, try unescape(a, found));
 }
 
 test "find reads the last top-level let" {
+    var arena = testArena();
+    defer arena.deinit();
+    const a = arena.allocator();
     const text =
         \\# let autosuggest = false
         \\let autosuggest = true
@@ -463,15 +633,15 @@ test "find reads the last top-level let" {
         \\let completion = (1 + 2)
         \\
     ;
-    try testing.expectEqualStrings("false", find(text, "autosuggest").?.text);
-    try testing.expect(find(text, "autosuggest").?.literal);
-    try testing.expect(find(text, "highlight") == null);
-    try testing.expect(!find(text, "prompt").?.literal);
-    try testing.expectEqualStrings("$USER > ", find(text, "prompt").?.text);
-    try testing.expectEqualStrings("recent", find(text, "suggest").?.text);
-    try testing.expect(find(text, "history_limit").?.literal);
-    try testing.expect(!find(text, "node_bin").?.literal);
-    try testing.expect(!find(text, "completion").?.literal);
+    try testing.expectEqualStrings("false", (try find(a, text, "autosuggest")).?.text);
+    try testing.expect((try find(a, text, "autosuggest")).?.literal);
+    try testing.expect((try find(a, text, "highlight")) == null);
+    try testing.expect(!(try find(a, text, "prompt")).?.literal);
+    try testing.expectEqualStrings("$USER > ", (try find(a, text, "prompt")).?.text);
+    try testing.expectEqualStrings("recent", (try find(a, text, "suggest")).?.text);
+    try testing.expect((try find(a, text, "history_limit")).?.literal);
+    try testing.expect(!(try find(a, text, "node_bin")).?.literal);
+    try testing.expect(!(try find(a, text, "completion")).?.literal);
 }
 
 test "set replaces in place" {
@@ -498,9 +668,45 @@ test "unset removes every assignment and an empty marker" {
     var arena = testArena();
     defer arena.deinit();
     const a = arena.allocator();
-    const out = (try unset(a, "let a = 1\nlet highlight = true\nalias x = y\nlet highlight = false\n", "highlight")).?;
+    const out = (try unset(a, "let a = 1\nlet highlight = true\nalias x = y\nlet highlight = false\n", "highlight")).removed;
     try testing.expectEqualStrings("let a = 1\nalias x = y\n", out);
-    try testing.expect((try unset(a, "alias x = y\n", "highlight")) == null);
-    const marked = (try unset(a, "alias x = y\n\n# set by wsh config\nlet highlight = false\n", "highlight")).?;
+    try testing.expect((try unset(a, "alias x = y\n", "highlight")) == .absent);
+    const marked = (try unset(a, "alias x = y\n\n# set by wsh config\nlet highlight = false\n", "highlight")).removed;
     try testing.expectEqualStrings("alias x = y\n\n", marked);
+}
+
+test "a shared line is never edited" {
+    var arena = testArena();
+    defer arena.deinit();
+    const a = arena.allocator();
+    const text = "let highlight = true; let history_limit = 100\n";
+    try testing.expectEqualStrings(text ++ "\n# set by wsh config\nlet highlight = false\n", try set(a, text, "highlight", "let highlight = false"));
+    try testing.expectEqual(@as(usize, 1), (try unset(a, text, "highlight")).blocked);
+}
+
+test "a let inside a string, heredoc or block is not top level" {
+    var arena = testArena();
+    defer arena.deinit();
+    const a = arena.allocator();
+    const str = "let note = 'a\nlet highlight = true\nb'\n";
+    try testing.expect((try find(a, str, "highlight")) == null);
+    try testing.expect((try unset(a, str, "highlight")) == .absent);
+    const here = "cat <<EOF\nlet highlight = true\nEOF\nalias x = y\n";
+    try testing.expect((try find(a, here, "highlight")) == null);
+    try testing.expect((try unset(a, here, "highlight")) == .absent);
+    const body = "fn f() {\nlet highlight = true\n}\n";
+    try testing.expect((try find(a, body, "highlight")) == null);
+    try testing.expectEqual(@as(usize, 2), (try unset(a, body, "highlight")).blocked);
+    try testing.expectEqualStrings(body ++ "\n# set by wsh config\nlet highlight = false\n", try set(a, body, "highlight", "let highlight = false"));
+    const loop = "for i in 1 2; do\nlet highlight = true\ndone\nlet highlight = false\n";
+    try testing.expectEqualStrings("false", (try find(a, loop, "highlight")).?.text);
+}
+
+test "a marker inside a heredoc is not the marker" {
+    var arena = testArena();
+    defer arena.deinit();
+    const a = arena.allocator();
+    const text = "cat <<EOF\n# set by wsh config\nEOF\n";
+    const out = try set(a, text, "highlight", "let highlight = false");
+    try testing.expectEqualStrings(text ++ "\n# set by wsh config\nlet highlight = false\n", out);
 }

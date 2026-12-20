@@ -130,6 +130,10 @@ pub fn serialize(arena: Allocator, entries: []Entry) Allocator.Error![]const u8 
     return out.items;
 }
 
+/// The largest store `readEntries` reads in full. `writeEntries` refuses to
+/// write more, so a store this shell wrote can always be read back.
+pub const max_store_bytes: usize = 8 << 20;
+
 pub const ReadError = error{ OutOfMemory, StoreUnreadable };
 
 /// The stored variables; none when the file is missing. A file that exists
@@ -138,19 +142,21 @@ pub const ReadError = error{ OutOfMemory, StoreUnreadable };
 pub fn readEntries(sh: *const Shell, arena: Allocator) ReadError![]Entry {
     const path = storePath(sh, arena) orelse return &.{};
     const z = try arena.dupeZ(u8, path);
-    const data = fs.readFileChecked(arena, z, 8 << 20) catch |err| switch (err) {
+    const data = fs.readFileChecked(arena, z, max_store_bytes) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.Unreadable, error.TooLarge => return error.StoreUnreadable,
     };
     return parse(arena, data);
 }
 
-/// Writes the whole store. False when it cannot be written.
-pub fn writeEntries(sh: *const Shell, arena: Allocator, entries: []Entry) bool {
-    const path = storePath(sh, arena) orelse return false;
-    history.makeParents(arena, path) catch return false;
-    const text = serialize(arena, entries) catch return false;
-    return state.writeAtomic(arena, path, text);
+/// Writes the whole store. Refuses, leaving the store as it is, when the
+/// result would be over `max_store_bytes`.
+pub fn writeEntries(sh: *const Shell, arena: Allocator, entries: []Entry) error{ CannotWrite, StoreTooLarge }!void {
+    const path = storePath(sh, arena) orelse return error.CannotWrite;
+    history.makeParents(arena, path) catch return error.CannotWrite;
+    const text = serialize(arena, entries) catch return error.CannotWrite;
+    if (text.len > max_store_bytes) return error.StoreTooLarge;
+    if (!state.writeAtomic(arena, path, text)) return error.CannotWrite;
 }
 
 // --- shell state -------------------------------------------------------------
@@ -274,7 +280,7 @@ pub fn refresh(sh: *Shell) void {
     sync(sh);
 }
 
-pub const StoreError = error{ ReadonlyVariable, CannotWrite, StoreUnreadable, StoreBusy };
+pub const StoreError = error{ ReadonlyVariable, CannotWrite, StoreUnreadable, StoreBusy, LockUnavailable, StoreTooLarge };
 
 fn readFailure(err: ReadError) StoreError {
     return switch (err) {
@@ -311,27 +317,54 @@ pub const Lock = struct {
     }
 };
 
+/// Why the last `acquire` gave up for a reason other than contention: what
+/// it was doing and the errno, for the message.
+var lock_failed_at: []const u8 = "";
+var lock_failed_errno: linux.E = .SUCCESS;
+
+fn lockFailed(what: []const u8, e: linux.E) error{LockUnavailable} {
+    lock_failed_at = what;
+    lock_failed_errno = e;
+    return error.LockUnavailable;
+}
+
+/// Names the cause of the last `LockUnavailable`, such as
+/// `cannot open the lock file (ENOTDIR)`. The text is valid until the next
+/// `acquire` and is allocated from `arena`.
+pub fn lockFailure(arena: Allocator) []const u8 {
+    return std.fmt.allocPrint(arena, "cannot {s} ({s})", .{ lock_failed_at, @tagName(lock_failed_errno) }) catch "cannot take the store lock";
+}
+
 /// Takes an exclusive `flock` on a lock file beside the store. Never blocks
-/// for long: it polls up to `lock_tries` times, then fails
-/// with `StoreBusy` so the caller reports an error and writes nothing. With no
-/// store location there is nothing to protect, and the lock is a no-op.
-pub fn acquire(sh: *const Shell, arena: Allocator) error{StoreBusy}!Lock {
+/// for long: when another shell holds it, it polls up to `lock_tries` times,
+/// then fails with `StoreBusy` so the caller reports an error and writes
+/// nothing. Any other failure (the lock file cannot be created, a permission
+/// or read-only error, `ENOLCK`) is not contention: it fails at once with
+/// `LockUnavailable`, and `lockFailure` says why. With no store location
+/// there is nothing to protect, and the lock is a no-op.
+pub fn acquire(sh: *const Shell, arena: Allocator) error{ StoreBusy, LockUnavailable }!Lock {
     if (lock_depth > 0) {
         lock_depth += 1;
         return .{};
     }
     const path = storePath(sh, arena) orelse return .{};
-    const lock_path = std.fmt.allocPrintSentinel(arena, "{s}.lock", .{path}, 0) catch return error.StoreBusy;
-    history.makeParents(arena, lock_path) catch return error.StoreBusy;
+    const lock_path = std.fmt.allocPrintSentinel(arena, "{s}.lock", .{path}, 0) catch return lockFailed("allocate the lock path", .NOMEM);
+    history.makeParents(arena, lock_path) catch return lockFailed("create the store directory", .NOMEM);
     const rc = linux.openat(linux.AT.FDCWD, lock_path.ptr, .{ .ACCMODE = .RDWR, .CREAT = true, .CLOEXEC = true }, 0o600);
-    if (linux.errno(rc) != .SUCCESS) return error.StoreBusy;
+    const open_err = linux.errno(rc);
+    if (open_err != .SUCCESS) return lockFailed("open the lock file", open_err);
     const fd: i32 = @intCast(rc);
     var tries: u32 = 0;
     while (tries < lock_tries) : (tries += 1) {
-        if (linux.errno(linux.flock(fd, posix.LOCK.EX | posix.LOCK.NB)) == .SUCCESS) {
+        const err = linux.errno(linux.flock(fd, posix.LOCK.EX | posix.LOCK.NB));
+        if (err == .SUCCESS) {
             lock_fd = fd;
             lock_depth = 1;
             return .{};
+        }
+        if (err != .AGAIN) {
+            sys.closeFd(fd);
+            return lockFailed("lock the store", err);
         }
         const nap = linux.timespec{ .sec = 0, .nsec = lock_nap_ns };
         _ = linux.nanosleep(&nap, null);
@@ -359,7 +392,7 @@ pub fn set(sh: *Shell, name: []const u8, value: []const u8, exported: ?bool, to_
     } else {
         list.append(arena, .{ .name = name, .value = value, .exported = export_now }) catch return error.CannotWrite;
     }
-    if (!writeEntries(sh, arena, list.items)) return error.CannotWrite;
+    try writeEntries(sh, arena, list.items);
 
     const entry: Entry = .{ .name = name, .value = value, .exported = export_now };
     const old = loaded.get(name);
@@ -387,7 +420,7 @@ pub fn erase(sh: *Shell, name: []const u8, to_path: bool) StoreError!bool {
             found = true;
         } else list.append(arena, e) catch return error.CannotWrite;
     }
-    if (found and !writeEntries(sh, arena, list.items)) return error.CannotWrite;
+    if (found) try writeEntries(sh, arena, list.items);
     const old_value = if (loaded.get(name)) |o| arena.dupe(u8, o.value) catch "" else "";
     _ = sh.unsetVar(name);
     _ = sh.unsetEnv(name);
