@@ -184,37 +184,32 @@ pub fn readRegularAlloc(allocator: std.mem.Allocator, path: [:0]const u8, max: u
     if (linux.errno(linux.statx(fd, "", linux.AT.EMPTY_PATH, .{ .TYPE = true, .MODE = true }, &st)) != .SUCCESS) return null;
     if (kindFromMode(st.mode) != .file) return null;
 
+    const data: []u8 = try readBounded(allocator, fd, max);
+    return data;
+}
+
+/// Reads `fd` to EOF into a new slice, never more than `max` bytes: a longer
+/// stream is `TooLarge`, and a read error, even after some data, is
+/// `Unreadable`. One byte past `max` shows the stream is longer, and no read
+/// brings in more than that remaining capacity.
+fn readBounded(allocator: std.mem.Allocator, fd: sys.fd_t, max: usize) error{ OutOfMemory, Unreadable, TooLarge }![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
     var buf: [8192]u8 = undefined;
     while (true) {
-        // One byte past max shows the file is longer, and no read ever
-        // brings in more than the remaining capacity.
-        const room = max + 1 - out.items.len;
+        var want = @min(buf.len, (max +| 1) - out.items.len);
         if (builtin.is_test) {
             if (test_read_error_after) |after| {
                 if (out.items.len >= after) return error.Unreadable;
+                want = @min(want, after - out.items.len);
             }
         }
-        const want = @min(buf.len, room, if (builtin.is_test) (test_read_error_after orelse buf.len) -| out.items.len else buf.len);
-        const n = readOnce(fd, buf[0..@max(want, 1)]) orelse return error.Unreadable;
+        const n = sys.readSome(fd, buf[0..want]) orelse return error.Unreadable;
         if (n == 0) break;
-        if (out.items.len + n > max) return error.TooLarge;
+        if (n > max -| out.items.len) return error.TooLarge;
         try out.appendSlice(allocator, buf[0..n]);
     }
-    return try out.toOwnedSlice(allocator);
-}
-
-/// One read; null on error (EOF is 0).
-fn readOnce(fd: sys.fd_t, buf: []u8) ?usize {
-    while (true) {
-        const rc = linux.read(fd, buf.ptr, buf.len);
-        switch (linux.errno(rc)) {
-            .SUCCESS => return @intCast(rc),
-            .INTR => continue,
-            else => return null,
-        }
-    }
+    return out.toOwnedSlice(allocator);
 }
 
 /// Test hook: after this many bytes, the next read in `readRegularAlloc` fails.
@@ -269,16 +264,7 @@ pub fn readRegularChecked(allocator: std.mem.Allocator, path: [:0]const u8, max:
     if (linux.errno(linux.statx(fd, "", linux.AT.EMPTY_PATH, .{ .TYPE = true, .MODE = true }, &st)) != .SUCCESS) return error.Unreadable;
     if (kindFromMode(st.mode) != .file) return error.NotRegular;
 
-    var out: std.ArrayList(u8) = .empty;
-    errdefer out.deinit(allocator);
-    var buf: [8192]u8 = undefined;
-    while (true) {
-        const n = sys.readSome(fd, &buf) orelse return error.Unreadable;
-        if (n == 0) break;
-        if (out.items.len + n > max) return error.TooLarge;
-        try out.appendSlice(allocator, buf[0..n]);
-    }
-    return out.toOwnedSlice(allocator);
+    return readBounded(allocator, fd, max);
 }
 
 pub fn writeFile(path: [:0]const u8, bytes: []const u8) bool {
