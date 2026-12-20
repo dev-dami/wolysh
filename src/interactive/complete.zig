@@ -52,6 +52,10 @@ pub const Result = struct {
     /// Descriptions the source supplied, parallel to `items` (empty text
     /// for none), or empty when it supplied none. `describe` prefers them.
     descriptions: []const []const u8 = &.{},
+    /// The scan that produced `items` hit its budget, so more candidates may
+    /// exist: a list may show it, but nothing may be extended inline from it
+    /// as if it were unambiguous.
+    partial: bool = false,
 };
 
 /// Descriptions by candidate text, filled by the sources that know them
@@ -451,7 +455,7 @@ pub fn suggest(sh: *Shell, arena: Allocator, line: []const u8) !?[]const u8 {
 /// What the candidates in `result` share beyond the word typed at the end of
 /// `line`, without the trailing space, or null when nothing is unambiguous.
 pub fn hintOf(result: Result, line: []const u8) ?[]const u8 {
-    if (result.items.len == 0 or result.start > line.len) return null;
+    if (result.items.len == 0 or result.start > line.len or result.partial) return null;
     const typed = line[result.start..];
     const len = commonPrefix(result.items);
     const first = result.items[0];
@@ -484,8 +488,11 @@ pub fn live(sh: *Shell, arena: Allocator, line: []const u8) !Result {
         scan_left = std.math.maxInt(usize);
         scan_exceeded = false;
     }
-    const first = (try completePass(sh, arena, line, line.len)).result;
-    if (first.items.len > 0) return first;
+    var first = (try completePass(sh, arena, line, line.len)).result;
+    if (first.items.len > 0) {
+        first.partial = scan_exceeded;
+        return first;
+    }
     scan_left = globhint.max_entries;
     scan_exceeded = false;
     path_left = path_scan_limit;
@@ -3555,6 +3562,7 @@ const BigDir = struct {
     name: [64]u8 = undefined,
     path: []const u8 = "",
     count: usize = 0,
+    prefix: []const u8 = "f",
 
     fn init(self: *BigDir, tag: []const u8, count: usize) !void {
         self.path = try std.fmt.bufPrint(&self.name, "zig-cache-live-{s}-{d}", .{ tag, sys.getpid() });
@@ -3563,7 +3571,7 @@ const BigDir = struct {
         _ = linux.mkdirat(linux.AT.FDCWD, dir.ptr, 0o700);
         self.count = count;
         for (0..count) |i| {
-            const f = try std.fmt.bufPrintZ(&z, "{s}/f{d}", .{ self.path, i });
+            const f = try std.fmt.bufPrintZ(&z, "{s}/{s}{d}", .{ self.path, self.prefix, i });
             const rc = linux.openat(linux.AT.FDCWD, f.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .CLOEXEC = true }, 0o600);
             if (linux.errno(rc) == .SUCCESS) _ = linux.close(@intCast(rc));
         }
@@ -3572,7 +3580,7 @@ const BigDir = struct {
     fn deinit(self: *BigDir) void {
         var z: [96]u8 = undefined;
         for (0..self.count) |i| {
-            if (std.fmt.bufPrintZ(&z, "{s}/f{d}", .{ self.path, i })) |f| _ = fs.removeFile(f) else |_| {}
+            if (std.fmt.bufPrintZ(&z, "{s}/{s}{d}", .{ self.path, self.prefix, i })) |f| _ = fs.removeFile(f) else |_| {}
         }
         if (std.fmt.bufPrintZ(&z, "{s}", .{self.path})) |d| _ = linux.unlinkat(linux.AT.FDCWD, d.ptr, linux.AT.REMOVEDIR) else |_| {}
     }
@@ -3603,6 +3611,26 @@ test "live completion leaves a glob word alone and bounds the substring scan" {
     try testing.expectEqual(@as(usize, 0), subs.items.len);
     try testing.expect(listed_entries <= 20000 + globhint.max_entries + 1);
     try testing.expect(listed_entries < 2 * 20000);
+}
+
+test "a live scan that hit its budget offers no inline extension" {
+    var sh = try Shell.initBare(testing.allocator);
+    defer sh.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var big = BigDir{ .prefix = "pad_" };
+    try big.init("partial", 20000);
+    defer big.deinit();
+
+    var buf: [128]u8 = undefined;
+    const line = try std.fmt.bufPrint(&buf, "cat {s}/pa", .{big.path});
+    const result = try live(&sh, arena, line);
+    // A list may still show, but it is marked partial and yields no hint,
+    // even though every name it saw starts with `pad_`.
+    try testing.expect(result.items.len > 0);
+    try testing.expect(result.partial);
+    try testing.expect(hintOf(result, line) == null);
 }
 
 test "an exhausted live scan budget does not limit an explicit Tab" {
