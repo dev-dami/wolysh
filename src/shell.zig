@@ -267,6 +267,9 @@ pub const Shell = struct {
     shell_pgid: i32 = 0,
     tty_fd: i32 = -1,
     job_control: bool = false,
+    /// Running a `-c` command string. Bash never lists a finished job from
+    /// one (it is dropped as soon as it is reaped), unlike a script file.
+    command_string: bool = false,
 
     /// Descriptors inherited by commands that do not redirect them. `func >
     /// file` works because the body's commands pick these up.
@@ -1665,6 +1668,13 @@ pub const Shell = struct {
             }
         }
         self.forgetFinishedCoprocs();
+    }
+
+    /// A forked stage cannot reap the shell's children, so `jobs` inside a
+    /// pipeline or `$(...)` would still see finished jobs as running. With
+    /// `-c`, where Bash has already dropped them by then, reap before forking.
+    pub fn reapForCommandString(self: *Shell) void {
+        if (self.command_string and !self.interactive and !self.job_control and self.jobs.count() != 0) self.reapJobs();
     }
 
     /// A coprocess that has exited loses its `NAME` and `NAME_PID` variables

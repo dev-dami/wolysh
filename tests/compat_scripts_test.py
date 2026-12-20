@@ -247,6 +247,13 @@ case(
 )
 
 
+# --- finished jobs and the CHLD trap ----------------------------------------------
+# A script file lists a finished job once and then forgets it (Bash). The
+# `-c` form (CommandStringTests below) never lists one.
+case("jobs_finished_listed_once", "/bin/true & sleep 0.3; jobs >o1; jobs >o2; wc -l <o1; wc -l <o2")
+case("jobs_wait_pid_after_listing", "(exit 3) & p=$!; sleep 0.3; jobs >/dev/null; wait $p; echo wp=$?; wait $p; echo wp2=$?")
+
+
 class ScriptTests(unittest.TestCase):
     pass
 
@@ -264,6 +271,34 @@ def make(name, script, stderr, piped, attempts):
             self.assertEqual(actual[2], expected[2], f"stderr differs for:\n{script}")
 
     return test
+
+
+class CommandStringTests(unittest.TestCase):
+    """`bash -c` drops a finished job as soon as it is reaped, so `jobs` never
+    lists it, `jobs %1` fails, and `wait $pid` still has the status."""
+
+    def check(self, script):
+        out = []
+        for command in ([BASH, "-c", script], [str(SHELL), "--no-config", "-c", script]):
+            done = subprocess.run(command, env=ENV, capture_output=True, stdin=subprocess.DEVNULL, timeout=20, check=False)
+            out.append((done.returncode, done.stdout))
+        self.assertEqual(out[1], out[0], script)
+
+    def test_finished_jobs_are_not_listed(self):
+        self.check("/bin/true & sleep 0.3; jobs; echo A; jobs; echo B")
+        # Bash itself prints 0 or 1 here (it reaps asynchronously), so only wsh's answer is pinned.
+        done = subprocess.run([str(SHELL), "--no-config", "-c", "for i in $(seq 300); do /bin/true & done; sleep 0.5; jobs | wc -l"], env=ENV, capture_output=True, stdin=subprocess.DEVNULL, timeout=20, check=False)
+        self.assertEqual(done.stdout, b"0\n")
+        self.check("/bin/true & sleep 0.3; jobs -l; jobs -p; echo A")
+
+    def test_finished_job_spec_is_gone(self):
+        self.check("/bin/true & sleep 0.3; jobs %1; echo rc=$?")
+
+    def test_running_job_still_listed_count(self):
+        self.check("/bin/true & sleep 5 & sleep 0.3; jobs -p | wc -l; kill %2")
+
+    def test_wait_pid_after_jobs(self):
+        self.check("(exit 3) & p=$!; sleep 0.3; jobs; wait $p; echo wp=$?; wait $p; echo wp2=$?; echo $p | wc -c")
 
 
 class NativeSyntaxTests(unittest.TestCase):

@@ -265,6 +265,7 @@ fn runLastInShell(
     var launched: ?proc.Launched = null;
     if (stages.len > 0) {
         stages[stages.len - 1].stdio.out = pipe[1];
+        sh.reapForCommandString();
         launched = proc.launch(arena, stages, .{ .new_group = false }) catch |err| {
             sys.closeFd(pipe[0]);
             sys.closeFd(pipe[1]);
@@ -652,6 +653,7 @@ fn waitStages(
     statuses: []u8,
 ) u8 {
     const interrupted_before = strict.interruptPending();
+    sh.reapForCommandString();
     const launched = proc.launch(arena, stages, .{ .new_group = sh.job_control }) catch |err| {
         const status = expression_error(sh, err);
         @memset(statuses, status);
