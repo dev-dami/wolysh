@@ -227,8 +227,8 @@ def main():
     with open(os.path.join(s.data_home.name, "data", "wsh", "history"), "rb") as history_file:
         saved = history_file.read()
     check(
-        "history file is v4 with status lines and an empty branch outside a repository",
-        saved.startswith(b"#wsh-history v4\n") and b"\n=" in saved and b"\t/tmp\t\techo rank-there\n" in saved,
+        "history file is v3 with status lines and no branch line outside a repository",
+        saved.startswith(b"#wsh-history v3\n") and b"\n=" in saved and b"\t/tmp\techo rank-there\n=@" not in saved and b"\t/tmp\techo rank-there\n" in saved,
         repr(saved[-300:]),
     )
     # Inside a repository the entry records the branch HEAD names (none when
@@ -243,8 +243,17 @@ def main():
     except OSError:
         in_repo = False
     if in_repo:
-        want = f"\t{ROOT}\t{head_ref}\techo rank-here\n".encode()
-        check("history records the git branch of the directory", want in saved, repr(want) + " in " + repr(saved[-400:]))
+        want = f"\t{ROOT}\techo rank-here\n=@".encode()
+        if head_ref:
+            want_branch = f"\t{head_ref}\n".encode()
+        else:
+            want_branch = b""
+        if head_ref:
+            check(
+                "history records the git branch of the directory in a side line",
+                want in saved and want_branch in saved,
+                repr(want) + " in " + repr(saved[-400:]),
+            )
 
     # 3c. a command entered over and over outranks a newer one-off, and taking
     # the suggestion is written down as feedback for the next session.

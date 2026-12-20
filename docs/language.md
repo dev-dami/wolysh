@@ -190,17 +190,19 @@ line per reaction, compacted when the shell starts or when it grows past a few
 hundred lines (under the history lock, so notes from other shells are kept);
 only its last megabyte is read.
 
-The history file (format v4) records the git branch with each entry, so two
+The history file (format v3) records the git branch with each entry, so two
 branches of one checkout are told apart, which the directory alone cannot do.
 wsh reads the branch from the repository's `HEAD` (walking up from the current
 directory to `.git`, a directory or the `gitdir:` file of a linked worktree)
 and runs no git. It costs one `stat` per suggestion and a read only when
 `HEAD` changes. The branch is empty outside a repository and on a detached
-`HEAD`, and an entry with no branch gets no branch boost. Older history files
-(v3, v2 and plain) load as they are and are rewritten as v4 the first time a
-command is saved. A wsh older than this one that appends to a v4 file does not
-recognise it and rewrites it as a plain file, which mangles the entries, so
-upgrade every wsh that shares one history file.
+`HEAD`, and an entry with no branch gets no branch boost. The branch is stored
+in a side line after the entry (`=@TAG`, tab, branch), which a v3 wsh skips, so
+an older wsh sharing the file reads and appends to it unharmed; it loses the
+branches only if it trims or forgets entries and rewrites the file. The
+repository is looked at again before each prompt, so a `git init` in the
+current directory is seen at once. Older history files (v2 and plain) load as
+they are and are rewritten as v3 the first time a command is saved.
 
 When no history entry matches, the suggestion is what Tab would insert, if
 that is unambiguous: the rest of a file, directory, command or variable name,

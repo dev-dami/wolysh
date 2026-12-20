@@ -97,6 +97,9 @@ pub fn beforePrompt(sh: *Shell) void {
     universal.refresh(sh);
     // A refreshed `prompt` or colour reaches the editor before it is drawn.
     sh.applyConfig();
+    // A `git init` or `git checkout` that just ran shows in the next
+    // suggestions, not only after the next command.
+    sh.hist.refreshBranch(sh.cwd);
     // Before the hooks, so they see the PATH of this directory's Node and
     // its virtualenv.
     node.switchVersion(sh);
