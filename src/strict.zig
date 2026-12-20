@@ -75,7 +75,9 @@ fn runHandler(sh: *Shell, handler: []const u8) void {
     defer sh.current_line = saved_line;
     sh.return_pending = false;
     running_traps += 1;
+    sh.jobs.sweep_held += 1;
     _ = runner(sh, text, @max(saved_line, 1));
+    sh.jobs.sweep_held -= 1;
     running_traps -= 1;
     sh.return_pending = saved_return;
     sh.return_code = saved_code;
