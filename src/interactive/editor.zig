@@ -1676,6 +1676,13 @@ pub const Editor = struct {
                 while (end < hint.len and !isWordByte(hint[end])) end += 1;
                 while (end < hint.len and isWordByte(hint[end])) end += 1;
                 self.insertSlice(hint[0..end]);
+                // A word of a history suggestion is taking it, as Right is.
+                if (self.hint_hist) |index| {
+                    if (std.mem.startsWith(u8, self.sh.hist.get(index), self.buf.items)) {
+                        self.sh.hist.noteAccepted(index);
+                        self.hint_taken = true;
+                    }
+                }
                 return;
             }
         }
@@ -2641,6 +2648,32 @@ test "autosuggestion comes from history" {
     try testing.expectEqualStrings("eckout main", ed.currentSuggestion().?);
     ed.acceptSuggestionOrMoveRight();
     try testing.expectEqualStrings("git checkout main", ed.buf.items);
+}
+
+test "Right and Alt-F on a history suggestion count as accepting it" {
+    var sh = try Shell.initBare(testing.allocator);
+    defer sh.deinit();
+    try sh.hist.add(sh.gpa, "make tidy");
+    try sh.hist.add(sh.gpa, "make test");
+
+    var ed = Editor.init(&sh, -1, -1);
+    defer ed.deinit();
+
+    ed.setLine("make t");
+    try testing.expectEqualStrings("est", ed.currentSuggestion().?);
+    ed.moveWordRight();
+    try testing.expect(ed.hint_taken);
+    try testing.expectEqual(@as(usize, 1), sh.hist.feedback_len);
+    try testing.expectEqual(@as(i32, 1), sh.hist.feedback[0].net);
+    // Running it afterwards adds nothing: it was taken.
+    ed.noteSuggestionRun();
+    try testing.expectEqual(@as(i32, 1), sh.hist.feedback[0].net);
+
+    ed.setLine("make ti");
+    try testing.expectEqualStrings("dy", ed.currentSuggestion().?);
+    ed.setLine("make tix");
+    ed.noteSuggestionRun();
+    try testing.expectEqual(@as(i32, -1), sh.hist.feedback[1].net);
 }
 
 test "a completion is the hint when history has none, and Alt-F takes a word of it" {
