@@ -67,7 +67,7 @@ fn runSourceAt(sh: *Shell, src: []const u8, line: u32) u8 {
         sh.last_status = 2;
         return 2;
     };
-    const status = runStmts(sh, program.stmts);
+    const status = runList(sh, program.stmts, true);
     sh.last_status = status;
     // A `break`/`continue` with no enclosing loop must not leak into the next
     // command line.
@@ -110,20 +110,32 @@ pub const isComplete = completeness.isComplete;
 // --- statements -------------------------------------------------------------
 
 pub fn runStmts(sh: *Shell, stmts: []const ast.Stmt) u8 {
+    return runList(sh, stmts, false);
+}
+
+/// Runs `stmts`; `top_level` marks the statements of a parsed source text
+/// (`-c`, a script, a sourced file, `eval`, a trap, an interactive line).
+fn runList(sh: *Shell, stmts: []const ast.Stmt, top_level: bool) u8 {
     var status: u8 = 0;
     var previous_line: u32 = 0;
-    for (stmts) |stmt| {
+    for (stmts, 0..) |stmt, stmt_index| {
         if (sh.interrupted) return 130;
         sh.runPendingTraps();
         // A coprocess that has exited loses its variables only where Bash
-        // reaps jobs: at a new line, in loops (`runFor`, `runWhile`, ...) and
-        // after waiting for a foreground child (`Shell.waitJob`), never
-        // between the commands of one `;` list. So in
-        // `coproc FOO { echo hi; }; read -u ${FOO[0]} l` the `read` still
-        // sees `FOO` however quickly the coprocess exits, as in Bash.
-        const line = stmtLine(stmt);
-        if (line != 0 and previous_line != 0 and line != previous_line) sh.reapCoprocs();
-        if (line != 0) previous_line = line;
+        // reaps jobs: before each top-level command of a parsed text, in
+        // loops (`runFor`, `runWhile`, ...) and after waiting for a foreground
+        // child (`Shell.waitJob`). Bash parses a `;` list as one command, so
+        // in `coproc FOO { echo hi; }; read -u ${FOO[0]} l` the `read` still
+        // sees `FOO` however quickly the coprocess exits; and it never reaps
+        // between the commands of a function body, brace group or `if` body.
+        // Each `runSource` call is a fresh text, as each top-level command of
+        // a piped script is, so its first command reaps too, as `eval` and
+        // `.` do in Bash.
+        if (top_level) {
+            const line = stmtLine(stmt);
+            if (stmt_index == 0 or (line != 0 and previous_line != 0 and line != previous_line)) sh.reapCoprocs();
+            if (line != 0) previous_line = line;
+        }
         // `set -n`: commands are read but not run (an interactive shell ignores it).
         if (sh.options.noexec and !sh.interactive) return status;
         status = runStmt(sh, stmt);

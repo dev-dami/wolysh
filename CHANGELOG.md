@@ -149,9 +149,11 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 - A coprocess that exited quickly could lose `NAME` and `NAME_PID` before
   the next command on the same line ran, so
   `coproc FOO { echo hi; }; read -u ${FOO[0]} l` sometimes failed with an
-  invalid descriptor. The variables now go only where Bash reaps jobs: at a
-  new line, after a `for` body or a `while` test, and after waiting for a
-  foreground child or `wait`.
+  invalid descriptor. The variables now go only where Bash reaps jobs:
+  before the next top-level command (on a new line of a `-c` string, script,
+  piped script, sourced file or `eval` text, but not inside a function body,
+  brace group or `if` body), after a `for` body or a `while` test, and after
+  waiting for a foreground child or `wait`.
 
 ## [0.7.0] - 2026-12-01
 

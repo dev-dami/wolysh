@@ -696,10 +696,11 @@ hand in one shell is kept until the stored value changes.
 input and another from its output. `NAME[0]` is the descriptor to read from,
 `NAME[1]` the one to write to, and `NAME_PID` the process id; `NAME` defaults to
 `COPROC`. Naming a coprocess works with compound commands, as in Bash. Once
-the coprocess exits, these variables are unset where Bash reaps jobs: at the
-next line, after a `for` body or a `while` test, or after the shell waits for
-a foreground command or `wait`. Commands later on the same `;` list still see
-them.
+the coprocess exits, these variables are unset where Bash reaps jobs: before
+the next top-level command (a new line of a script, sourced file or `eval`
+text, but not inside a function body, brace group or `if` body), after a
+`for` body or a `while` test, or after the shell waits for a foreground
+command or `wait`. Commands later on the same `;` list still see them.
 
 `bind` changes single-key bindings in the line editor: `bind '"\C-g": kill-line'`,
 `bind '"\ex": undo'` or `bind -x '"\C-o": cmd'`, which runs a shell command
