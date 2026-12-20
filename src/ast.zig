@@ -65,6 +65,10 @@ pub const Redirect = struct {
     /// `{name}>file`: the shell picks a free descriptor (10 or above), stores
     /// its number in `name`, and leaves it open after the command.
     fd_var: []const u8 = "",
+    /// `&>file` / `&>>file` lower to the file redirect (`both`) followed by
+    /// `2>&1` (`implied`); a job's text prints the pair back as one `&>`.
+    both: bool = false,
+    implied: bool = false,
 
     pub fn targetFd(self: Redirect) i32 {
         return if (self.fd >= 0) self.fd else self.kind.fd();

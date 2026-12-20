@@ -183,7 +183,12 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 - Job lines name a background subshell, group or compound command the way
   Bash prints it (`( sleep 1; echo x )`, `{ sleep 1; }`, `if` and loops over
   several lines, redirections such as `1>&2`) instead of `(subshell)` and
-  `{group}`.
+  `{group}`. The text keeps `!` and `time` before a subshell or group, and
+  `a && b &` now runs the whole list as one background job and shows it
+  whole (before, `a` ran in the foreground). `&>file`, `>&file`, `<&-`,
+  here-documents (body after the whole command, quoted delimiters), function
+  definitions inside a group (`function f () { ... }` over several lines) and
+  spaced-out `[[ ]]` tests print as Bash prints them.
 - `jobs %N`, `kill` and `disown` no longer drop finished jobs before they
   look one up, so a job reaped during `wait -n %1` is still there for
   `kill %2`. A script's `jobs; wait %1` gets the job's status, `kill` on a
