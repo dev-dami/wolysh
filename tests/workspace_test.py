@@ -155,7 +155,7 @@ class WorkspaceTests(unittest.TestCase):
         self.assertIn("sparkle", result.stdout)
         self.assertFalse(marker.exists(), "build.zig was evaluated")
 
-    def tab_after_zig_build(self, config_text, wait=4):
+    def tab_after_zig_build(self, config_text, wait=4, typed=b"zig build \t", fake_zig=None):
         """Types `zig build ` and Tab in an interactive shell started in the
         project and returns what the terminal showed."""
         import pty
@@ -172,6 +172,15 @@ class WorkspaceTests(unittest.TestCase):
         # A throwaway HOME would otherwise give zig a cold cache.
         env["ZIG_GLOBAL_CACHE_DIR"] = real_cache
         env.pop("WSH_NO_PROFILE", None)
+        if fake_zig is not None:
+            # A `zig` that only logs how it was called: whether Tab asked it
+            # to build must not depend on how fast the real one compiles.
+            fakebin = home / "fakebin"
+            fakebin.mkdir()
+            script = fakebin / "zig"
+            script.write_text(f'#!/bin/sh\necho "$@" >> "{fake_zig}"\n')
+            script.chmod(0o755)
+            env["PATH"] = f"{fakebin}:{env['PATH']}"
         pid, fd = pty.fork()
         if pid == 0:
             os.chdir(self.root)
@@ -194,7 +203,7 @@ class WorkspaceTests(unittest.TestCase):
 
         try:
             pump(1.5)
-            os.write(fd, b"zig build \t")
+            os.write(fd, typed)
             pump(wait)
             os.write(fd, b"\x03\x04")
             pump(0.5)
@@ -212,6 +221,22 @@ class WorkspaceTests(unittest.TestCase):
         shown = self.tab_after_zig_build("")
         self.assertIn("sparkle", shown)
         self.assertFalse(marker.exists(), "Tab evaluated build.zig")
+
+    def test_tab_after_zig_build_dash_does_not_evaluate_build_zig(self):
+        marker = self.zig_marker_project()
+        calls = self.root / "zig-calls"
+        self.tab_after_zig_build("", typed=b"zig build -\t", wait=3, fake_zig=calls)
+        self.assertFalse(marker.exists(), "-<Tab> evaluated build.zig")
+        logged = calls.read_text() if calls.exists() else ""
+        self.assertNotIn("build", logged, "-<Tab> ran `zig build`")
+
+    def test_tab_after_zig_build_double_dash_does_not_evaluate_build_zig(self):
+        marker = self.zig_marker_project()
+        calls = self.root / "zig-calls"
+        self.tab_after_zig_build("", typed=b"zig build --\t", wait=3, fake_zig=calls)
+        self.assertFalse(marker.exists(), "--<Tab> evaluated build.zig")
+        logged = calls.read_text() if calls.exists() else ""
+        self.assertNotIn("build", logged, "--<Tab> ran `zig build`")
 
     def test_workspace_exec_lets_tab_run_zig_build(self):
         marker = self.zig_marker_project()

@@ -2628,6 +2628,9 @@ fn completeSubcommandTool(sh: *Shell, arena: Allocator, ctx: Context, name: []co
         }
     }
     if (dash) {
+        // `zig build --help` runs build.zig before it prints anything, so
+        // options of `zig build` wait for `workspace_exec` like the steps do.
+        if (eql(name, "zig") and eql(sub, "build") and !sh.config.workspace_exec) return false;
         const key = try std.fmt.allocPrint(arena, "{s} {s}", .{ name, sub });
         try appendOptions(arena, items, notes, try commandOptions(sh, arena, key, &.{ name, sub, "--help" }), word, ctx);
         return items.items.len > 0;
