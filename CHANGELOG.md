@@ -159,6 +159,11 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
   reach the shell's own group and be lost instead of stopping the job. This
   covers pipelines and single commands, `command NAME`, `parallel` and the
   login helper shell.
+- A script no longer leaves its finished background jobs as zombies until
+  it next runs `wait` or `jobs` (2000 after a loop of 2000 `cmd &`, which
+  could exhaust the process limit). Like Bash's SIGCHLD handler, wsh now
+  reaps them before it forks again and keeps each status in the job table,
+  so `wait`, `jobs` and coprocess variables change exactly where they did.
 - With `workspace_exec` on, Tab after `zig build ` or `zig build -` no longer
   blocks while `zig build -l` or `zig build --help` compiles `build.zig`
   (5 to 45 s on a cold cache). The run goes to the background, Tab waits at

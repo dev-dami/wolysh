@@ -1464,7 +1464,7 @@ pub const Shell = struct {
             var reaped_any = false;
             for (job.pids, 0..) |pid, idx| {
                 if (pid == 0) continue;
-                const st = proc.waitPid(pid, wait_flags) orelse continue;
+                const st = takeExit(job, idx, wait_flags) orelse continue;
                 reaped_any = true;
                 switch (st.kind) {
                     .exited, .signaled => {
@@ -1648,7 +1648,7 @@ pub const Shell = struct {
 
             for (job.pids, 0..) |*pid, idx| {
                 if (pid.* == 0) continue;
-                const st = proc.waitPid(pid.*, linux.W.NOHANG | self.stopReports()) orelse continue;
+                const st = takeExit(job, idx, linux.W.NOHANG | self.stopReports()) orelse continue;
                 switch (st.kind) {
                     .exited, .signaled => {
                         if (idx + 1 == job.pids.len) {
@@ -1681,15 +1681,61 @@ pub const Shell = struct {
         self.forgetFinishedCoprocs();
     }
 
+    /// Takes the kernel's exit status of background processes that have
+    /// finished, so they do not stay zombies, but leaves the jobs as they
+    /// were: the status waits in `Job.exits` until `reapJobs` or a wait
+    /// applies it. Bash reaps in its SIGCHLD handler the same way and only
+    /// marks a job done, reports it and unsets a coprocess's variables at its
+    /// own later points, which stay where they are. Called before forks.
+    pub fn collectExits(self: *Shell) void {
+        for (self.jobs.jobs.items) |*job| {
+            if (job.state == .done or job.foreground or job.exits.len != job.pids.len) continue;
+            for (job.pids, job.exits) |pid, *slot| {
+                if (pid == 0 or slot.* != null) continue;
+                // No stop or continue reports: those stay for `reapJobs`.
+                const st = proc.waitPid(pid, linux.W.NOHANG) orelse continue;
+                slot.* = .{ .status = st.exitCode(), .signal = if (st.kind == .signaled) st.sig else null };
+            }
+        }
+    }
+
+    /// The status of `job.pids[idx]`: the exit `collectExits` kept, else
+    /// what `waitpid` with `flags` returns.
+    fn takeExit(job: *jobs.Job, idx: usize, flags: u32) ?proc.Status {
+        if (idx < job.exits.len) {
+            if (job.exits[idx]) |kept| {
+                job.exits[idx] = null;
+                if (kept.signal) |sig| return .{ .kind = .signaled, .sig = sig };
+                return .{ .kind = .exited, .code = kept.status };
+            }
+        }
+        return proc.waitPid(job.pids[idx], flags);
+    }
+
+    /// An exit `collectExits` kept, as the event `waitpid(-1)` would give.
+    fn takeAnyExit(self: *Shell) ?proc.ChildEvent {
+        for (self.jobs.jobs.items) |*job| {
+            if (job.exits.len != job.pids.len) continue;
+            for (job.exits, 0..) |slot, idx| {
+                if (slot == null or job.pids[idx] == 0) continue;
+                const pid = job.pids[idx];
+                return .{ .pid = pid, .status = takeExit(job, idx, 0).? };
+            }
+        }
+        return null;
+    }
+
     /// With `-c` and no job control (`set -m`), Bash drops a finished job
     /// from the table as soon as it is reaped, so `jobs`, `wait %N` and
     /// `kill %N` no longer find it (a script file keeps it until it has been
     /// reported). `wait $pid` still reports its remembered status. This reaps
     /// and drops; the job builtins call it first, and pipelines and `$(...)`
     /// call it before forking, since a forked stage cannot reap the shell's
-    /// children and would still see the finished jobs as running.
+    /// children and would still see the finished jobs as running. Any other
+    /// shell only collects the exits there (`collectExits`).
     pub fn reapForCommandString(self: *Shell) void {
-        if (!self.command_string or self.interactive or self.job_control or self.jobs.count() == 0) return;
+        if (self.jobs.count() == 0) return;
+        if (!self.command_string or self.interactive or self.job_control) return self.collectExits();
         self.reapJobs();
         for (self.jobs.jobs.items) |*job| {
             if (job.state == .done) job.notified = true;
@@ -1753,7 +1799,7 @@ pub const Shell = struct {
     /// for jobs other than the one a caller is waiting for.
     pub fn waitJobEvent(self: *Shell) bool {
         const continued: u32 = if (self.job_control) linux.W.CONTINUED else 0;
-        const event = proc.waitAny(self.stopReports() | continued) orelse return false;
+        const event = self.takeAnyExit() orelse proc.waitAny(self.stopReports() | continued) orelse return false;
         for (self.jobs.jobs.items) |*job| {
             for (job.pids, 0..) |*pid, index| {
                 if (pid.* != event.pid) continue;

@@ -39,6 +39,17 @@ pub const Job = struct {
     owns_terminal: bool = false,
     /// Set by `disown -h`: the shell does not forward SIGHUP to this job.
     no_hup: bool = false,
+    /// Per process (parallel to `pids`): an exit the shell has already
+    /// collected from the kernel, so the zombie is gone, but has not yet
+    /// applied to the job. Bash reaps in its SIGCHLD handler yet changes the
+    /// job only at its notification points; this is the space between.
+    exits: []?Exit = &.{},
+};
+
+/// A process exit taken from the kernel and kept until the job applies it.
+pub const Exit = struct {
+    status: u8,
+    signal: ?u32,
 };
 
 /// What `strsignal` says for a signal, which Bash prints for a job a
@@ -244,6 +255,7 @@ pub const Table = struct {
     pub fn deinit(self: *Table, allocator: std.mem.Allocator) void {
         for (self.jobs.items) |job| {
             allocator.free(job.pids);
+            allocator.free(job.exits);
             allocator.free(job.command);
         }
         self.jobs.deinit(allocator);
@@ -266,6 +278,9 @@ pub const Table = struct {
         self.sweep(allocator);
         const owned_pids = try allocator.dupe(i32, pids);
         errdefer allocator.free(owned_pids);
+        const exits = try allocator.alloc(?Exit, pids.len);
+        errdefer allocator.free(exits);
+        @memset(exits, null);
         const owned_command = try allocator.dupe(u8, command);
         errdefer allocator.free(owned_command);
         // Like bash: one past the highest live job number, so numbers are
@@ -276,6 +291,7 @@ pub const Table = struct {
             .id = id,
             .pgid = pgid,
             .pids = owned_pids,
+            .exits = exits,
             .last_pid = if (pids.len != 0) pids[pids.len - 1] else 0,
             .state = .running,
             .command = owned_command,
@@ -315,6 +331,7 @@ pub const Table = struct {
     pub fn removeAt(self: *Table, allocator: std.mem.Allocator, index: usize) void {
         self.remember(self.jobs.items[index]);
         allocator.free(self.jobs.items[index].pids);
+        allocator.free(self.jobs.items[index].exits);
         allocator.free(self.jobs.items[index].command);
         _ = self.jobs.orderedRemove(index);
     }

@@ -274,6 +274,18 @@ case("wait_job_then_new_job", "(exit 3) & sleep 0.1; wait %1; echo $?; true & wa
 case("wait_n_drops_job", "(exit 3) & sleep 0.1; wait -n; echo $?; wait %1; echo $?")
 case("wait_reaped_job_kill_disown", "(exit 3) & sleep 0.1; kill %1; echo $?; disown %1; echo $?")
 case("wait_pid_after_pipeline", "sleep 0.2 & p=$!; echo x | cat; [ $p = $! ] && echo same; wait $p; echo $?")
+# A script reaps finished background jobs before it forks again, as Bash's
+# SIGCHLD handler does, so they do not pile up as zombies (300 of them before); their statuses,
+# `jobs` entries and coprocess variables still last until Bash would drop them.
+ZOMBIES = (
+    "for i in $(seq 300); do /bin/true & echo x | cat >/dev/null; done; "
+    "n=$(ps --ppid $$ -o stat= | grep -c Z); [ \"$n\" -le 5 ] && echo few zombies"
+)
+case("finished_jobs_are_reaped", ZOMBIES)
+case("finished_jobs_are_reaped_piped", ZOMBIES, piped=True)
+case("reaped_job_keeps_status", "(exit 3) & sleep 0.1; echo x | cat; x=$(echo y); wait %1; echo $?; wait %1; echo $?")
+case("reaped_job_keeps_status_lines", "(exit 3) & sleep 0.1\necho x | cat; x=$(echo y)\nwait %1; echo $?")
+case("reaped_coproc_keeps_vars", "coproc FOO { exit 0; }; sleep 0.1; echo x | cat; x=$(echo y); echo ${FOO_PID:+set}\necho ${FOO_PID:-gone}")
 
 
 class ScriptTests(unittest.TestCase):
@@ -312,6 +324,10 @@ class CommandStringTests(unittest.TestCase):
         done = subprocess.run([str(SHELL), "--no-config", "-c", "for i in $(seq 300); do /bin/true & done; sleep 0.5; jobs | wc -l"], env=ENV, capture_output=True, stdin=subprocess.DEVNULL, timeout=20, check=False)
         self.assertEqual(done.stdout, b"0\n")
         self.check("/bin/true & sleep 0.3; jobs -l; jobs -p; echo A")
+        self.check(
+            "for i in $(seq 300); do /bin/true & echo x | cat >/dev/null; done; "
+            "n=$(ps --ppid $$ -o stat= | grep -c Z); [ \"$n\" -le 5 ] && echo few zombies"
+        )
 
     def test_finished_job_spec_is_gone(self):
         self.check("/bin/true & sleep 0.3; jobs %1; echo rc=$?")

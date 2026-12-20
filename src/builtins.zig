@@ -580,6 +580,19 @@ fn jobForPid(ctx: Ctx, pid: i32) ?*jobs.Job {
     return null;
 }
 
+/// True when every process of `job` still counted as running has an exit
+/// `Shell.collectExits` already took from the kernel.
+fn exitsCollected(job: *const jobs.Job) bool {
+    if (job.state == .done or job.exits.len != job.pids.len) return false;
+    var any = false;
+    for (job.pids, job.exits) |pid, exit| {
+        if (pid == 0) continue;
+        if (exit == null) return false;
+        any = true;
+    }
+    return any;
+}
+
 fn finishJob(ctx: Ctx, job: *jobs.Job) u8 {
     if (job.state == .done) {
         job.notified = true;
@@ -788,7 +801,10 @@ fn builtinKill(ctx: Ctx) u8 {
                 continue;
             };
             const err = proc.sendSignal(-job.pgid, sig);
-            if (err == .SUCCESS) {
+            // A job whose exits were collected but not yet applied is, to
+            // Bash, still in the table with its processes; signalling it
+            // succeeds there, as it did while they were zombies.
+            if (err == .SUCCESS or (err == .SRCH and exitsCollected(job))) {
                 delivered = true;
             } else {
                 ctx.errFmt("wsh: kill: {s}: {s}\n", .{ target, proc.errorText(err) });
@@ -1331,6 +1347,47 @@ test "wait blocks on a named job and reports its status" {
             try testing.expectEqual(@as(usize, 0), sh.jobs.count());
             try testing.expectEqual(@as(u8, 127), builtinWait(ctx));
         }
+    }
+}
+
+test "collecting an exit reaps the zombie but leaves the job running until applied" {
+    // `reapJobs` applies the kept exit, and so does `waitJobEvent` (what
+    // `wait -n` blocks in), which must not wait in the kernel for it.
+    for ([_]bool{ false, true }) |via_wait| {
+        var sh = try Shell.initBare(std.testing.allocator);
+        defer sh.deinit();
+
+        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+
+        const exec = try arena.create(proc.Exec);
+        exec.* = .{
+            .path = "/bin/sh",
+            .argv = try proc.buildArgv(arena, &.{ "sh", "-c", "exit 7" }),
+            .envp = try proc.buildArgv(arena, &.{"PATH=/usr/bin:/bin"}),
+        };
+        const launched = try proc.launch(arena, &.{.{ .exec = exec }}, .{ .new_group = false });
+        const job = try sh.jobs.add(testing.allocator, launched.pgid, launched.pids, "sh -c exit 7", false);
+
+        var tries: usize = 0;
+        while (job.exits[0] == null and tries < 500) : (tries += 1) {
+            sh.collectExits();
+            if (job.exits[0] == null) _ = linux.nanosleep(&.{ .sec = 0, .nsec = 10 * std.time.ns_per_ms }, null);
+        }
+        try testing.expect(job.exits[0] != null);
+        // The zombie is gone, yet the job still counts as running.
+        var wstatus: u32 = 0;
+        try testing.expectEqual(linux.E.CHILD, linux.errno(linux.waitpid(launched.pids[0], &wstatus, linux.W.NOHANG)));
+        try testing.expectEqual(jobs.State.running, job.state);
+
+        if (via_wait) {
+            try testing.expect(sh.waitJobEvent());
+        } else {
+            sh.reapJobs();
+        }
+        try testing.expectEqual(jobs.State.done, job.state);
+        try testing.expectEqual(@as(u8, 7), job.status);
     }
 }
 

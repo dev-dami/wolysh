@@ -395,6 +395,7 @@ fn launchCoproc(
     stage.close_in_child = arena.dupe(i32, &.{ to_child[1], from_child[0] }) catch return 1;
 
     const text = std.fmt.allocPrint(arena, "coproc {s}", .{name}) catch "coproc";
+    sh.collectExits();
     const launched = proc.launch(arena, &.{stage}, .{}) catch |err| return runtime.expression_error(sh, err);
     const pid = launched.pids[launched.pids.len - 1];
     sh.last_bg_pid = pid;
@@ -618,6 +619,9 @@ fn startBackground(
     text: []const u8,
     expression_error: ErrorHandler,
 ) u8 {
+    // A script that starts many jobs must not keep the finished ones as
+    // zombies until it next waits; their statuses stay for `wait` and `jobs`.
+    sh.collectExits();
     const launched = proc.launch(arena, stages, .{}) catch |err| return expression_error(sh, err);
     const last_pid = launched.pids[launched.pids.len - 1];
     sh.last_bg_pid = last_pid;

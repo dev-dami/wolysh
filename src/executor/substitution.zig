@@ -45,6 +45,7 @@ pub fn run(
         .stdio = .{ .in = sh.default_in, .out = fds[1], .err = sh.default_err },
     };
 
+    sh.collectExits();
     const launched = proc.launch(arena, &.{stage}, .{ .new_group = false }) catch |err| {
         _ = linux.close(fds[0]);
         _ = linux.close(fds[1]);
