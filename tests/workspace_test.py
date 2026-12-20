@@ -450,7 +450,7 @@ class WorkspaceTests(unittest.TestCase):
         session.write(b"\n")
         session.read_for(0.5)
         session.write(b"zig build \t")
-        self.assertIn("glowstep", session.read_for(10.0, until="glowstep"))
+        self.assertIn("glowstep", session.read_for(10.0, until=b"glowstep"))
         # Run once, and nothing of it is left: no child, no zombie.
         self.assertEqual(1, len(self.awaited_pids(log, "build -l")))
         self.assertEqual([], session.children())
@@ -463,7 +463,7 @@ class WorkspaceTests(unittest.TestCase):
         session.write(b"\x03")
         session.read_for(2.5)
         session.write(b"zig build --gl\t")
-        self.assertIn("glowflag", session.read_for(10.0, until="glowflag"))
+        self.assertIn("glowflag", session.read_for(10.0, until=b"glowflag"))
         self.assertEqual(1, len(self.awaited_pids(log, "build --help")))
         self.assertEqual([], session.children())
 
@@ -607,7 +607,7 @@ class PtySession:
             if not chunk:
                 break
             out += chunk
-            if until is not None and until.encode() in out:
+            if until is not None and until in out:
                 break
         return out.decode("utf-8", "replace")
 
