@@ -63,6 +63,8 @@ pub const Key = union(enum) {
     /// Ctrl-Shift-Z, as a terminal with extended keys reports it.
     redo,
     resize,
+    /// A job may have ended while the editor waited (`set -b`).
+    child,
     unknown,
 };
 
@@ -709,6 +711,8 @@ pub const Editor = struct {
         defer self.write(term.paste_off);
         term.watchResize(true);
         defer term.watchResize(false);
+        term.watchChildren(self.sh.notifiesAtOnce());
+        defer term.watchChildren(false);
 
         self.updateWidth();
         self.render();
@@ -852,6 +856,10 @@ pub const Editor = struct {
             self.updateWidth();
             return .handled;
         }
+        if (key == .child) {
+            self.reportJobs();
+            return .handled;
+        }
         // A session request ended the key wait: leave the line exactly as it
         // is (vi's normal mode would otherwise treat the end as a key).
         if (key == .eof and self.woken) {
@@ -958,7 +966,7 @@ pub const Editor = struct {
             .down => self.moveVertical(1),
             .paste_start => self.readPaste(),
             .redo => self.redo(),
-            .page_up, .page_down, .back_tab, .resize, .unknown => {},
+            .page_up, .page_down, .back_tab, .resize, .child, .unknown => {},
         }
         return .handled;
     }
@@ -1155,6 +1163,20 @@ pub const Editor = struct {
         self.interrupted = true;
         self.sh.last_status = 130;
         return .cancel;
+    }
+
+    /// `set -b`: prints a line for each job that ended while the editor
+    /// waited, below the command being typed, as Bash does; the next render
+    /// draws the prompt and the line again under them.
+    fn reportJobs(self: *Editor) void {
+        if (!self.sh.finishedUnreported()) return;
+        if (self.menu != null) _ = self.dismissMenu();
+        // Without hints, so a suggestion is not left on the screen.
+        self.hints = false;
+        self.render();
+        self.hints = true;
+        self.leaveFrame();
+        self.sh.notifyFinishedJobs(self.out_fd);
     }
 
     pub fn clearScreen(self: *Editor) void {
@@ -1545,6 +1567,7 @@ pub const Editor = struct {
                     .interrupted => {
                         if (term.takeResize()) return .resize;
                         if (proc.hangupPending()) return .eof;
+                        if (term.takeChild() or self.sh.notifiesAtOnce()) return .child;
                         if (term.wakePending()) {
                             self.woken = true;
                             return .eof;

@@ -80,6 +80,7 @@ pub const Options = struct {
     ignoreeof: bool = false, // set -o ignoreeof
     errtrace: bool = false, // set -E
     braceexpand: bool = true, // set -B
+    notify: bool = false, // set -b: report a finished job at once
     noexec: bool = false, // set -n
     physical: bool = false, // set -P
     // Accepted so scripts that set them run; wsh has no behaviour to change.
@@ -88,7 +89,6 @@ pub const Options = struct {
     interactive_comments: bool = true, // set -o interactive-comments
     keyword: bool = false, // set -k
     monitor: bool = false, // set -m
-    notify: bool = false, // set -b
     onecmd: bool = false, // set -t
     posix: bool = false, // set -o posix
     privileged: bool = false, // set -p
@@ -862,6 +862,9 @@ pub const Shell = struct {
     /// `err_trap` and `return_trap`.
     pub fn setTrap(self: *Shell, id: u32, handler: []const u8) !void {
         if (id >= trap_count) return error.InvalidSignal;
+        // Children reaped while no CHLD trap existed are not owed a run, as
+        // in Bash, which only counts a child it reaps with a trap in place.
+        if (id == @intFromEnum(linux.SIG.CHLD) and self.traps[id] == null) _ = proc.takeReapedCount();
         self.putTrap(id, try self.gpa.dupe(u8, handler));
     }
 
@@ -1468,12 +1471,16 @@ pub const Shell = struct {
         var last_signal: ?u32 = job.signal;
         var stopped_signal: ?u32 = null;
         const wait_flags = self.stopReports();
+        // With `set -b` the wait also wakes for the other jobs, so one that
+        // finishes meanwhile is reported at once, as Bash does.
+        var watching = self.notifiesAtOnce();
 
         while (true) {
             var reaped_any = false;
+            const flags = wait_flags | @as(u32, if (watching) linux.W.NOHANG else 0);
             for (job.pids, 0..) |pid, idx| {
                 if (pid == 0) continue;
-                const st = takeExit(job, idx, wait_flags) orelse continue;
+                const st = takeExit(job, idx, flags) orelse continue;
                 reaped_any = true;
                 switch (st.kind) {
                     .exited, .signaled => {
@@ -1520,6 +1527,7 @@ pub const Shell = struct {
                     }
                 }
                 if (all_gone) break;
+                if (watching) watching = self.awaitChildEvent(job);
             }
         }
 
@@ -1663,33 +1671,38 @@ pub const Shell = struct {
     fn reapJobStates(self: *Shell, skip_foreground: bool) void {
         for (self.jobs.jobs.items) |*job| {
             if (job.state == .done or (skip_foreground and job.foreground)) continue;
-            var any_stopped = false;
+            self.reapJobState(job);
+        }
+    }
 
-            for (job.pids, 0..) |pid, idx| {
-                if (pid == 0) continue;
-                const st = takeExit(job, idx, linux.W.NOHANG | self.stopReports()) orelse continue;
-                switch (st.kind) {
-                    .exited, .signaled => endProcess(job, idx, st),
-                    .stopped => {
-                        any_stopped = true;
-                        job.signal = st.sig;
-                    },
-                    .continued => {},
-                }
-            }
+    /// Collects whatever `job`'s processes have to report, without blocking.
+    fn reapJobState(self: *Shell, job: *jobs.Job) void {
+        var any_stopped = false;
 
-            var all_gone = true;
-            for (job.pids) |pid| {
-                if (pid != 0) {
-                    all_gone = false;
-                    break;
-                }
+        for (job.pids, 0..) |pid, idx| {
+            if (pid == 0) continue;
+            const st = takeExit(job, idx, linux.W.NOHANG | self.stopReports()) orelse continue;
+            switch (st.kind) {
+                .exited, .signaled => endProcess(job, idx, st),
+                .stopped => {
+                    any_stopped = true;
+                    job.signal = st.sig;
+                },
+                .continued => {},
             }
-            if (all_gone) {
-                job.state = .done;
-            } else if (any_stopped and job.state != .stopped) {
-                self.jobs.markStopped(job);
+        }
+
+        var all_gone = true;
+        for (job.pids) |pid| {
+            if (pid != 0) {
+                all_gone = false;
+                break;
             }
+        }
+        if (all_gone) {
+            job.state = .done;
+        } else if (any_stopped and job.state != .stopped) {
+            self.jobs.markStopped(job);
         }
     }
 
@@ -1924,13 +1937,61 @@ pub const Shell = struct {
     /// Every line is written before the reported jobs are dropped, so each
     /// keeps the mark it had when it finished.
     pub fn notifyFinishedJobs(self: *Shell, fd: i32) void {
+        self.printFinishedJobs(fd, null);
+        self.jobs.sweep(self.gpa);
+    }
+
+    /// The lines of `notifyFinishedJobs` for every job but `skip`, without
+    /// dropping any job, so pointers into the table stay valid.
+    fn printFinishedJobs(self: *Shell, fd: i32, skip: ?*const jobs.Job) void {
         for (self.jobs.jobs.items) |*job| {
-            if (job.state != .done or job.notified) continue;
+            if (job.state != .done or job.notified or job == skip) continue;
             job.notified = true;
             var buf: [4096]u8 = undefined;
             sys.writeStr(fd, jobs.formatJob(&buf, job, self.jobs.marker(job), .short));
         }
-        self.jobs.sweep(self.gpa);
+    }
+
+    /// `set -b` in an interactive shell with job control: a finished job is
+    /// reported as soon as the shell sees it end, not at the next prompt.
+    pub fn notifiesAtOnce(self: *const Shell) bool {
+        return self.options.notify and self.interactive and self.job_control;
+    }
+
+    /// `set -b` while the editor waits for a key: reaps the jobs that ended
+    /// and tells whether any has a line `notifyFinishedJobs` would print.
+    pub fn finishedUnreported(self: *Shell) bool {
+        if (!self.notifiesAtOnce()) return false;
+        self.reapJobs();
+        for (self.jobs.jobs.items) |job| {
+            if (job.state == .done and !job.notified) return true;
+        }
+        return false;
+    }
+
+    /// Blocks until any child changes state, leaving it unreaped (`WNOWAIT`)
+    /// unless it belongs to another job: then that job is reaped and, when
+    /// it is done, reported. False when the wait cannot tell (no children
+    /// left, or a child that no job owns), so the caller falls back to
+    /// waiting on its own pids alone.
+    fn awaitChildEvent(self: *Shell, waited: *jobs.Job) bool {
+        var info = std.mem.zeroes(linux.siginfo_t);
+        const stops: u32 = if (self.job_control) linux.W.STOPPED else 0;
+        const rc = linux.waitid(.ALL, 0, &info, linux.W.EXITED | stops | linux.W.NOWAIT, null);
+        switch (linux.errno(rc)) {
+            .SUCCESS => {},
+            .INTR => return true,
+            else => return false,
+        }
+        const pid = info.fields.common.first.piduid.pid;
+        if (std.mem.indexOfScalar(i32, waited.pids, pid) != null) return true;
+        for (self.jobs.jobs.items) |*other| {
+            if (other == waited or std.mem.indexOfScalar(i32, other.pids, pid) == null) continue;
+            self.reapJobState(other);
+            self.printFinishedJobs(2, waited);
+            return true;
+        }
+        return false;
     }
 
     /// Records that a foreground job stopped and tells the user, as Bash

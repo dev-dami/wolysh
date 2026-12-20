@@ -822,6 +822,68 @@ def main():
     check("a foreground job ended by SIGTERM prints a bare Terminated", k.read_until(b"Terminated"))
     k.close()
 
+    # 11c. `set -b` reports a finished job at once, as Bash does: while the
+    # editor waits for a key (then the prompt and the typed line come back
+    # under the notice) and while a foreground command runs
+    prompt_mark = b"\xe2\x9d\xaf"
+    b = Session()
+    b.read_until(prompt_mark)
+    b.send("set -b\r")
+    b.read_until_count(prompt_mark, 2)
+    b.clear()
+    b.send("sleep 0.3 &\r")
+    b.read_until(b"[1] ")
+    b.read_until(prompt_mark)
+    b.send("echo kept-line")
+    done_bg = rb"\[1\]\+ {2}Done {20}sleep 0\.3"
+    shown = b.read_until(done_bg, timeout=3, regex=True)
+    b.drain(0.5)
+    tail = b.buf[re.search(done_bg, b.buf).end():] if shown else b""
+    check("set -b reports a finished job while the editor waits", shown, repr(b.buf[-300:]))
+    lines = b.screen_lines()
+    done_rows = [i for i, line in enumerate(lines) if "Done" in line]
+    check("set -b redraws the prompt and the typed line under the notice",
+          prompt_mark in tail and done_rows and lines[-1].endswith("echo kept-line")
+          and done_rows[-1] < len(lines) - 1,
+          repr(lines[-3:]))
+    b.clear()
+    b.send("\r")
+    check("the line typed before the notice still runs", b.read_until(b"kept-line\r\n"))
+    b.read_until(prompt_mark)
+    b.clear()
+    started = time.time()
+    b.send("sleep 0.2 & sleep 2; echo fg-$((6*7))\r")
+    shown = b.read_until(rb"\[1\]\+ {2}Done {20}sleep 0\.2", timeout=3, regex=True)
+    check("set -b reports a finished job while a foreground command runs",
+          shown and b"fg-42" not in b.buf and time.time() - started < 1.8, repr(b.buf[-300:]))
+    b.read_until(b"fg-42")
+    b.read_until(prompt_mark)
+    b.send("set +b\r")
+    b.read_until(prompt_mark)
+    b.clear()
+    b.send("sleep 0.2 &\r")
+    b.read_until(prompt_mark)
+    b.drain(1.0)
+    check("set +b waits for the next prompt again", b"Done" not in b.buf, repr(b.buf[-300:]))
+    b.send("\r")
+    check("set +b reports the job at the next prompt", b.read_until(rb"\[1\]\+ {2}Done", regex=True))
+    b.drain(0.5)
+    b.clear()
+    b.send("set -b; n=0; trap 'n=$((n+1))' CHLD\r")
+    b.read_until(prompt_mark)
+    b.clear()
+    b.send("sleep 0.2 & sleep 0.3 &\r")
+    b.read_until(rb"\[2\]\+ {2}Done", timeout=3, regex=True)
+    b.drain(0.5)
+    b.clear()
+    b.send("echo n=$n\r")
+    check("a CHLD trap still runs once per child with set -b", b.read_until(b"n=2"), repr(b.buf[-200:]))
+    b.read_until(prompt_mark)
+    b.clear()
+    b.send("sleep 0.2 & sleep 0.5; echo m=$n\r")
+    check("a CHLD trap counts a job reported during a foreground wait", b.read_until(b"m=4"), repr(b.buf[-200:]))
+    b.close()
+
     # 12. exit
     s.clear()
     s.send("exit\r")

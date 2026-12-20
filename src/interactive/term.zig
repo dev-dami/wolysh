@@ -1,4 +1,4 @@
-//! Terminal raw mode, bracketed paste and resize notification.
+//! Terminal raw mode, bracketed paste, and resize and child notification.
 
 const std = @import("std");
 const linux = std.os.linux;
@@ -43,6 +43,45 @@ pub fn takeResize() bool {
     return resized.swap(false, .monotonic);
 }
 
+var child_changed = std.atomic.Value(bool).init(false);
+
+fn onChild(_: linux.SIG) callconv(.c) void {
+    child_changed.store(true, .monotonic);
+}
+
+fn childHandler() ?linux.Sigaction.handler_fn {
+    var current: linux.Sigaction = undefined;
+    if (linux.errno(linux.sigaction(.CHLD, null, &current)) != .SUCCESS) return onChild;
+    return current.handler.handler;
+}
+
+/// `set -b`: catches SIGCHLD while the editor waits for a key, so a job that
+/// ends interrupts the wait and is reported at once, as Bash does. Only the
+/// default disposition is replaced: a `trap ... CHLD` handler already ends
+/// the wait, and stays the one that runs. Disabling puts the default back
+/// only if this handler is still the one installed.
+pub fn watchChildren(enable: bool) void {
+    const handler = childHandler();
+    if (enable) {
+        if (handler != linux.SIG.DFL) return;
+        var act = std.mem.zeroes(linux.Sigaction);
+        act.handler = .{ .handler = onChild };
+        act.flags = linux.SA.RESTART;
+        _ = linux.sigaction(.CHLD, &act, null);
+        return;
+    }
+    child_changed.store(false, .monotonic);
+    if (handler != onChild) return;
+    var act = std.mem.zeroes(linux.Sigaction);
+    act.handler = .{ .handler = linux.SIG.DFL };
+    _ = linux.sigaction(.CHLD, &act, null);
+}
+
+/// True once after a SIGCHLD the `watchChildren` handler caught.
+pub fn takeChild() bool {
+    return child_changed.swap(false, .monotonic);
+}
+
 pub const ReadResult = union(enum) { byte: u8, eof, interrupted };
 
 /// A descriptor whose readability also ends a key wait, or -1. A session
@@ -57,17 +96,19 @@ pub fn wakePending() bool {
     return linux.poll(&fds, 1, 0) == 1;
 }
 
-/// Reads one byte, reporting EINTR instead of retrying it. SIGHUP and SIGWINCH
-/// stay blocked until `ppoll` unblocks them atomically, so one that arrived
-/// while the prompt was drawn interrupts the wait instead of being missed.
+/// Reads one byte, reporting EINTR instead of retrying it. SIGHUP, SIGWINCH
+/// and SIGCHLD stay blocked until `ppoll` unblocks them atomically, so one
+/// that arrived while the prompt was drawn interrupts the wait instead of
+/// being missed.
 pub fn readByteInterruptible(fd: i32) ReadResult {
     var watched = linux.sigemptyset();
     linux.sigaddset(&watched, .HUP);
     linux.sigaddset(&watched, .WINCH);
+    linux.sigaddset(&watched, .CHLD);
     var previous: linux.sigset_t = undefined;
     _ = linux.sigprocmask(linux.SIG.BLOCK, &watched, &previous);
     defer _ = linux.sigprocmask(linux.SIG.SETMASK, &previous, null);
-    if (proc.hangupPending() or resized.load(.monotonic)) return .interrupted;
+    if (proc.hangupPending() or resized.load(.monotonic) or child_changed.load(.monotonic)) return .interrupted;
     var fds = [_]linux.pollfd{
         .{ .fd = fd, .events = linux.POLL.IN, .revents = 0 },
         .{ .fd = wake_fd, .events = linux.POLL.IN, .revents = 0 },
