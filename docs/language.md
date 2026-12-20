@@ -565,44 +565,70 @@ See [`examples/config`](../examples/config) for a working example.
 page. It does not start a shell (`wsh config list` is the same as `wsh config`):
 
 ```sh
-wsh config                    # every setting: value, default, description
-wsh config get suggest        # the effective value
-wsh config set suggest recent # validate, then write `let suggest = 'recent'`
-wsh config unset suggest      # remove the line; the default applies again
-wsh config path               # where the file is
-wsh config edit               # open it in $VISUAL or $EDITOR (vi otherwise)
+wsh config                    # every setting: value, source, default, description
+wsh config get suggest        # the effective value; the source goes to stderr
+wsh config set suggest recent # validate, then store it in settings.wsh
+wsh config unset suggest      # remove it from settings.wsh
+wsh config path               # where your config file is
+wsh config edit               # open your config in $VISUAL or $EDITOR (vi otherwise)
 ```
 
+`set` and `unset` never edit your config. They write only
+`settings.wsh`, a file `wsh config` owns next to it
+(`$XDG_CONFIG_HOME/wsh/settings.wsh`, else `~/.config/wsh/settings.wsh`). Each
+change regenerates the whole file: a header comment and one
+`let NAME = '<value>'` line per setting, sorted by name. Do not hand-edit it;
+change it with `wsh config`. `set` creates the file and directory when missing
+and writes through a temporary file and `rename`, so the file is never half
+written.
+
+An interactive shell loads, in order, the universal-variable store, your
+config, then `settings.wsh`. A later one wins, so a value set with
+`wsh config set` overrides the same name in your config. `--no-config` skips
+both files, and `--rcfile FILE` replaces only the config; `settings.wsh` still
+loads.
+
+`get` prints the value on stdout, so `$(wsh config get NAME)` is just the value,
+and says where it comes from on stderr:
+
+| Source | Meaning |
+| --- | --- |
+| `(set by wsh config)` | the value is in `settings.wsh` |
+| `(config line N)` | your config sets it to a literal on line N |
+| `(computed in config line N)` | your config sets it from an expression, so the value is only known by running it |
+| `(default)` | nothing sets it |
+
+`unset` removes the name from `settings.wsh` only. When your config also sets
+that name it says so and gives the line, because the value then comes from
+your config again; edit that file to change it. `list` shows the same sources
+in its FROM column and reads each file once.
+
 `set` checks the value against the setting (booleans are `true` or `false`,
-`suggest` is `context` or `recent`, `history_limit` a positive number),
-replaces an existing top-level `let NAME = ...` line in place, or else adds
-the line under a `# set by wsh config` comment. It creates the file and
-directory when missing and writes through a temporary file and `rename`, so
-the file is never half written. A mistyped name suggests the closest one and
-exits with status 2, as does an invalid value. Text values are written
-single-quoted (a `'` inside becomes `' + "'" + '`), so the config never runs
-`$(...)`, backticks or `$variables` in them; a custom `prompt` still expands
-those when the prompt is drawn. If the file exists but cannot be read in
-full (a permission error, or over 16 MiB), `set` and `unset` exit with
-status 1 and leave it untouched. The universal-variable store is guarded the
-same way (over 8 MiB). A change that would make the file larger than that
-limit is refused too, so what `wsh config` writes can always be read back, and
-a startup config over 16 MiB (or not readable in full) prints a warning and is
-not run, instead of running a truncated prefix.
+`suggest` is `context` or `recent`, `history_limit` a positive number). A
+mistyped name suggests the closest one and exits with status 2, as does an
+invalid value. Text values are written single-quoted (a `'` inside becomes
+`' + "'" + '`), so the file never runs `$(...)`, backticks or `$variables` in
+them; a custom `prompt` still expands those when the prompt is drawn. If
+`settings.wsh` cannot be read in full (a permission error, or over 16 MiB),
+`set` and `unset` exit with status 1 and leave it untouched. The
+universal-variable store is guarded the same way (over 8 MiB). A change that
+would make the file larger than that limit is refused too, so what
+`wsh config` writes can always be read back, and a startup config over 16 MiB
+(or not readable in full) prints a warning and is not run, instead of running
+a truncated prefix.
 
-`set` and `unset` change only a line that is, by itself, one top-level
-`let NAME = <literal>` statement (plus an optional `# comment`). Whether a line
-is top level is decided with the shell's lexer, not the column, so a `let`
-inside a multi-line string, a heredoc, a function or a block is never edited.
-When the last assignment is a shared line (`let a = 1; let b = 2`) or is
-nested, `set` leaves it as it is and appends a new line under the marker (the
-last assignment wins when the config loads), and `unset` exits with status 1
-naming the line, so you can edit it by hand.
+When `settings.wsh` has a line `wsh config` did not write, the file is handled
+cautiously. A well-formed line for a name this wsh does not know (for example
+one written by a newer wsh) is skipped with a one-line warning at startup, the
+rest loads, and a later `set` or `unset` keeps that line as it is. A line that
+is not `let NAME = '<literal>'` makes startup skip the whole file with a
+warning, and `set` and `unset` refuse to write, naming the line, until you fix
+or remove it.
 
-Values are read from top-level `let NAME = value` lines only; the file is not
-run. A value set inside an `if`, a function or a sourced file, or one computed
-from another variable, may differ from what is shown, and `list` marks such a
-line with `*`. A script file named `config` must be run as `wsh ./config`.
+`get` and `list` read your config without running it: they scan top-level
+`let NAME = value` lines only, so a value set inside an `if`, a function or a
+sourced file may differ from what is shown. A script file named `config` must
+be run as `wsh ./config`.
 
 Every setting, as `wsh config` lists them:
 

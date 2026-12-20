@@ -218,32 +218,44 @@ pub fn formatLine(arena: Allocator, setting: Setting, value: []const u8) Allocat
 pub const Values = [all.len]?[]const u8;
 
 pub const Parsed = union(enum) {
-    values: Values,
+    ok: struct {
+        values: Values,
+        /// Well-formed `let NAME = '...'` lines for names this wsh does not
+        /// know (written by a newer wsh): skipped on load, kept on rewrite.
+        unknown: []const Unknown,
+    },
     /// The 1-based line that is not one `wsh config` writes.
     bad_line: usize,
 };
 
+pub const Unknown = struct { name: []const u8, line: []const u8 };
+
 /// Reads a settings file: blank lines, `#` comments and `let NAME = '...'`
-/// lines for known settings, nothing else.
+/// lines, nothing else. A well-formed line for an unknown name is returned
+/// in `unknown` rather than rejected.
 pub fn parseSettings(arena: Allocator, content: []const u8) Allocator.Error!Parsed {
     var values: Values = @splat(null);
+    var unknown: std.ArrayList(Unknown) = .empty;
     var lines = std.mem.splitScalar(u8, content, '\n');
     var n: usize = 0;
     while (lines.next()) |line| {
         n += 1;
         if (line.len == 0 or line[0] == '#') continue;
         const a = parseAssignment(line) orelse return .{ .bad_line = n };
-        const s = lookup(a.name) orelse return .{ .bad_line = n };
         if (a.rest.len == 0 or a.rest[0] != '\'') return .{ .bad_line = n };
         const found = interpretSingle(a.rest) orelse return .{ .bad_line = n };
         if (found.raw.len != a.rest.len) return .{ .bad_line = n };
+        const s = lookup(a.name) orelse {
+            try unknown.append(arena, .{ .name = a.name, .line = std.mem.trimEnd(u8, line, "\r") });
+            continue;
+        };
         values[@intFromEnum(s.id)] = try unescape(arena, found);
     }
-    return .{ .values = values };
+    return .{ .ok = .{ .values = values, .unknown = try unknown.toOwnedSlice(arena) } };
 }
 
 /// The whole settings file for `values`, sorted by name.
-pub fn renderSettings(arena: Allocator, values: Values) Allocator.Error![]u8 {
+pub fn renderSettings(arena: Allocator, values: Values, unknown: []const Unknown) Allocator.Error![]u8 {
     var order: [all.len]usize = undefined;
     for (&order, 0..) |*o, i| o.* = i;
     std.mem.sort(usize, &order, {}, struct {
@@ -256,6 +268,10 @@ pub fn renderSettings(arena: Allocator, values: Values) Allocator.Error![]u8 {
     for (order) |i| {
         const v = values[i] orelse continue;
         try out.appendSlice(arena, try formatLine(arena, all[i], v));
+        try out.append(arena, '\n');
+    }
+    for (unknown) |u| {
+        try out.appendSlice(arena, u.line);
         try out.append(arena, '\n');
     }
     return out.toOwnedSlice(arena);
@@ -604,16 +620,20 @@ test "the settings file round-trips sorted and refuses foreign lines" {
     values[@intFromEnum(Id.prompt)] = tricky;
     values[@intFromEnum(Id.highlight)] = "false";
     values[@intFromEnum(Id.color_path)] = "bold";
-    const text = try renderSettings(a, values);
+    const text = try renderSettings(a, values, &.{});
     try testing.expect(std.mem.startsWith(u8, text, settings_header ++ "let color_path = 'bold'\nlet highlight = 'false'\nlet prompt = "));
-    const back = (try parseSettings(a, text)).values;
+    const back = (try parseSettings(a, text)).ok.values;
     try testing.expectEqualStrings(tricky, back[@intFromEnum(Id.prompt)].?);
     try testing.expectEqualStrings("false", back[@intFromEnum(Id.highlight)].?);
     try testing.expect(back[@intFromEnum(Id.suggest)] == null);
     try testing.expectEqual(@as(usize, 2), (try parseSettings(a, "# x\necho hi\n")).bad_line);
     try testing.expectEqual(@as(usize, 1), (try parseSettings(a, "let highlight = false\n")).bad_line);
     try testing.expectEqual(@as(usize, 1), (try parseSettings(a, "let highlight = 'false'; rm x\n")).bad_line);
-    try testing.expectEqual(@as(usize, 1), (try parseSettings(a, "let nope = 'x'\n")).bad_line);
+    const kept = (try parseSettings(a, "let nope = 'x'\nlet highlight = 'false'\n")).ok;
+    try testing.expectEqual(@as(usize, 1), kept.unknown.len);
+    try testing.expectEqualStrings("let nope = 'x'", kept.unknown[0].line);
+    try testing.expectEqualStrings("false", kept.values[@intFromEnum(Id.highlight)].?);
+    try testing.expect(std.mem.endsWith(u8, try renderSettings(a, kept.values, kept.unknown), "let nope = 'x'\n"));
 }
 
 fn hit(content: []const u8, id: Id) ?Found {

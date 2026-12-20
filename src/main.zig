@@ -705,8 +705,8 @@ fn loadSettings(sh: *Shell) void {
         return;
     };
     if (data.len == 0) return;
-    const values = switch (settings.parseSettings(arena, data) catch return) {
-        .values => |v| v,
+    const parsed = switch (settings.parseSettings(arena, data) catch return) {
+        .ok => |o| o,
         .bad_line => |n| {
             var buf: [256]u8 = undefined;
             const msg = std.fmt.bufPrint(&buf, "wsh: config: settings.wsh line {d} is not a line wsh config writes; not loading it\n", .{n}) catch return;
@@ -714,7 +714,13 @@ fn loadSettings(sh: *Shell) void {
             return;
         },
     };
-    for (settings.all, values) |s, v| {
+    // A name from a newer wsh skips only its own line.
+    for (parsed.unknown) |u| {
+        var buf: [256]u8 = undefined;
+        const msg = std.fmt.bufPrint(&buf, "wsh: config: settings.wsh sets unknown setting '{s}'; skipping it\n", .{u.name}) catch continue;
+        sys.writeStr(2, msg);
+    }
+    for (settings.all, parsed.values) |s, v| {
         const text = v orelse continue;
         sh.setVar(s.name(), .{ .string = text }) catch return;
     }

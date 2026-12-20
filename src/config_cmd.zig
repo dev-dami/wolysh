@@ -149,11 +149,15 @@ fn readWhole(arena: Allocator, path: []const u8) Allocator.Error!?[]const u8 {
     };
 }
 
+/// What settings.wsh holds: the values `wsh config` knows and the well-formed
+/// lines for names it does not, which a rewrite carries through.
+const Own = struct { values: settings.Values, unknown: []const settings.Unknown };
+
 /// The values in settings.wsh, or null after saying why they cannot be used.
-fn readSettings(arena: Allocator, path: []const u8) Allocator.Error!?settings.Values {
+fn readSettings(arena: Allocator, path: []const u8) Allocator.Error!?Own {
     const content = (try readWhole(arena, path)) orelse return null;
     return switch (try settings.parseSettings(arena, content)) {
-        .values => |v| v,
+        .ok => |o| .{ .values = o.values, .unknown = o.unknown },
         .bad_line => |n| {
             _ = fail(try std.fmt.allocPrint(arena, "{s} line {d} is not a line wsh config writes; fix or remove it (nothing was changed)", .{ path, n }));
             return null;
@@ -197,7 +201,7 @@ fn list(arena: Allocator, paths: Paths) Allocator.Error!u8 {
     var out: std.ArrayList(u8) = .empty;
     try out.print(arena, "{s:<18} {s:<10} {s:<12} {s:<9} {s}\n", .{ "NAME", "VALUE", "FROM", "DEFAULT", "DESCRIPTION" });
     for (settings.all) |s| {
-        const e = try effective(arena, s, own, hits);
+        const e = try effective(arena, s, own.values, hits);
         const from = switch (e.source) {
             .wsh_config => "wsh config",
             .config_line => |n| try std.fmt.allocPrint(arena, "line {d}", .{n}),
@@ -223,7 +227,7 @@ fn list(arena: Allocator, paths: Paths) Allocator.Error!u8 {
 fn get(arena: Allocator, paths: Paths, setting: settings.Setting) Allocator.Error!u8 {
     const own = (try readSettings(arena, paths.settings)) orelse return 1;
     const hits = try scanUserConfig(arena, paths.config);
-    const e = try effective(arena, setting, own, hits);
+    const e = try effective(arena, setting, own.values, hits);
     const source = switch (e.source) {
         .wsh_config => "(set by wsh config)",
         .config_line => |n| try std.fmt.allocPrint(arena, "(config line {d})", .{n}),
@@ -241,7 +245,7 @@ fn get(arena: Allocator, paths: Paths, setting: settings.Setting) Allocator.Erro
 
 fn setValue(arena: Allocator, paths: Paths, setting: settings.Setting, value: []const u8) Allocator.Error!u8 {
     var own = (try readSettings(arena, paths.settings)) orelse return 1;
-    own[@intFromEnum(setting.id)] = value;
+    own.values[@intFromEnum(setting.id)] = value;
     if (!try writeSettings(arena, paths.settings, own)) return 1;
     sys.writeStr(1, try std.fmt.allocPrint(arena, "{s}: {s} (in {s})\n", .{ setting.name(), value, paths.settings }));
     return 0;
@@ -250,10 +254,10 @@ fn setValue(arena: Allocator, paths: Paths, setting: settings.Setting, value: []
 fn unsetValue(arena: Allocator, paths: Paths, setting: settings.Setting) Allocator.Error!u8 {
     var own = (try readSettings(arena, paths.settings)) orelse return 1;
     const i = @intFromEnum(setting.id);
-    if (own[i] == null) {
+    if (own.values[i] == null) {
         sys.writeStr(1, try std.fmt.allocPrint(arena, "{s} is not set by wsh config\n", .{setting.name()}));
     } else {
-        own[i] = null;
+        own.values[i] = null;
         if (!try writeSettings(arena, paths.settings, own)) return 1;
         sys.writeStr(1, try std.fmt.allocPrint(arena, "{s}: removed from {s}\n", .{ setting.name(), paths.settings }));
     }
@@ -266,8 +270,8 @@ fn unsetValue(arena: Allocator, paths: Paths, setting: settings.Setting) Allocat
 
 /// Regenerates settings.wsh from `values`, through a temporary file and
 /// `rename`, refusing a file the next read would reject as too large.
-fn writeSettings(arena: Allocator, path: []const u8, values: settings.Values) Allocator.Error!bool {
-    const bytes = try settings.renderSettings(arena, values);
+fn writeSettings(arena: Allocator, path: []const u8, own: Own) Allocator.Error!bool {
+    const bytes = try settings.renderSettings(arena, own.values, own.unknown);
     if (bytes.len > settings.max_config_bytes) {
         _ = fail(try std.fmt.allocPrint(arena, "{s} would be too large (over 16 MiB); nothing was changed", .{path}));
         return false;
