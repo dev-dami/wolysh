@@ -254,6 +254,36 @@ class ConfigCommandTests(unittest.TestCase):
         self.assertIn("wsh config", r.stdout)
         self.assertEqual(self.wsh("--help").returncode, 0)
 
+    def test_settings_file_names_must_be_identifiers(self):
+        self.settings.parent.mkdir(parents=True, exist_ok=True)
+        self.settings.write_text("let 123 = 'x'\n")
+        r = self.interactive("echo ok")
+        self.assertIn("not a line wsh config writes", r.stderr)
+        self.assertEqual(r.stdout, "ok\n")
+
+    def test_invalid_known_value_in_settings_file_is_skipped_with_a_warning(self):
+        self.settings.parent.mkdir(parents=True, exist_ok=True)
+        self.settings.write_text("let color_command = 'red'\nlet history_limit = '0'\n")
+        r = self.interactive("echo \"$color_command|$history_limit\"")
+        self.assertIn("invalid value for 'history_limit'", r.stderr)
+        self.assertTrue(r.stdout.startswith("red|"), r.stdout)
+        self.assertNotEqual(r.stdout, "red|0\n")
+
+    def test_long_unknown_name_is_truncated_in_the_warning(self):
+        self.settings.parent.mkdir(parents=True, exist_ok=True)
+        self.settings.write_text("let " + "n" * 500 + " = 'x'\nlet color_command = 'red'\n")
+        r = self.interactive("echo \"$color_command\"")
+        self.assertIn("unknown setting", r.stderr)
+        self.assertIn("...'", r.stderr)
+        self.assertEqual(r.stdout, "red\n")
+
+    def test_unknown_entries_sort_with_known_ones_on_rewrite(self):
+        self.settings.parent.mkdir(parents=True, exist_ok=True)
+        self.settings.write_text("let zzz = 'x'\nlet aaa = 'y'\n")
+        self.assertEqual(self.wsh("set", "highlight", "false").returncode, 0)
+        lines = [l for l in self.settings.read_text().splitlines() if l.startswith("let ")]
+        self.assertEqual([l.split()[1] for l in lines], ["aaa", "highlight", "zzz"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -577,7 +577,8 @@ wsh config edit               # open your config in $VISUAL or $EDITOR (vi other
 `settings.wsh`, a file `wsh config` owns next to it
 (`$XDG_CONFIG_HOME/wsh/settings.wsh`, else `~/.config/wsh/settings.wsh`). Each
 change regenerates the whole file: a header comment and one
-`let NAME = '<value>'` line per setting, sorted by name. Do not hand-edit it;
+`let NAME = '<value>'` line per setting, all sorted by name (lines for names
+this wsh does not know, from a newer wsh, sort among them). Do not hand-edit it;
 change it with `wsh config`. `set` creates the file and directory when missing
 and writes through a temporary file and `rename`, so the file is never half
 written.

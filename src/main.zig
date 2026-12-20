@@ -717,7 +717,16 @@ fn loadSettings(sh: *Shell) void {
     // A name from a newer wsh skips only its own line.
     for (parsed.unknown) |u| {
         var buf: [256]u8 = undefined;
-        const msg = std.fmt.bufPrint(&buf, "wsh: config: settings.wsh sets unknown setting '{s}'; skipping it\n", .{u.name}) catch continue;
+        // A name longer than the buffer is cut with an ellipsis, not dropped.
+        const shown = if (u.name.len > 120) u.name[0..120] else u.name;
+        const dots = if (u.name.len > 120) "..." else "";
+        const msg = std.fmt.bufPrint(&buf, "wsh: config: settings.wsh sets unknown setting '{s}{s}'; skipping it\n", .{ shown, dots }) catch continue;
+        sys.writeStr(2, msg);
+    }
+    // A known name with a value `wsh config set` would refuse is skipped too.
+    for (parsed.invalid) |u| {
+        var buf: [256]u8 = undefined;
+        const msg = std.fmt.bufPrint(&buf, "wsh: config: settings.wsh sets an invalid value for '{s}'; skipping it\n", .{u.name}) catch continue;
         sys.writeStr(2, msg);
     }
     for (settings.all, parsed.values) |s, v| {
