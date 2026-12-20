@@ -152,6 +152,9 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ### Fixed
 
+- `select` with an empty list (`select x; do ...; done` with no positional
+  parameters) no longer prints the prompt: the loop does not run and exits 0,
+  as in Bash.
 - `wsh -c` (and `-i -c`) now execs its last simple external command, as
   Bash does when nothing is left to do after it: the parent sees the
   program's own exit or signal (not `128+n`), and the program's `$PPID` is

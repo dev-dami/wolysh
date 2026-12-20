@@ -330,6 +330,13 @@ class ControlFlowTests(unittest.TestCase):
         self.assertEqual(custom.stderr, b"took 0.0\n")
         self.assertEqual(custom.stdout, b"quiet\n")
 
+    def test_select_with_an_empty_list_does_not_run(self):
+        # Bash prints no menu or prompt and the loop's status is 0.
+        for script in ('select x; do echo ran; done; echo "st $?"', 'select x in; do echo ran; done; echo "st $?"'):
+            result = run_shell(script, input=b"1\n")
+            self.assertEqual(result.stdout, b"st 0\n")
+            self.assertEqual(result.stderr, b"")
+
     def test_check_accepts_new_syntax_without_running_it(self):
         with tempfile.TemporaryDirectory(prefix="wsh-control-") as temp_dir:
             marker = pathlib.Path(temp_dir) / "marker"

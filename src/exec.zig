@@ -607,6 +607,9 @@ fn runSelect(sh: *Shell, loop: ast.For) u8 {
     const substitutions = procsub.mark();
     defer procsub.release(substitutions);
     const items = expandItems(sh, loop.items) catch |err| return exprError(sh, err);
+    // An empty list means no menu and no prompt: the loop does not run, as
+    // in Bash (`select x; do ...; done` with no positional parameters).
+    if (items.len == 0) return 0;
     var scope = LoopScope.enter(sh);
     defer scope.leave(sh);
     scope.install(sh);
