@@ -414,6 +414,12 @@ const LineState = struct {
                     i += 2;
                     continue;
                 }
+                if (c == '$' and i + 1 < line.len and (line[i + 1] == '(' or line[i + 1] == '{')) {
+                    // The text inside has its own quoting. One that does not
+                    // close on this line cannot be placed, so give up.
+                    i = skipExpansion(line, i) orelse return false;
+                    continue;
+                }
                 if (c == '"') self.quote = 0;
                 i += 1;
                 continue;
@@ -501,6 +507,36 @@ const LineState = struct {
         return true;
     }
 };
+
+/// The index after the `$(...)` or `${...}` that starts at `line[start]`, whose
+/// own quotes pair up apart from the string around it, or null when it does
+/// not close on this line.
+fn skipExpansion(line: []const u8, start: usize) ?usize {
+    const open = line[start + 1];
+    const close: u8 = if (open == '(') ')' else '}';
+    var depth: usize = 1;
+    var i = start + 2;
+    while (i < line.len) : (i += 1) {
+        const c = line[i];
+        if (c == '\\') {
+            i += 1;
+        } else if (c == '\'') {
+            i = (std.mem.indexOfScalarPos(u8, line, i + 1, '\'') orelse return null);
+        } else if (c == '"') {
+            i += 1;
+            while (i < line.len and line[i] != '"') : (i += 1) {
+                if (line[i] == '\\') i += 1;
+            }
+            if (i >= line.len) return null;
+        } else if (c == open) {
+            depth += 1;
+        } else if (c == close) {
+            depth -= 1;
+            if (depth == 0) return i + 1;
+        }
+    }
+    return null;
+}
 
 fn isWordEnd(c: u8) bool {
     return switch (c) {
@@ -794,4 +830,16 @@ test "unknown entries sort together with known ones" {
     const p = (try parseSettings(a, "let zzz = 'x'\nlet aaa = 'y'\nlet highlight = 'false'\n")).ok;
     const out = try renderSettings(a, p.values, p.unknown);
     try testing.expect(std.mem.endsWith(u8, out, "let aaa = 'y'\nlet highlight = 'false'\nlet zzz = 'x'\n"));
+}
+
+test "quotes inside a substitution in a string do not end the string" {
+    // The inner quotes pair up inside `$(...)`; the outer string ends at the
+    // last quote, so the next line is top level again.
+    try testing.expectEqual(@as(usize, 2), hit("echo \"$(echo \"a\" \"b\")\"\nlet highlight = false\n", .highlight).?.line);
+    try testing.expectEqual(@as(usize, 2), hit("echo \"${x:-\"a\"}\"\nlet highlight = false\n", .highlight).?.line);
+    // A quote inside single quotes in a substitution is not a delimiter.
+    try testing.expectEqual(@as(usize, 2), hit("echo \"$(echo '\"')\"\nlet highlight = false\n", .highlight).?.line);
+    try testing.expectEqual(@as(usize, 2), hit("echo \"${x:-'\"'}\"\nlet highlight = false\n", .highlight).?.line);
+    // A substitution still open at the end of the line holds the next line.
+    try testing.expect(hit("echo \"$(echo '\"'\nlet highlight = false\n)\"\n", .highlight) == null);
 }
