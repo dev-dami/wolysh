@@ -111,6 +111,9 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 - `funcsave` and the other atomic writers create their temporary file with a
   random name, exclusively and without following symlinks, and `funcsave` no
   longer writes through a symlinked `NAME.wsh` (the link is replaced).
+- `universal` and `path add` in a script or `-c` command no longer import the
+  whole universal store (including `wsh_user_paths`) into that shell; only
+  interactive shells keep in step with the store.
 
 ## [0.7.0] - 2026-12-01
 

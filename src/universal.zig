@@ -247,6 +247,14 @@ pub fn sync(sh: *Shell) void {
     }
 }
 
+/// After a write: bring this shell's copy of the store up to date, but only
+/// when it already loaded the store (an interactive shell). A script that runs
+/// `universal` must not import every other stored variable and
+/// `wsh_user_paths` into itself.
+fn resyncIfLoaded(sh: *Shell) void {
+    if (have_stamp) sync(sh);
+}
+
 /// Before a prompt: one `statx`, and a reload only when the store changed.
 pub fn refresh(sh: *Shell) void {
     if (!have_stamp) return;
@@ -284,7 +292,7 @@ pub fn set(sh: *Shell, name: []const u8, value: []const u8, exported: ?bool, to_
     applyEntry(sh, entry, (if (old) |o| o.exported else false) or sh.getEnv(name) != null);
     remember(sh, entry) catch {};
     if (to_path and std.mem.eql(u8, name, user_paths_name)) applyUserPaths(sh, arena, old_value, value);
-    sync(sh);
+    resyncIfLoaded(sh);
 }
 
 /// Erases a stored variable and the shell's copy. False when the store has no
@@ -308,7 +316,7 @@ pub fn erase(sh: *Shell, name: []const u8, to_path: bool) StoreError!bool {
     _ = sh.unsetEnv(name);
     forget(sh, name);
     if (to_path and std.mem.eql(u8, name, user_paths_name)) applyUserPaths(sh, arena, old_value, "");
-    sync(sh);
+    resyncIfLoaded(sh);
     return found;
 }
 
