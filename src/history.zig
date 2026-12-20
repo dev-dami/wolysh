@@ -1,32 +1,39 @@
 //! Persistent, searchable command history.
 //!
-//! The history file starts with `header`. In format v3 every entry is one
-//! line, `+TIME<TAB>TAG<TAB>PREV<TAB>CWD<TAB>COMMAND`: when it was entered,
-//! the entering shell's tag (`pid.seq`, hex), a fingerprint of the command
-//! that shell ran before it, the working directory, and the command with `\`
-//! and newline escaped so multi-line commands survive a restart. When the
+//! The history file starts with `header`. In format v4 every entry is one
+//! line, `+TIME<TAB>TAG<TAB>PREV<TAB>CWD<TAB>BRANCH<TAB>COMMAND`: when it was
+//! entered, the entering shell's tag (`pid.seq`, hex), a fingerprint of the
+//! command that shell ran before it, the working directory, the git branch
+//! checked out there (empty outside a repository or on a detached HEAD, see
+//! `gitbranch.zig`), and the command with `\` and newline escaped so
+//! multi-line commands survive a restart. When the
 //! command finishes, the shell appends a status line, `=TAG<TAB>STATUS<TAB>MS`.
 //! Suggestions are ranked by frecency and context: how recently and how often
 //! a command was entered, whether it was entered in this directory or the same
-//! project, whether it followed the command this shell ran last, whether it
+//! project (and, in a project, on the branch now checked out), whether it followed the command this shell ran last, whether it
 //! succeeded, and how the user reacted to it the last time it was offered (see
-//! `suggest`, `noteAccepted` and `noteRejected`). Format v3 keeps no branch, so
-//! two checkouts of one repository are told apart by directory only.
+//! `suggest`, `noteAccepted` and `noteRejected`). Two branches of one checkout
+//! are therefore told apart, which the directory alone cannot do.
 //!
 //! Entries are appended as they are entered (`appendToFile`), so a crash or a
 //! closed terminal loses nothing and concurrent shells keep each other's
 //! entries; an entry whose status line never arrives counts as successful.
-//! Older files (v2, which is v3's command field alone, and the plain format,
-//! one raw entry per line) load unchanged and are rewritten as v3 on the
-//! first append.
+//! Older files (v3, which is v4 without the branch field, v2, which is the
+//! command field alone, and the plain format, one raw entry per line) load
+//! unchanged, their entries having no branch, and are rewritten as v4 on the
+//! first append. An older wsh appending to a v4 file does not know the header
+//! and upgrades the file as it would a plain one, which mangles it; v3 had
+//! the same effect on v2 binaries.
 
 const std = @import("std");
 const linux = std.os.linux;
 const fs = @import("fs.zig");
 const sys = @import("sys.zig");
 const state = @import("agent/state.zig");
+const gitbranch = @import("gitbranch.zig");
 
-pub const header = "#wsh-history v3";
+pub const header = "#wsh-history v4";
+const header_v3 = "#wsh-history v3";
 const header_v2 = "#wsh-history v2";
 
 pub const Error = std.mem.Allocator.Error || error{HistoryFileUnwritable};
@@ -66,6 +73,9 @@ pub const Meta = struct {
     /// The directory it was entered in, owned by the history; empty when
     /// unknown.
     cwd: []const u8 = "",
+    /// The git branch checked out in `cwd` when it was entered, owned by the
+    /// history; empty outside a repository, on a detached HEAD or when unknown.
+    branch: []const u8 = "",
     /// `fingerprint` of the command the same shell ran before it; 0 for none.
     prev: u32 = 0,
     /// This shell's sequence number for it, which tags its status line in
@@ -95,6 +105,9 @@ const weights = struct {
     /// Entered right after the command this shell ran last, in this
     /// directory: a workflow is a place and a sequence together.
     const same_prev: i32 = 500;
+    /// Entered on the branch now checked out, in this project: two branches of
+    /// one checkout are different work, which the directory cannot tell.
+    const same_branch: i32 = 300;
     /// Its latest run exited zero; more than every other factor together, with
     /// room for feedback to differ by `2 * feedback_max` between two commands,
     /// so a command that keeps failing stays below one that works.
@@ -107,7 +120,7 @@ const weights = struct {
 
 comptime {
     const others = weights.recency + weights.frequency_max + weights.same_cwd +
-        weights.same_project + weights.same_prev + weights.feedback_max;
+        weights.same_project + weights.same_prev + weights.same_branch + weights.feedback_max;
     // Feedback is signed: a success can carry -feedback_max against a failure's
     // +feedback_max, so the other factors count the clamp a second time.
     if (weights.success <= others + weights.feedback_max) @compileError("a success must outweigh every other factor");
@@ -191,6 +204,8 @@ pub const History = struct {
     /// Bumped by every change to `entries` (add, remove, clear, load), so a
     /// caller holding an index or a slice of an entry knows to drop it.
     generation: u64 = 0,
+    /// The branch checked out in the directory the shell is in.
+    branches: gitbranch.Cache = .{},
 
     pub fn deinit(self: *History, allocator: std.mem.Allocator) void {
         for (self.entries.items) |entry| allocator.free(entry);
@@ -263,6 +278,10 @@ pub const History = struct {
         };
         const m = &self.meta.items[self.meta.items.len - 1];
         m.cwd = if (cwd.len == 0) "" else try allocator.dupe(u8, cwd);
+        // A fresh look at the repository: the command that was just entered
+        // may be the one that moved HEAD's directory or made the repository.
+        const branch = if (cwd.len == 0) "" else self.branches.refresh(cwd);
+        m.branch = if (branch.len == 0) "" else allocator.dupe(u8, branch) catch "";
         m.prev = prev;
         self.last_seq +%= 1;
         if (self.last_seq == 0) self.last_seq = 1;
@@ -322,9 +341,9 @@ pub const History = struct {
     /// Gives the newest entry the metadata read from a file line. Its time is
     /// kept when the file has none.
     fn adoptMeta(self: *History, allocator: std.mem.Allocator, lines: *const Lines, index: usize) !void {
-        if (lines.format != .v3) return;
+        if (!lines.format.hasMeta()) return;
         const m = &self.meta.items[self.meta.items.len - 1];
-        const read = try parseMeta(allocator, lines.list.items[index], lines.status.items[index]);
+        const read = try parseMeta(allocator, lines.list.items[index], lines.status.items[index], lines.format);
         freeCwd(allocator, m.*);
         const keep_time = m.time;
         m.* = read;
@@ -502,6 +521,7 @@ pub const History = struct {
 
         const prefix_fp = fingerprint(prefix);
         const now = nowSeconds();
+        const branch = if (cwd.len == 0) "" else self.branches.current(cwd);
         var candidates = [_]Candidate{.{}} ** candidate_slots;
         var scanned: usize = 0;
         while (i > 0 and scanned < scan_window) {
@@ -525,7 +545,7 @@ pub const History = struct {
             } else {
                 c.count += 1;
             }
-            const points = self.contextPoints(self.meta.items[i], cwd, now);
+            const points = self.contextPoints(self.meta.items[i], cwd, branch, now);
             if (points > c.best_points) {
                 c.best_points = points;
                 c.best = i;
@@ -551,7 +571,7 @@ pub const History = struct {
 
     /// What one entry scores for its context, without the factors every copy
     /// of the same command shares.
-    fn contextPoints(self: *const History, m: Meta, cwd: []const u8, now: i64) i32 {
+    fn contextPoints(self: *const History, m: Meta, cwd: []const u8, branch: []const u8, now: i64) i32 {
         var points = recencyPoints(m.time, now);
         if (m.cwd.len != 0 and cwd.len != 0) {
             if (std.mem.eql(u8, m.cwd, cwd)) {
@@ -559,7 +579,10 @@ pub const History = struct {
                 if (self.last_fp != 0 and m.prev == self.last_fp) points += weights.same_prev;
             } else if (sameProject(m.cwd, cwd)) {
                 points += weights.same_project;
-            }
+            } else return points;
+            // Only a recorded branch counts: an entry from before v4, or from
+            // outside a repository, says nothing either way.
+            if (branch.len != 0 and std.mem.eql(u8, m.branch, branch)) points += weights.same_branch;
         }
         return points;
     }
@@ -805,6 +828,7 @@ fn parseFeedback(line: []const u8) ?Feedback {
 
 fn freeCwd(allocator: std.mem.Allocator, m: Meta) void {
     if (m.cwd.len != 0) allocator.free(m.cwd);
+    if (m.branch.len != 0) allocator.free(m.branch);
 }
 
 fn nowSeconds() i64 {
@@ -828,7 +852,7 @@ pub fn encode(allocator: std.mem.Allocator, out: *std.ArrayList(u8), entry: []co
     };
 }
 
-/// `encode` that also escapes tab, for a v3 field other than the last.
+/// `encode` that also escapes tab, for a v3 or v4 field other than the last.
 fn encodeField(allocator: std.mem.Allocator, out: *std.ArrayList(u8), field: []const u8) !void {
     for (field) |c| switch (c) {
         '\t' => try out.appendSlice(allocator, "\\t"),
@@ -863,35 +887,58 @@ fn decodeWith(allocator: std.mem.Allocator, line: []const u8, tabs: bool) ![]u8 
     return out.toOwnedSlice(allocator);
 }
 
-/// One v3 entry line, newline included.
+/// One v4 entry line, newline included.
 fn writeEntryLine(allocator: std.mem.Allocator, out: *std.ArrayList(u8), entry: []const u8, m: Meta) !void {
     try out.print(allocator, "+{d}\t", .{m.time});
     if (m.seq != 0) try out.print(allocator, "{x}.{x}", .{ sys.getpid(), m.seq });
     try out.print(allocator, "\t{x}\t", .{m.prev});
     try encodeField(allocator, out, m.cwd);
     try out.append(allocator, '\t');
+    try encodeField(allocator, out, m.branch);
+    try out.append(allocator, '\t');
     try encode(allocator, out, entry);
     try out.append(allocator, '\n');
 }
 
-/// The fields of a v3 entry line: time, tag, prev, cwd, command. A line
-/// without the `+` marker is a bare command.
-const EntryFields = struct { time: []const u8 = "", tag: []const u8 = "", prev: []const u8 = "", cwd: []const u8 = "", command: []const u8 };
+/// The fields of a v3 or v4 entry line: time, tag, prev, cwd, (v4: branch,)
+/// command. A line without the `+` marker is a bare command.
+const EntryFields = struct { time: []const u8 = "", tag: []const u8 = "", prev: []const u8 = "", cwd: []const u8 = "", branch: []const u8 = "", command: []const u8 };
 
-fn splitEntry(line: []const u8) EntryFields {
+fn splitEntry(line: []const u8, format: Format) EntryFields {
     if (line.len == 0 or line[0] != '+') return .{ .command = line };
-    var fields: [4][]const u8 = undefined;
+    var fields: [5][]const u8 = .{""} ** 5;
+    const wanted: usize = if (format == .v4) 5 else 4;
     var rest = line[1..];
-    for (&fields) |*field| {
+    for (fields[0..wanted]) |*field| {
         const tab = std.mem.indexOfScalar(u8, rest, '\t') orelse return .{ .command = line };
         field.* = rest[0..tab];
         rest = rest[tab + 1 ..];
     }
-    return .{ .time = fields[0], .tag = fields[1], .prev = fields[2], .cwd = fields[3], .command = rest };
+    return .{ .time = fields[0], .tag = fields[1], .prev = fields[2], .cwd = fields[3], .branch = fields[4], .command = rest };
 }
 
-fn parseMeta(allocator: std.mem.Allocator, line: []const u8, status_line: ?[]const u8) !Meta {
-    const fields = splitEntry(line);
+/// A v3 entry line as v4: the same fields with an empty branch after the
+/// directory. Anything that is not a full v3 entry is returned as it is.
+fn v3LineAsV4(allocator: std.mem.Allocator, out: *std.ArrayList(u8), line: []const u8) !void {
+    if (line.len != 0 and line[0] == '+') {
+        var at: usize = 0;
+        var tabs: usize = 0;
+        while (std.mem.indexOfScalarPos(u8, line, at, '\t')) |tab| {
+            tabs += 1;
+            at = tab + 1;
+            if (tabs == 4) {
+                try out.appendSlice(allocator, line[0..tab]);
+                try out.append(allocator, '\t');
+                try out.appendSlice(allocator, line[tab..]);
+                return;
+            }
+        }
+    }
+    try out.appendSlice(allocator, line);
+}
+
+fn parseMeta(allocator: std.mem.Allocator, line: []const u8, status_line: ?[]const u8, format: Format) !Meta {
+    const fields = splitEntry(line, format);
     var m = Meta{
         .time = std.fmt.parseInt(i64, fields.time, 10) catch 0,
         .prev = std.fmt.parseInt(u32, fields.prev, 16) catch 0,
@@ -904,6 +951,8 @@ fn parseMeta(allocator: std.mem.Allocator, line: []const u8, status_line: ?[]con
         m.failed = code != 0;
     }
     if (fields.cwd.len != 0) m.cwd = try decodeWith(allocator, fields.cwd, true);
+    errdefer freeCwd(allocator, m);
+    if (fields.branch.len != 0) m.branch = try decodeWith(allocator, fields.branch, true);
     return m;
 }
 
@@ -913,16 +962,26 @@ fn entryText(allocator: std.mem.Allocator, lines: *const Lines, index: usize) ![
     return switch (lines.format) {
         .plain => allocator.dupe(u8, line),
         .v2 => decode(allocator, line),
-        .v3 => decode(allocator, splitEntry(line).command),
+        .v3, .v4 => decode(allocator, splitEntry(line, lines.format).command),
     };
 }
 
-const Format = enum { plain, v2, v3 };
+const Format = enum {
+    plain,
+    v2,
+    v3,
+    v4,
+
+    /// Entries carry time, directory and so on, and status lines.
+    fn hasMeta(self: Format) bool {
+        return self == .v3 or self == .v4;
+    }
+};
 
 const Lines = struct {
     /// Slices into the file data, one per entry, still encoded unless plain.
     list: std.ArrayList([]const u8) = .empty,
-    /// v3: each entry's status line, when one was found.
+    /// v3 and v4: each entry's status line, when one was found.
     status: std.ArrayList(?[]const u8) = .empty,
     format: Format = .plain,
 
@@ -938,7 +997,8 @@ fn startsWithHeader(data: []const u8, text: []const u8) bool {
 }
 
 fn formatOf(data: []const u8) Format {
-    if (startsWithHeader(data, header)) return .v3;
+    if (startsWithHeader(data, header)) return .v4;
+    if (startsWithHeader(data, header_v3)) return .v3;
     if (startsWithHeader(data, header_v2)) return .v2;
     return .plain;
 }
@@ -946,7 +1006,7 @@ fn formatOf(data: []const u8) Format {
 fn fileLines(allocator: std.mem.Allocator, data: []const u8) !Lines {
     var lines = Lines{ .format = formatOf(data) };
     errdefer lines.deinit(allocator);
-    // v3: entry index by tag, to pair status lines with their entries.
+    // v3, v4: entry index by tag, to pair status lines with their entries.
     var tags: std.StringHashMapUnmanaged(usize) = .empty;
     defer tags.deinit(allocator);
     var it = std.mem.splitScalar(u8, data, '\n');
@@ -956,8 +1016,8 @@ fn fileLines(allocator: std.mem.Allocator, data: []const u8) !Lines {
             .plain => {},
             // Shells racing to create the file can each write a header.
             .v2 => if (std.mem.eql(u8, line, header_v2)) continue,
-            .v3 => {
-                if (std.mem.eql(u8, line, header)) continue;
+            .v3, .v4 => {
+                if (std.mem.eql(u8, line, if (lines.format == .v4) header else header_v3)) continue;
                 if (line[0] == '=') {
                     const tab = std.mem.indexOfScalar(u8, line, '\t') orelse continue;
                     const tag = line[1..tab];
@@ -970,7 +1030,7 @@ fn fileLines(allocator: std.mem.Allocator, data: []const u8) !Lines {
                     if (target) |index| lines.status.items[index] = line;
                     continue;
                 }
-                const tag = splitEntry(line).tag;
+                const tag = splitEntry(line, lines.format).tag;
                 if (tag.len != 0) try tags.put(allocator, tag, lines.list.items.len);
                 try lines.status.append(allocator, null);
             },
@@ -1010,7 +1070,7 @@ fn openHistory(z: [:0]const u8, flags: linux.O) ?i32 {
     return @intCast(rc);
 }
 
-/// Appends already formatted v3 lines with one `O_APPEND` write, upgrading
+/// Appends already formatted v4 lines with one `O_APPEND` write, upgrading
 /// an older file first so formats never mix.
 fn appendRaw(allocator: std.mem.Allocator, path: []const u8, bytes: []const u8) Error!void {
     if (bytes.len == 0) return;
@@ -1034,7 +1094,7 @@ fn appendRaw(allocator: std.mem.Allocator, path: []const u8, bytes: []const u8) 
         if (!empty) {
             const got = linux.pread(fd, &start, start.len, 0);
             if (linux.errno(got) != .SUCCESS) return error.HistoryFileUnwritable;
-            if (formatOf(start[0..got]) != .v3) {
+            if (formatOf(start[0..got]) != .v4) {
                 if (converted) return error.HistoryFileUnwritable;
                 try upgrade(allocator, path);
                 converted = true;
@@ -1061,7 +1121,7 @@ pub fn appendEntries(allocator: std.mem.Allocator, path: []const u8, entries: []
     try appendRaw(allocator, path, out.items);
 }
 
-/// Rewrites a v2 or plain file as v3. The caller holds the lock.
+/// Rewrites a v3, v2 or plain file as v4. The caller holds the lock.
 fn upgrade(allocator: std.mem.Allocator, path: []const u8) Error!void {
     const data = (readFile(allocator, path) catch return error.HistoryFileUnwritable) orelse return;
     defer allocator.free(data);
@@ -1113,15 +1173,18 @@ pub fn writeEntries(allocator: std.mem.Allocator, path: []const u8, entries: []c
 }
 
 /// Replaces the file with the entries of `lines` from `start` on, minus any
-/// marked in `dropped`, as v3. v3 lines keep their metadata and status lines.
+/// marked in `dropped`, as v4. v3 and v4 lines keep their metadata and status
+/// lines; a v3 line gains an empty branch.
 fn rewriteLines(allocator: std.mem.Allocator, path: []const u8, lines: *const Lines, start: usize, dropped: ?[]const bool) Error!void {
     var out: std.ArrayList(u8) = .empty;
     defer out.deinit(allocator);
     try out.appendSlice(allocator, header ++ "\n");
     for (start..lines.list.items.len) |index| {
         if (dropped) |marks| if (marks[index]) continue;
-        if (lines.format == .v3) {
-            try out.appendSlice(allocator, lines.list.items[index]);
+        if (lines.format.hasMeta()) {
+            if (lines.format == .v4) {
+                try out.appendSlice(allocator, lines.list.items[index]);
+            } else try v3LineAsV4(allocator, &out, lines.list.items[index]);
             try out.append(allocator, '\n');
             if (lines.status.items[index]) |status| {
                 try out.appendSlice(allocator, status);
@@ -1396,6 +1459,127 @@ test "v3 history keeps metadata and status lines across rewrites" {
     try again.load(a, path);
     try std.testing.expect(again.meta.items[2].failed);
     try std.testing.expectEqualStrings("/a\tdir", again.meta.items[2].cwd);
+}
+
+test "v4 history records the branch and round-trips it, tabs included" {
+    const a = std.testing.allocator;
+    var dir: TestDir = .{};
+    try dir.init("v4");
+    const path = try dir.file("history");
+    defer dir.deinit(&.{"history"});
+
+    var w = History{};
+    defer w.deinit(a);
+    const entry = (try w.recordEntered(a, "make test", .{}, "/w")).?.entry;
+    // The shell is not in a repository here; give the entry a branch as a
+    // repository would, with a tab to prove the field is escaped.
+    w.meta.items[0].branch = try a.dupe(u8, "feat/we\tird");
+    try w.appendToFile(a, path, entry);
+    const plain = (try w.recordEntered(a, "ls", .{}, "/w")).?.entry;
+    try w.appendToFile(a, path, plain);
+
+    const raw = (try readFile(a, path)).?;
+    defer a.free(raw);
+    try std.testing.expect(std.mem.startsWith(u8, raw, "#wsh-history v4\n"));
+    try std.testing.expect(std.mem.indexOf(u8, raw, "\t/w\tfeat/we\\tird\tmake test\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, raw, "\t/w\t\tls\n") != null);
+
+    var r = History{};
+    defer r.deinit(a);
+    try r.load(a, path);
+    try std.testing.expectEqual(@as(usize, 2), r.count());
+    try std.testing.expectEqualStrings("make test", r.get(0));
+    try std.testing.expectEqualStrings("feat/we\tird", r.meta.items[0].branch);
+    try std.testing.expectEqualStrings("", r.meta.items[1].branch);
+    try std.testing.expectEqualStrings("/w", r.meta.items[1].cwd);
+}
+
+test "a v3 file loads with no branch and becomes v4 on the first append" {
+    const a = std.testing.allocator;
+    var dir: TestDir = .{};
+    try dir.init("v3up");
+    const path = try dir.file("history");
+    defer dir.deinit(&.{"history"});
+    const path_z = try a.dupeZ(u8, path);
+    defer a.free(path_z);
+
+    try std.testing.expect(fs.writeFile(path_z, header_v3 ++ "\n+100\tab.1\t0\t/w\tmake one\n=ab.1\t3\t7\n+200\t\t0\t\tbare\\nline\nplain bare\n"));
+    var h = History{};
+    defer h.deinit(a);
+    try h.load(a, path);
+    try std.testing.expectEqual(@as(usize, 3), h.count());
+    try std.testing.expectEqualStrings("make one", h.get(0));
+    try std.testing.expectEqualStrings("/w", h.meta.items[0].cwd);
+    try std.testing.expectEqualStrings("", h.meta.items[0].branch);
+    try std.testing.expect(h.meta.items[0].failed);
+    try std.testing.expectEqualStrings("bare\nline", h.get(1));
+
+    const entry = (try h.recordEntered(a, "echo new", .{}, "/w")).?.entry;
+    try h.appendToFile(a, path, entry);
+    const raw = (try readFile(a, path)).?;
+    defer a.free(raw);
+    try std.testing.expect(std.mem.startsWith(u8, raw, "#wsh-history v4\n+100\tab.1\t0\t/w\t\tmake one\n=ab.1\t3\t7\n+200\t\t0\t\t\tbare\\nline\n"));
+    try std.testing.expect(std.mem.indexOf(u8, raw, "echo new\n") != null);
+    var again = History{};
+    defer again.deinit(a);
+    try again.load(a, path);
+    try std.testing.expectEqual(@as(usize, 4), again.count());
+    try std.testing.expect(again.meta.items[0].failed);
+    try std.testing.expectEqualStrings("make one", again.get(0));
+}
+
+test "an entry from the branch now checked out outranks a newer one from another" {
+    const a = std.testing.allocator;
+    var dir: TestDir = .{};
+    try dir.init("branch");
+    const cwd = (try fs.getCwd(a)).?;
+    defer a.free(cwd);
+    var root_buf: [512]u8 = undefined;
+    const root = try std.fmt.bufPrint(&root_buf, "{s}/{s}", .{ cwd, dir.dir });
+    var git_buf: [600]u8 = undefined;
+    const git = try std.fmt.bufPrintZ(&git_buf, "{s}/.git", .{root});
+    var head_buf: [620]u8 = undefined;
+    const head = try std.fmt.bufPrintZ(&head_buf, "{s}/.git/HEAD", .{root});
+    _ = linux.mkdirat(linux.AT.FDCWD, git.ptr, 0o700);
+    defer {
+        _ = fs.removeFile(head);
+        _ = linux.unlinkat(linux.AT.FDCWD, git.ptr, linux.AT.REMOVEDIR);
+        dir.deinit(&.{});
+    }
+
+    var h = History{};
+    defer h.deinit(a);
+    try checkout(head, "feat-b");
+    _ = try h.recordEntered(a, "make deploy-b", .{}, root);
+    try checkout(head, "feat-a");
+    _ = try h.recordEntered(a, "make deploy-a", .{}, root);
+    try std.testing.expectEqualStrings("feat-a", h.meta.items[1].branch);
+
+    // The newest entry wins on the branch it came from, and loses to the
+    // older one once the other branch is checked out.
+    try std.testing.expectEqualStrings("make deploy-a", h.get(h.suggest("make deploy", root, .context).?));
+    try checkout(head, "feat-b");
+    try std.testing.expectEqualStrings("make deploy-b", h.get(h.suggest("make deploy", root, .context).?));
+    // A branch neither entry came from favours neither: newest again.
+    try checkout(head, "feat-c");
+    try std.testing.expectEqualStrings("make deploy-a", h.get(h.suggest("make deploy", root, .context).?));
+    // Detached, there is no branch to match.
+    try checkout(head, "");
+    try std.testing.expectEqualStrings("make deploy-a", h.get(h.suggest("make deploy", root, .context).?));
+}
+
+/// Points a test repository's HEAD at `branch` (detached when empty), through
+/// a new file as git does.
+fn checkout(head: [:0]const u8, branch: []const u8) !void {
+    var buf: [128]u8 = undefined;
+    const text = if (branch.len == 0)
+        try std.fmt.bufPrint(&buf, "0123456789abcdef0123456789abcdef01234567\n", .{})
+    else
+        try std.fmt.bufPrint(&buf, "ref: refs/heads/{s}\n", .{branch});
+    var lock_buf: [640]u8 = undefined;
+    const lock = try std.fmt.bufPrintZ(&lock_buf, "{s}.lock", .{head});
+    if (!fs.writeFile(lock, text)) return error.WriteFailed;
+    if (linux.errno(linux.renameat(linux.AT.FDCWD, lock.ptr, linux.AT.FDCWD, head.ptr)) != .SUCCESS) return error.WriteFailed;
 }
 
 /// A scratch directory for a file test, removed with its files.

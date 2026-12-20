@@ -9,6 +9,12 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ### Added
 
+- History records the git branch. Format v4 adds a branch field to each
+  entry (read from `HEAD`, no git process, empty outside a repository or when
+  detached), and suggestions entered on the branch now checked out outrank
+  those from another branch of the same project. v3, v2 and plain files load
+  unchanged and are rewritten as v4 on the first save. An older wsh appending
+  to a v4 file mangles it, as a v2 binary did to a v3 file.
 - Confidence-aware completion while typing. `let autocomplete = "auto"` (the
   new default) shows only the inline suggestion when one candidate
   dominates, a compact list of up to `autocomplete_rows` rows (new, default
