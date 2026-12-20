@@ -4,7 +4,9 @@
 //! The settings come from `settings.zig`. Values are read from the config
 //! file's top-level `let NAME = value` lines only; the file is never run, so
 //! a value set inside an `if`, a function or a sourced file is not seen and
-//! the output says so. `set` and `unset` rewrite the file through a temporary
+//! the output says so. `set` and `unset` change only the exact `let NAME = literal` line they own
+//! (anything else, such as a shared line or one inside a block, is left alone:
+//! `set` appends and `unset` refuses) and rewrite the file through a temporary
 //! file and `rename`, keeping a symlinked config pointing where it did.
 
 const std = @import("std");
@@ -131,7 +133,7 @@ pub fn configPath(arena: Allocator, envp: Envp) Allocator.Error!?[]const u8 {
 /// it with one line.
 fn readConfig(arena: Allocator, path: []const u8) Allocator.Error!?[]const u8 {
     const z = try arena.dupeZ(u8, path);
-    return fs.readFileChecked(arena, z, 16 << 20) catch |err| switch (err) {
+    return fs.readFileChecked(arena, z, settings.max_config_bytes) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.Unreadable => {
             _ = fail(try std.fmt.allocPrint(arena, "cannot read {s}; left untouched", .{path}));
@@ -152,7 +154,7 @@ fn list(arena: Allocator, path: []const u8) Allocator.Error!u8 {
     for (settings.all) |s| {
         var value: []const u8 = "default";
         var mark: []const u8 = "";
-        if (settings.find(content, s.name())) |found| {
+        if (try settings.find(arena, content, s.name())) |found| {
             value = if (found.literal) found.text else found.raw;
             if (!found.literal) {
                 mark = "*";
@@ -174,7 +176,7 @@ fn list(arena: Allocator, path: []const u8) Allocator.Error!u8 {
 fn get(arena: Allocator, path: []const u8, setting: settings.Setting) Allocator.Error!u8 {
     const content = (try readConfig(arena, path)) orelse return 1;
     var text: []const u8 = setting.default;
-    if (settings.find(content, setting.name())) |found| {
+    if (try settings.find(arena, content, setting.name())) |found| {
         text = if (found.literal) try settings.unescape(arena, found) else found.raw;
         if (!found.literal) sys.writeStr(2, "wsh: config: " ++ computed_note ++ "\n");
     }
@@ -187,6 +189,9 @@ fn setValue(arena: Allocator, path: []const u8, setting: settings.Setting, value
     const content = (try readConfig(arena, path)) orelse return 1;
     const line = try settings.formatLine(arena, setting, value);
     const updated = try settings.set(arena, content, setting.name(), line);
+    if (updated.len > settings.max_config_bytes) {
+        return fail(try std.fmt.allocPrint(arena, "{s} would be too large (over 16 MiB) after this change; left untouched", .{path}));
+    }
     if (!try writeConfig(arena, path, updated)) return fail("cannot write the configuration file");
     sys.writeStr(1, try std.fmt.allocPrint(arena, "{s}: {s} (in {s})\n", .{ setting.name(), value, path }));
     return 0;
@@ -194,9 +199,17 @@ fn setValue(arena: Allocator, path: []const u8, setting: settings.Setting, value
 
 fn unsetValue(arena: Allocator, path: []const u8, setting: settings.Setting) Allocator.Error!u8 {
     const content = (try readConfig(arena, path)) orelse return 1;
-    const updated = try settings.unset(arena, content, setting.name()) orelse {
-        sys.writeStr(1, try std.fmt.allocPrint(arena, "{s} is not set in {s}\n", .{ setting.name(), path }));
-        return 0;
+    const updated = switch (try settings.unset(arena, content, setting.name())) {
+        .removed => |text| text,
+        .absent => {
+            sys.writeStr(1, try std.fmt.allocPrint(arena, "{s} is not set in {s}\n", .{ setting.name(), path }));
+            return 0;
+        },
+        .blocked => |line| return fail(try std.fmt.allocPrint(
+            arena,
+            "{s} is set on line {d} of {s} by a statement that is more than the assignment; edit it by hand (`wsh config edit`). Nothing was changed",
+            .{ setting.name(), line, path },
+        )),
     };
     if (!try writeConfig(arena, path, updated)) return fail("cannot write the configuration file");
     sys.writeStr(1, try std.fmt.allocPrint(arena, "{s}: back to the default, {s}\n", .{ setting.name(), setting.default }));

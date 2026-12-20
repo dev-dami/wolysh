@@ -23,6 +23,7 @@ const recover = @import("interactive/recover.zig");
 const agent = @import("agent/cli.zig");
 const update = @import("update.zig");
 const config_cmd = @import("config_cmd.zig");
+const settings = @import("settings.zig");
 
 const Shell = shellmod.Shell;
 
@@ -661,7 +662,16 @@ fn loadConfig(sh: *Shell) void {
     if (sh.config_path.len == 0) return;
     const z = sh.gpa.dupeZ(u8, sh.config_path) catch return;
     defer sh.gpa.free(z);
-    const data = (fs.readFileAlloc(sh.gpa, z, 16 << 20) catch return) orelse return;
+    // A config that is over the limit or cannot be read in full is skipped:
+    // running a truncated prefix could leave half a setting in force.
+    const data = fs.readFileChecked(sh.gpa, z, settings.max_config_bytes) catch |err| {
+        switch (err) {
+            error.OutOfMemory => {},
+            error.TooLarge => sys.writeStr(2, "wsh: config: file is too large (over 16 MiB); not running it\n"),
+            error.Unreadable => sys.writeStr(2, "wsh: config: cannot read the file in full; not running it\n"),
+        }
+        return;
+    };
     defer sh.gpa.free(data);
     _ = exec.runSource(sh, data);
     sh.last_status = 0;

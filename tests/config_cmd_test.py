@@ -154,6 +154,84 @@ class ConfigCommandTests(unittest.TestCase):
         self.assertIn("too large", r.stderr)
         self.assertEqual(self.config.read_text(), big)
 
+    # B2: only the exact assignment line is ever edited.
+
+    def write_config(self, text):
+        self.config.parent.mkdir(parents=True, exist_ok=True)
+        self.config.write_text(text)
+
+    def test_set_never_touches_a_shared_line(self):
+        text = "let highlight = true; let history_limit = 100\nalias x = y\n"
+        self.write_config(text)
+        self.assertEqual(self.wsh("set", "highlight", "false").returncode, 0)
+        self.assertEqual(self.config.read_text(), text + "\n# set by wsh config\nlet highlight = false\n")
+        self.assertEqual(self.wsh("get", "highlight").stdout, "false\n")
+
+    def test_unset_refuses_a_shared_line_and_names_it(self):
+        text = "alias x = y\nlet highlight = true; let history_limit = 100\n"
+        self.write_config(text)
+        r = self.wsh("unset", "highlight")
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("line 2", r.stderr)
+        self.assertEqual(self.config.read_text(), text)
+
+    def test_set_and_unset_leave_a_multiline_string_alone(self):
+        text = "let note = 'first\nlet highlight = true\nlast'\nalias x = y\n"
+        self.write_config(text)
+        self.assertEqual(self.wsh("set", "highlight", "false").returncode, 0)
+        out = self.config.read_text()
+        self.assertTrue(out.startswith(text), out)
+        self.assertTrue(out.endswith("# set by wsh config\nlet highlight = false\n"), out)
+        self.write_config(text)
+        r = self.wsh("unset", "highlight")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.config.read_text(), text)
+
+    def test_set_and_unset_leave_a_heredoc_alone(self):
+        text = "cat <<EOF\nlet highlight = true\nEOF\nalias x = y\n"
+        self.write_config(text)
+        self.assertEqual(self.wsh("set", "highlight", "false").returncode, 0)
+        out = self.config.read_text()
+        self.assertTrue(out.startswith(text), out)
+        self.assertTrue(out.endswith("let highlight = false\n"), out)
+        self.write_config(text)
+        self.assertEqual(self.wsh("unset", "highlight").returncode, 0)
+        self.assertEqual(self.config.read_text(), text)
+
+    def test_set_and_unset_leave_an_unindented_function_body_alone(self):
+        text = "fn f() {\nlet highlight = true\n}\nalias x = y\n"
+        self.write_config(text)
+        self.assertEqual(self.wsh("set", "highlight", "false").returncode, 0)
+        out = self.config.read_text()
+        self.assertTrue(out.startswith(text), out)
+        self.assertTrue(out.endswith("let highlight = false\n"), out)
+        self.write_config(text)
+        r = self.wsh("unset", "highlight")
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("line 2", r.stderr)
+        self.assertEqual(self.config.read_text(), text)
+
+    def test_set_and_unset_edit_a_plain_line_and_keep_the_rest(self):
+        text = "alias x = y\nlet highlight = true  # on\nlet history_limit = 100\n"
+        self.write_config(text)
+        self.assertEqual(self.wsh("set", "highlight", "false").returncode, 0)
+        self.assertEqual(self.config.read_text(), "alias x = y\nlet highlight = false\nlet history_limit = 100\n")
+        self.assertEqual(self.wsh("unset", "highlight").returncode, 0)
+        self.assertEqual(self.config.read_text(), "alias x = y\nlet history_limit = 100\n")
+
+    # S6: never write what the next read would refuse.
+
+    def test_set_refuses_an_update_that_would_pass_the_read_limit(self):
+        head = "alias keep = ls\n"
+        pad = "#" * ((16 << 20) - len(head) - 5 - 1) + "\n"
+        text = head + pad
+        self.assertEqual(len(text), (16 << 20) - 5)
+        self.write_config(text)
+        r = self.wsh("set", "git_prompt", "false")
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("too large", r.stderr)
+        self.assertEqual(self.config.read_text(), text)
+
     def test_help_lists_the_subcommand(self):
         r = subprocess.run([str(SHELL), "--help"], capture_output=True, text=True, timeout=20)
         self.assertIn("wsh config", r.stdout)

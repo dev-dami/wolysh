@@ -585,7 +585,19 @@ single-quoted (a `'` inside becomes `' + "'" + '`), so the config never runs
 those when the prompt is drawn. If the file exists but cannot be read in
 full (a permission error, or over 16 MiB), `set` and `unset` exit with
 status 1 and leave it untouched. The universal-variable store is guarded the
-same way (over 8 MiB).
+same way (over 8 MiB). A change that would make the file larger than that
+limit is refused too, so what `wsh config` writes can always be read back, and
+a startup config over 16 MiB (or not readable in full) prints a warning and is
+not run, instead of running a truncated prefix.
+
+`set` and `unset` change only a line that is, by itself, one top-level
+`let NAME = <literal>` statement (plus an optional `# comment`). Whether a line
+is top level is decided with the shell's lexer, not the column, so a `let`
+inside a multi-line string, a heredoc, a function or a block is never edited.
+When the last assignment is a shared line (`let a = 1; let b = 2`) or is
+nested, `set` leaves it as it is and appends a new line under the marker (the
+last assignment wins when the config loads), and `unset` exits with status 1
+naming the line, so you can edit it by hand.
 
 Values are read from top-level `let NAME = value` lines only; the file is not
 run. A value set inside an `if`, a function or a sourced file, or one computed
