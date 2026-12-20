@@ -83,10 +83,20 @@ class Session:
     def clear(self):
         self.buf = b""
 
-    def drain(self, duration=0.4):
-        """Reads whatever the shell has written for a short while."""
-        deadline = time.time() + duration
-        while time.time() < deadline:
+    def drain(self, duration=0.4, first=3.0):
+        """Reads what the shell writes in reply to the last key. A busy
+        machine can delay wsh's reply by far more than a fixed `duration`, so
+        the wait is held open until the first byte arrives (bounded by
+        `first`, for keys that print nothing) and then until the output has
+        been quiet for `duration`."""
+        start = last = time.time()
+        got = False
+        while True:
+            now = time.time()
+            if got and now - last >= duration:
+                return
+            if not got and now - start >= first:
+                return
             r, _, _ = select.select([self.fd], [], [], 0.05)
             if not r:
                 continue
@@ -98,6 +108,18 @@ class Session:
                 return
             self.buf += chunk
             self.stream += chunk
+            got = True
+            last = time.time()
+
+    def drain_until(self, ready, timeout=TIMEOUT):
+        """Drains until `ready()` holds (a check on the buffer or the replayed
+        screen), so a reply that lands late is still seen, and returns it."""
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            self.drain(0.25, first=0.5)
+            if ready():
+                return True
+        return ready()
 
     def wait_for_job_terminal(self, timeout=TIMEOUT):
         """Waits until a job rather than the shell owns the terminal, so a
@@ -202,7 +224,7 @@ def main():
     # 3. autosuggestion from history
     s.clear()
     s.send("echo interact")
-    s.drain()
+    s.drain_until(lambda: b"interactive-works" in strip_ansi(s.buf))
     plain = strip_ansi(s.buf)
     check("inline autosuggestion shown", b"interactive-works" in plain, repr(plain[-200:]))
 
@@ -216,12 +238,14 @@ def main():
     s.clear()
     s.send("echo rank-here\r")
     s.read_until(b"rank-here\r\n")
-    s.send(f"cd /tmp\recho rank-there\rcd {ROOT}\r")
-    s.read_until(b"rank-there\r\n")
+    s.send(f"cd /tmp\recho rank-there\rcd {ROOT}\recho zz-back\r")
+    # The last command's output means the `cd` back has run: the lines are
+    # taken in order, and a prompt seen earlier belongs to the wrong directory.
+    s.read_until(b"zz-back\r\n")
     s.drain()
     s.clear()
     s.send("echo rank-")
-    s.drain()
+    s.drain_until(lambda: (s.screen_lines() or [""])[-1].endswith("echo rank-here"))
     plain = strip_ansi(s.buf)
     shown = s.screen_lines()
     check("suggestion prefers the current directory", shown[-1].endswith("echo rank-here"), repr(shown[-3:]))
@@ -297,7 +321,7 @@ def main():
     # 4. tab completion of a command name
     s.clear()
     s.send("ech\t")
-    s.drain()
+    s.drain_until(lambda: b"echo " in strip_ansi(s.buf))
     plain = strip_ansi(s.buf)
     check("tab completes 'ech' to 'echo '", b"echo " in plain, repr(plain[-200:]))
     s.send(b"\x15")  # Ctrl-U to clear the line
@@ -305,7 +329,7 @@ def main():
 
     # 5. typo completion and safe command-not-found suggestions
     s.send("gti\t")
-    s.drain()
+    s.drain_until(lambda: b"git " in strip_ansi(s.buf))
     plain = strip_ansi(s.buf)
     check("tab corrects a transposed command name", b"git " in plain, repr(plain[-200:]))
     s.send(b"\x15")
@@ -320,7 +344,7 @@ def main():
     s.clear()
     s.read_until(b"\xe2\x9d\xaf")
     s.send("gt")
-    s.drain()
+    s.drain_until(lambda: any("gt  => git" in r for r in s.screen_lines()))
     plain = strip_ansi(s.buf)
     # Read the replayed screen: with a wrapped prompt the frame-diff redraw
     # writes the hint in pieces, so the raw bytes need not contain it whole.
@@ -347,7 +371,7 @@ def main():
     # 7. file completion
     s.clear()
     s.send("cat src/lex\t")
-    s.drain()
+    s.drain_until(lambda: b"src/lexer.zig" in strip_ansi(s.buf))
     plain = strip_ansi(s.buf)
     check("tab completes a path", b"src/lexer.zig" in plain, repr(plain[-300:]))
     s.send(b"\x15")
@@ -355,7 +379,7 @@ def main():
 
     s.clear()
     s.send("cat readme\t")
-    s.drain()
+    s.drain_until(lambda: (s.screen_lines() or [""])[-1].endswith("cat README.md"))
     plain = strip_ansi(s.buf)
     shown = s.screen_lines()
     check("tab completes paths case-insensitively", shown[-1].endswith("cat README.md"), repr(shown[-3:]))
@@ -365,7 +389,7 @@ def main():
     # 8. history via Up arrow
     s.clear()
     s.send(b"\x1b[A")
-    s.drain()
+    s.drain_until(lambda: any(w in strip_ansi(s.buf) for w in (b"lh", b"echo interact", b"cat src/lex")))
     plain = strip_ansi(s.buf)
     check("up arrow recalls history", b"lh" in plain or b"echo interact" in plain or b"cat src/lex" in plain, repr(plain[-200:]))
     s.send(b"\x15")
@@ -376,7 +400,7 @@ def main():
     s.send("this should not run")
     s.drain(0.2)
     s.send(b"\x03")
-    s.drain()
+    s.drain_until(lambda: b"^C" in strip_ansi(s.buf))
     plain = strip_ansi(s.buf)
     check("ctrl-c cancels the line", b"^C" in plain, repr(plain[-200:]))
     s.clear()
@@ -446,7 +470,14 @@ def main():
     check("subshell waits for terminal input", switched and still_running, repr(initial[-200:]))
     s.send("subshell-terminal-input\r")
     echoed = s.read_until_count(b"subshell-terminal-input", 2)
-    check("subshell cat reads and echoes terminal input", echoed, repr(strip_ansi(s.buf[-300:])))
+    flags = ""
+    if not echoed:
+        # An unexplained miss: record the terminal modes the job saw.
+        import termios
+        attrs = termios.tcgetattr(s.fd)
+        flags = " ICRNL=%s ICANON=%s ECHO=%s" % (
+            bool(attrs[0] & termios.ICRNL), bool(attrs[3] & termios.ICANON), bool(attrs[3] & termios.ECHO))
+    check("subshell cat reads and echoes terminal input", echoed, repr(strip_ansi(s.buf[-300:])) + flags)
     s.clear()
     s.send(b"\x04")
     finished = s.read_until(b"SUBSHELL_DONE")
