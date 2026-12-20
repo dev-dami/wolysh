@@ -14,7 +14,7 @@ pub const Entry = struct {
     kind: Kind,
 };
 
-fn kindFromMode(mode: u16) Kind {
+pub fn kindFromMode(mode: u16) Kind {
     return switch (mode & linux.S.IFMT) {
         linux.S.IFDIR => .dir,
         linux.S.IFREG => .file,

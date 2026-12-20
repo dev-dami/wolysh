@@ -171,13 +171,21 @@ const Lock = struct {
             _ = fail("cannot create the configuration directory");
             return null;
         };
-        const rc = linux.openat(linux.AT.FDCWD, lock_path.ptr, .{ .ACCMODE = .RDWR, .CREAT = true, .CLOEXEC = true }, 0o600);
+        // NOFOLLOW: a planted symlink must not make us lock (or create) some
+        // other file, and only a regular file can be a lock.
+        const rc = linux.openat(linux.AT.FDCWD, lock_path.ptr, .{ .ACCMODE = .RDWR, .CREAT = true, .CLOEXEC = true, .NOFOLLOW = true, .NONBLOCK = true }, 0o600);
         const open_err = linux.errno(rc);
         if (open_err != .SUCCESS) {
             _ = fail(try std.fmt.allocPrint(arena, "cannot open the lock file {s} ({s})", .{ lock_path, @tagName(open_err) }));
             return null;
         }
         const fd: i32 = @intCast(rc);
+        var st: linux.Statx = undefined;
+        if (linux.errno(linux.statx(fd, "", linux.AT.EMPTY_PATH, .{ .TYPE = true, .MODE = true }, &st)) != .SUCCESS or fs.kindFromMode(st.mode) != .file) {
+            sys.closeFd(fd);
+            _ = fail(try std.fmt.allocPrint(arena, "{s} is not a regular file; nothing was changed", .{lock_path}));
+            return null;
+        }
         var n: u32 = 0;
         while (n < tries) : (n += 1) {
             const err = linux.errno(linux.flock(fd, std.posix.LOCK.EX | std.posix.LOCK.NB));
@@ -202,14 +210,33 @@ const Lock = struct {
 };
 
 /// What settings.wsh holds: the values `wsh config` knows and the well-formed
-/// lines for names it does not, which a rewrite carries through.
+/// lines a rewrite carries through unchanged: names it does not know, and
+/// known names whose value it rejects (hand-edited).
 const Own = struct { values: settings.Values, unknown: []const settings.Unknown };
+
+/// Drops the carried-through lines for `name`, which a set or unset of that
+/// name replaces or removes. True when there were any.
+fn dropCarried(own: *Own, name: []const u8) bool {
+    const kept: []settings.Unknown = @constCast(own.unknown);
+    var n: usize = 0;
+    for (own.unknown) |u| {
+        if (std.mem.eql(u8, u.name, name)) continue;
+        kept[n] = u;
+        n += 1;
+    }
+    const dropped = n != own.unknown.len;
+    own.unknown = kept[0..n];
+    return dropped;
+}
 
 /// The values in settings.wsh, or null after saying why they cannot be used.
 fn readSettings(arena: Allocator, path: []const u8) Allocator.Error!?Own {
     const content = (try readWhole(arena, path)) orelse return null;
     return switch (try settings.parseSettings(arena, content)) {
-        .ok => |o| .{ .values = o.values, .unknown = o.unknown },
+        .ok => |o| .{
+            .values = o.values,
+            .unknown = if (o.invalid.len == 0) o.unknown else try std.mem.concat(arena, settings.Unknown, &.{ o.unknown, o.invalid }),
+        },
         .bad_line => |n| {
             _ = fail(try std.fmt.allocPrint(arena, "{s} line {d} is not a line wsh config writes; fix or remove it (nothing was changed)", .{ path, n }));
             return null;
@@ -297,26 +324,36 @@ fn get(arena: Allocator, paths: Paths, setting: settings.Setting) Allocator.Erro
 }
 
 fn setValue(arena: Allocator, paths: Paths, setting: settings.Setting, value: []const u8) Allocator.Error!u8 {
-    const lock = (try Lock.acquire(arena, paths.settings)) orelse return 1;
-    defer lock.release();
-    var own = (try readSettings(arena, paths.settings)) orelse return 1;
-    own.values[@intFromEnum(setting.id)] = value;
-    if (!try writeSettings(arena, paths.settings, own)) return 1;
+    {
+        const lock = (try Lock.acquire(arena, paths.settings)) orelse return 1;
+        defer lock.release();
+        var own = (try readSettings(arena, paths.settings)) orelse return 1;
+        _ = dropCarried(&own, setting.name());
+        own.values[@intFromEnum(setting.id)] = value;
+        if (!try writeSettings(arena, paths.settings, own)) return 1;
+    }
     sys.writeStr(1, try std.fmt.allocPrint(arena, "{s}: {s} (in {s})\n", .{ setting.name(), value, paths.settings }));
     return 0;
 }
 
 fn unsetValue(arena: Allocator, paths: Paths, setting: settings.Setting) Allocator.Error!u8 {
-    const lock = (try Lock.acquire(arena, paths.settings)) orelse return 1;
-    defer lock.release();
-    var own = (try readSettings(arena, paths.settings)) orelse return 1;
     const i = @intFromEnum(setting.id);
-    if (own.values[i] == null) {
-        sys.writeStr(1, try std.fmt.allocPrint(arena, "{s} is not set by wsh config\n", .{setting.name()}));
-    } else {
-        own.values[i] = null;
-        if (!try writeSettings(arena, paths.settings, own)) return 1;
+    var removed = false;
+    {
+        const lock = (try Lock.acquire(arena, paths.settings)) orelse return 1;
+        defer lock.release();
+        var own = (try readSettings(arena, paths.settings)) orelse return 1;
+        const dropped = dropCarried(&own, setting.name());
+        if (own.values[i] != null or dropped) {
+            own.values[i] = null;
+            if (!try writeSettings(arena, paths.settings, own)) return 1;
+            removed = true;
+        }
+    }
+    if (removed) {
         sys.writeStr(1, try std.fmt.allocPrint(arena, "{s}: removed from {s}\n", .{ setting.name(), paths.settings }));
+    } else {
+        sys.writeStr(1, try std.fmt.allocPrint(arena, "{s} is not set by wsh config\n", .{setting.name()}));
     }
     const hits = try scanUserConfig(arena, paths.config);
     if (hits[i]) |found| {

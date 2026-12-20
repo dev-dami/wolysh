@@ -374,6 +374,33 @@ class ConfigCommandTests(unittest.TestCase):
         self.assertTrue(r.stdout.startswith("red|"), r.stdout)
         self.assertNotEqual(r.stdout, "red|0\n")
 
+    def test_an_invalid_known_entry_survives_a_rewrite_unless_that_name_is_changed(self):
+        self.settings.parent.mkdir(parents=True, exist_ok=True)
+        self.settings.write_text("let history_limit = '0'\n")
+        self.assertEqual(self.wsh("set", "highlight", "false").returncode, 0)
+        self.assertIn("let history_limit = '0'\n", self.settings.read_text())
+        self.assertIn("let highlight = 'false'\n", self.settings.read_text())
+        self.assertEqual(self.wsh("unset", "highlight").returncode, 0)
+        self.assertIn("let history_limit = '0'\n", self.settings.read_text())
+        self.assertEqual(self.wsh("set", "history_limit", "50").returncode, 0)
+        self.assertEqual(self.settings.read_text().count("history_limit"), 1)
+        self.assertIn("let history_limit = '50'\n", self.settings.read_text())
+        self.settings.write_text("let history_limit = '0'\nlet highlight = 'false'\n")
+        r = self.wsh("unset", "history_limit")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn("history_limit", self.settings.read_text())
+        self.assertIn("let highlight = 'false'\n", self.settings.read_text())
+
+    def test_a_symlinked_lock_file_makes_set_fail_without_writing(self):
+        self.settings.parent.mkdir(parents=True, exist_ok=True)
+        target = self.home / "elsewhere"
+        target.write_text("keep")
+        os.symlink(target, self.settings.parent / "settings.wsh.lock")
+        r = self.wsh("set", "highlight", "false")
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertFalse(self.settings.exists())
+        self.assertEqual(target.read_text(), "keep")
+
     def test_long_unknown_name_is_truncated_in_the_warning(self):
         self.settings.parent.mkdir(parents=True, exist_ok=True)
         self.settings.write_text("let " + "n" * 500 + " = 'x'\nlet color_command = 'red'\n")
