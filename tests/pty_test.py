@@ -10,6 +10,9 @@ import sys
 import tempfile
 import time
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from editor_render_test import Screen  # noqa: E402
+
 # Defaults to the ReleaseFast build; override with WSH=/path/to/wsh.
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SHELL = os.path.abspath(os.environ.get("WSH", os.path.join(ROOT, "zig-out/bin/wsh")))
@@ -36,6 +39,17 @@ class Session:
             os.execve(SHELL, ["wsh"], env)
             os._exit(127)
         self.buf = b""
+        # Everything wsh wrote, never cleared, for `screen_lines`.
+        self.stream = b""
+
+    def screen_lines(self):
+        """What the terminal shows, without blank rows. The editor redraws
+        only the cells that changed, so a line is never written in one piece
+        and checks on a typed line must read the replayed screen, not bytes."""
+        screen = Screen(80, 24)
+        screen.feed(self.stream)
+        rows = ["".join(row).rstrip() for row in screen.grid]
+        return [row for row in rows if row]
 
     def read_until(self, needle, timeout=TIMEOUT, regex=False):
         return self.read_until_count(needle, 1, timeout, regex)
@@ -57,6 +71,7 @@ class Session:
                 if not chunk:
                     return False
                 self.buf += chunk
+                self.stream += chunk
         return matched()
 
     def send(self, data):
@@ -79,6 +94,7 @@ class Session:
             if not chunk:
                 return
             self.buf += chunk
+            self.stream += chunk
 
     def wait_for_job_terminal(self, timeout=TIMEOUT):
         """Waits until a job rather than the shell owns the terminal, so a
@@ -203,7 +219,8 @@ def main():
     s.send("echo rank-")
     s.drain()
     plain = strip_ansi(s.buf)
-    check("suggestion prefers the current directory", plain.rstrip().endswith(b"echo rank-here"), repr(plain[-200:]))
+    shown = s.screen_lines()
+    check("suggestion prefers the current directory", shown[-1].endswith("echo rank-here"), repr(shown[-3:]))
     s.send(b"\x15")
     s.drain(0.2)
     with open(os.path.join(s.data_home.name, "data", "wsh", "history"), "rb") as history_file:
@@ -231,11 +248,11 @@ def main():
     s.clear()
     s.send("echo pick-")
     s.drain(1.0)
-    plain = strip_ansi(s.buf)
+    shown = s.screen_lines()
     check(
         "a repeated command outranks a newer one-off",
-        plain.rstrip().endswith(b"echo pick-one"),
-        repr(plain[-200:]),
+        shown[-1].endswith("echo pick-one"),
+        repr(shown[-3:]),
     )
     s.send(b"\x1b[C")  # Right takes the suggestion
     s.drain(0.3)
@@ -309,7 +326,8 @@ def main():
     s.send("cat readme\t")
     s.drain()
     plain = strip_ansi(s.buf)
-    check("tab completes paths case-insensitively", b"cat README.md" in plain, repr(plain[-300:]))
+    shown = s.screen_lines()
+    check("tab completes paths case-insensitively", shown[-1].endswith("cat README.md"), repr(shown[-3:]))
     s.send(b"\x15")
     s.drain(0.2)
 
