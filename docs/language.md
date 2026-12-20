@@ -673,6 +673,11 @@ in step with the store: `universal` and `path add` in a script or `-c` command
 change that shell and the store but do not import the rest of it (including
 `wsh_user_paths`).
 
+Changes are made under a lock beside the store. When another shell holds it,
+`universal` and `path add` wait up to 8 seconds for it to be released, then
+fail with `the store is locked by another shell` and change nothing. Ctrl-C
+ends the wait at once with status 130; traps and timers run as usual.
+
 The store is `$XDG_CONFIG_HOME/wsh/universal` or `~/.config/wsh/universal`,
 mode 0600, replaced atomically on every change. It is text with one variable
 per line, `FLAG<TAB>NAME<TAB>VALUE`: FLAG is `x` for an exported variable and

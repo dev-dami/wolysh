@@ -227,9 +227,11 @@ const Lock = struct {
             _ = fail(try std.fmt.allocPrint(arena, "{s} is not a regular file; nothing was changed", .{lock_path}));
             return null;
         }
-        switch (timed_lock.lockExclusive(fd, wait_ms)) {
+        // `wsh config` runs as its own process with the default SIGINT
+        // action, so Ctrl-C ends it without help from the wait.
+        switch (timed_lock.lockExclusive(fd, wait_ms, null)) {
             .acquired => return .{ .fd = fd },
-            .timeout => {},
+            .timeout, .interrupted => {},
             .failed => |err| {
                 sys.closeFd(fd);
                 _ = fail(try std.fmt.allocPrint(arena, "cannot lock {s} ({s}); nothing was changed", .{ lock_path, @tagName(err) }));

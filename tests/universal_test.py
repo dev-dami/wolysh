@@ -374,6 +374,86 @@ class ConcurrentWrites(UniversalCase):
         self.assertIn(str(d), self.store.read_text())
 
 
+class LockWaitSignals(UniversalCase):
+    """The wait for another shell's store lock leaves the user's signals
+    alone: a timer inherited across exec, a SIGALRM sent meanwhile and Ctrl-C
+    all behave as they would with the lock free."""
+
+    def hold_lock(self):
+        import fcntl
+        self.store.parent.mkdir(parents=True, exist_ok=True)
+        lock = open(str(self.store) + ".lock", "w")
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        return lock
+
+    def run_with_timer(self, script, timer_s, release_after):
+        """Runs `script` in a shell that inherits a pending ITIMER_REAL from
+        the process that exec'd it, with the lock held for `release_after`
+        seconds (None: for the whole run)."""
+        import fcntl
+        import signal
+        import time
+        lock = self.hold_lock()
+        try:
+            p = subprocess.Popen([str(SHELL), "--no-config", "-c", script], env=self.env(),
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                                 preexec_fn=lambda: signal.setitimer(signal.ITIMER_REAL, timer_s))
+            if release_after is not None:
+                time.sleep(release_after)
+                fcntl.flock(lock, fcntl.LOCK_UN)
+            out, err = p.communicate(timeout=20)
+        finally:
+            lock.close()
+        return p.returncode, out, err
+
+    def test_an_inherited_timer_reaches_the_users_trap_every_time(self):
+        misses = []
+        for n in range(20):
+            rc, out, err = self.run_with_timer('trap "echo ALRM" ALRM; universal X=5; echo rc=$?', 0.4, 0.8)
+            if (rc, out) != (0, "ALRM\nrc=0\n"):
+                misses.append((n, rc, out, err))
+        self.assertEqual(misses, [])
+
+    def test_an_inherited_timer_still_kills_a_shell_without_a_trap(self):
+        import signal
+        for _ in range(5):
+            rc, out, _ = self.run_with_timer("universal X=5; echo rc=$?", 0.4, None)
+            self.assertEqual((rc, out), (-signal.SIGALRM, ""))
+
+    def test_a_sigalrm_sent_during_the_wait_runs_the_trap(self):
+        rc, out, err = self.run_with_timer(
+            'trap "echo GOT_ALRM" ALRM; (sleep 0.3; kill -ALRM $$) & universal X=7; echo rc=$?; wait', 0, 1.0)
+        self.assertEqual((rc, out), (0, "GOT_ALRM\nrc=0\n"), err)
+        self.assertIn("\tX\t", self.store.read_text())
+
+    def test_ctrl_c_ends_the_wait_at_once(self):
+        import time
+        session = Session(self.home, extra_env={"PATH": BASE_PATH})
+        lock = self.hold_lock()
+        try:
+            self.assertIsNotNone(session.wait_prompt())
+            start = len(session.buf)
+            session.send("universal X=9; echo after=$?\r")
+            running = session.read_until(b"\x1b]133;C", start)
+            self.assertIsNotNone(running)
+            time.sleep(0.5)
+            sent = time.monotonic()
+            session.send("\x03")
+            self.assertIsNotNone(session.wait_prompt(running, timeout=12))
+            self.assertLess(time.monotonic() - sent, 2)
+            # Ctrl-C stops the whole command line, as it does for any
+            # interrupted builtin: the `echo` never runs, and no error.
+            output = session.buf[running:]
+            self.assertNotIn(b"after=", output)
+            self.assertNotIn(b"locked", output)
+            self.assertNotIn("\tX\t", self.store.read_text() if self.store.exists() else "")
+            lock.close()
+            self.assertEqual(session.run("universal X=10; echo $X"), (0, b"10\n"))
+        finally:
+            lock.close()
+            session.close()
+
+
 class StoreRobustness(UniversalCase):
     """Round-4 review: session-only path changes never touch storage, lock
     failures name their cause, and a store is never written past its limit."""

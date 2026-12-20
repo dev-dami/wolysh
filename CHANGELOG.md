@@ -134,6 +134,14 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
   so typing no longer flickers. A partial redraw keeps the colour that was
   active at the cut. Wrapped, multi-line, menu and resized frames still
   repaint in full.
+- `universal`, `path add` and `wsh config set` wait up to 8 seconds (was 2)
+  for another shell's store lock, and the wait sleeps until the lock is
+  released instead of polling, so a shell writing in a burst cannot starve
+  the others. The wait leaves the shell's signals alone: a `trap ... ALRM`,
+  a timer inherited across `exec` and Ctrl-C behave as with no other shell
+  holding the lock, and Ctrl-C ends the wait at once (status 130, nothing
+  changed). Accepting a suggestion waits at most a few milliseconds for the
+  history directory lock, so it never slows typing.
 
 ### Fixed
 

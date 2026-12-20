@@ -25,6 +25,7 @@ const fs = @import("fs.zig");
 const state = @import("agent/state.zig");
 const history = @import("history.zig");
 const timed_lock = @import("timed_lock.zig");
+const strict = @import("strict.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -298,7 +299,7 @@ pub fn refresh(sh: *Shell) void {
     sync(sh);
 }
 
-pub const StoreError = error{ ReadonlyVariable, CannotWrite, StoreUnreadable, StoreBusy, LockUnavailable, StoreTooLarge };
+pub const StoreError = error{ ReadonlyVariable, CannotWrite, StoreUnreadable, StoreBusy, LockUnavailable, StoreTooLarge, Interrupted };
 
 fn readFailure(err: ReadError) StoreError {
     return switch (err) {
@@ -361,7 +362,7 @@ pub fn lockFailure(arena: Allocator) []const u8 {
 /// or read-only error, `ENOLCK`) is not contention: it fails at once with
 /// `LockUnavailable`, and `lockFailure` says why. With no store location
 /// there is nothing to protect, and the lock is a no-op.
-pub fn acquire(sh: *const Shell, arena: Allocator) error{ StoreBusy, LockUnavailable }!Lock {
+pub fn acquire(sh: *const Shell, arena: Allocator) error{ StoreBusy, LockUnavailable, Interrupted }!Lock {
     if (lock_depth > 0) {
         lock_depth += 1;
         return .{};
@@ -373,7 +374,8 @@ pub fn acquire(sh: *const Shell, arena: Allocator) error{ StoreBusy, LockUnavail
     const open_err = linux.errno(rc);
     if (open_err != .SUCCESS) return lockFailed("open the lock file", open_err);
     const fd: i32 = @intCast(rc);
-    switch (timed_lock.lockExclusive(fd, lock_wait_ms)) {
+    // Ctrl-C ends the wait at once, as it interrupts any other builtin.
+    switch (timed_lock.lockExclusive(fd, lock_wait_ms, strict.interruptRequested)) {
         .acquired => {
             lock_fd = fd;
             lock_depth = 1;
@@ -382,6 +384,10 @@ pub fn acquire(sh: *const Shell, arena: Allocator) error{ StoreBusy, LockUnavail
         .timeout => {
             sys.closeFd(fd);
             return error.StoreBusy;
+        },
+        .interrupted => {
+            sys.closeFd(fd);
+            return error.Interrupted;
         },
         .failed => |err| {
             sys.closeFd(fd);
