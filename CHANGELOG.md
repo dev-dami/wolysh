@@ -158,6 +158,11 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
   the shell's parent. The shell keeps the fork when an `EXIT`, `ERR` or
   signal trap is set, the command has a redirection, or it is not the last
   top-level command (a pipeline, `&&` chain after a list, or a script file).
+- `set -b` (`set -o notify`) reports a finished background job at once, as
+  Bash does: at an idle prompt (the prompt and the typed line are redrawn
+  under the notice) and while a foreground command waits. A `trap ... CHLD`
+  still runs once per child, and children reaped before the trap was set no
+  longer count toward its first runs.
 - A background job killed by a signal is reported as Bash reports it. A
   shell without a terminal prints `NAME: line N: 4242 Killed  cmd` at the
   next line it reads (or at the end of the text), for `jobs`, `wait` and

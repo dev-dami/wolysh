@@ -766,9 +766,14 @@ keyboard macros are not supported.
   after `shopt -s expand_aliases`, as in Bash.
 - Most `shopt` names that only affect interactive Bash (`cdspell`,
   `histverify`, the `compat*` levels, ...) are accepted and remembered but
-  change nothing. `set -o` options `verbose`, `keyword`, `monitor`, `notify`,
+  change nothing. `set -o` options `verbose`, `keyword`, `monitor`,
   `onecmd`, `posix`, `privileged`, `functrace`, `nolog` and `hashall` are
   accepted the same way.
+- `set -b` (`set -o notify`) reports a finished background job at once, also
+  while the editor waits for a key and while a foreground command runs. wsh
+  prints the notice on its own line and redraws the prompt and the typed line
+  below it; Bash prints it inline, over the line being edited. This is a
+  deliberate difference.
 - In scripts `which` is the external program, as under Bash; at the prompt it
   is a builtin that also names aliases, functions and builtins.
 
