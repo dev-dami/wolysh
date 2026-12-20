@@ -104,6 +104,14 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
   so typing no longer flickers. Wrapped, multi-line, menu and resized frames
   still repaint in full.
 
+### Fixed
+
+- `fg` on a stopped `parallel` job often returned 147 at once and left the
+  job stopped. Each worker, which has no job control, treated the Ctrl-Z of
+  its own child as a job stop and sent `SIGSTOP` to the whole group, so the
+  scheduler was stopped again after `SIGCONT`. Without job control a stopped
+  child is now just waited on, as Bash does.
+
 ## [0.7.0] - 2026-12-01
 
 ### Added

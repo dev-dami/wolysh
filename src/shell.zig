@@ -1408,23 +1408,38 @@ pub const Shell = struct {
     /// first. Pids are zeroed as they are reaped, so a stopped job can be
     /// resumed without losing track of the survivors.
     pub fn waitForeground(self: *Shell, job: *jobs.Job) WaitOutcome {
-        return self.waitForegroundStages(job, null);
+        return self.waitJob(job, null, true);
     }
 
     /// `waitForeground` that also records each process's status, in pipeline
     /// order, for PIPESTATUS and `set -o pipefail`.
+    ///
+    /// Without job control (a script, a subshell, a `parallel` worker) Bash
+    /// does not ask for stop reports on a foreground command: a child stopped
+    /// by the terminal's Ctrl-Z is simply waited on, because the whole group
+    /// stops with it. Reporting it would make this process SIGSTOP the shared
+    /// group on top of the job-control shell's own stop, and the job would be
+    /// stopped again right after `fg`'s SIGCONT.
     pub fn waitForegroundStages(self: *Shell, job: *jobs.Job, statuses: ?[]u8) WaitOutcome {
+        return self.waitJob(job, statuses, self.job_control);
+    }
+
+    /// Shared by `waitForeground`, which `wait` and `fg` use and which always
+    /// reports a stopped child (`wait %1` returns 128+SIGSTOP as in Bash), and
+    /// `waitForegroundStages`.
+    fn waitJob(self: *Shell, job: *jobs.Job, statuses: ?[]u8, untraced: bool) WaitOutcome {
         self.giveTerminal(job.pgid);
 
         var last_status: u8 = job.status;
         var last_signal: ?u32 = job.signal;
         var stopped_signal: ?u32 = null;
+        const wait_flags: u32 = if (untraced) linux.W.UNTRACED else 0;
 
         while (true) {
             var reaped_any = false;
             for (job.pids, 0..) |pid, idx| {
                 if (pid == 0) continue;
-                const st = proc.waitPid(pid, linux.W.UNTRACED) orelse continue;
+                const st = proc.waitPid(pid, wait_flags) orelse continue;
                 reaped_any = true;
                 switch (st.kind) {
                     .exited, .signaled => {
