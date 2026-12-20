@@ -76,6 +76,8 @@ pub fn universal(ctx: Ctx) u8 {
             }
             _ = store.erase(ctx.sh, name, true) catch |err| {
                 status = storeFailure(ctx, name, err);
+                // Ctrl-C ends the command: the remaining names are left alone.
+                if (err == error.Interrupted) return status;
             };
         }
         return status;
