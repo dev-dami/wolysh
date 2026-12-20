@@ -232,7 +232,7 @@ fn findRoot(arena: Allocator, cwd: []const u8) Allocator.Error!?[]const u8 {
 
 fn readMarker(arena: Allocator, list: *std.ArrayList(Watched), dir: []const u8, name: []const u8) Allocator.Error!?[]const u8 {
     const path = try joinPath(arena, dir, name);
-    const text = (fs.readFileAlloc(arena, path, marker_max) catch null) orelse return null;
+    const text = (fs.readRegularAlloc(arena, path, marker_max) catch null) orelse return null;
     try watch(arena, list, path);
     return text;
 }
@@ -258,7 +258,7 @@ fn findGit(arena: Allocator, list: *std.ArrayList(Watched), cwd: []const u8) All
         switch (fs.kind(dot_git) orelse .unknown) {
             .dir => return .{ .root = dir, .branch = try readHead(arena, list, dot_git) },
             .file => {
-                const text = (fs.readFileAlloc(arena, dot_git, 4096) catch null) orelse return .{ .root = dir };
+                const text = (fs.readRegularAlloc(arena, dot_git, 4096) catch null) orelse return .{ .root = dir };
                 try watch(arena, list, dot_git);
                 const line = std.mem.trim(u8, text, " \t\r\n");
                 const prefix = "gitdir:";
@@ -278,7 +278,7 @@ fn findGit(arena: Allocator, list: *std.ArrayList(Watched), cwd: []const u8) All
 
 fn readHead(arena: Allocator, list: *std.ArrayList(Watched), git_dir: []const u8) Allocator.Error!?[]const u8 {
     const head = try std.fmt.allocPrint(arena, "{s}/HEAD", .{git_dir});
-    const text = (fs.readFileAlloc(arena, try arena.dupeZ(u8, head), 4096) catch null) orelse return null;
+    const text = (fs.readRegularAlloc(arena, try arena.dupeZ(u8, head), 4096) catch null) orelse return null;
     try watch(arena, list, try arena.dupeZ(u8, head));
     const line = std.mem.trim(u8, text, " \t\r\n");
     if (line.len == 0) return null;
@@ -454,7 +454,7 @@ pub fn zigSteps(sh: *Shell) Allocator.Error![]const Named {
     if (!sh.config.workspace_exec) {
         // Read build.zig as text: `zig build -l` would run project code.
         const path = try joinPath(arena, project.root, "build.zig");
-        const text = (fs.readFileAlloc(arena, path, marker_max) catch null) orelse return &.{};
+        const text = (fs.readRegularAlloc(arena, path, marker_max) catch null) orelse return &.{};
         const found = try scanBuildSteps(arena, text);
         const keep = cache_arena.?.allocator();
         const copy = try keep.alloc(Named, found.len);
