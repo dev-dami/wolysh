@@ -58,7 +58,11 @@ pub const Project = struct {
     bins: []const Named = &.{},
     /// `zig build -l`, once something asked for it.
     steps: []const Named = &.{},
+    /// Set once a lookup succeeded; a failed one stays retryable.
     steps_loaded: bool = false,
+    /// After a lookup that stalled, none is started before this time (ms on
+    /// the monotonic clock), so a hung `zig` costs one wait, not one per Tab.
+    steps_retry_at: i64 = 0,
     /// Which mode `steps` came from: the text scan or `zig build -l`.
     steps_exec: bool = false,
     /// The compose file's services.
@@ -137,20 +141,11 @@ const marker_max = 1 << 20;
 
 fn detect(arena: Allocator, cwd: []const u8, list: *std.ArrayList(Watched)) Allocator.Error!Project {
     var project: Project = .{ .root = cwd, .found = true };
-    const root = (try findRoot(arena, cwd)) orelse blk: {
+    const root = (try findRoot(arena, list, cwd)) orelse blk: {
         project.found = false;
         break :blk cwd;
     };
     project.root = root;
-
-    if (std.mem.eql(u8, root, cwd)) {
-        // Nothing marks the root: the venv and the repository can still be
-        // in it, so only the directory itself is watched.
-        try watchDir(arena, list, root);
-    } else {
-        try watchDir(arena, list, cwd);
-        try watchDir(arena, list, root);
-    }
 
     if (try readMarker(arena, list, root, "package.json")) |text| {
         const package = try parsePackageJson(arena, text);
@@ -219,10 +214,13 @@ fn watchDir(arena: Allocator, list: *std.ArrayList(Watched), dir: []const u8) Al
     if (fs.mtime(z)) |mtime| try list.append(arena, .{ .path = z, .mtime = mtime });
 }
 
-/// The nearest directory at or above `cwd` with a marker.
-fn findRoot(arena: Allocator, cwd: []const u8) Allocator.Error!?[]const u8 {
+/// The nearest directory at or above `cwd` with a marker. Every directory it
+/// looks in is watched, so a marker created in one of them later is seen: a
+/// directory nearer than the chosen root, or any ancestor when none was found.
+fn findRoot(arena: Allocator, list: *std.ArrayList(Watched), cwd: []const u8) Allocator.Error!?[]const u8 {
     var dir = cwd;
     while (true) {
+        try watchDir(arena, list, dir);
         for (marker_names) |name| {
             if (fs.exists(try joinPath(arena, dir, name))) return dir;
         }
@@ -285,6 +283,9 @@ fn readHead(arena: Allocator, list: *std.ArrayList(Watched), git_dir: []const u8
     const prefix = "ref:";
     if (std.mem.startsWith(u8, line, prefix)) {
         const ref = std.mem.trim(u8, line[prefix.len..], " \t");
+        // Only the `refs/heads/` prefix goes: `feature/login` is one name.
+        const heads = "refs/heads/";
+        if (std.mem.startsWith(u8, ref, heads) and ref.len > heads.len) return try arena.dupe(u8, ref[heads.len..]);
         const cut = std.mem.lastIndexOfScalar(u8, ref, '/') orelse 0;
         return try arena.dupe(u8, if (cut + 1 < ref.len) ref[cut + 1 ..] else ref);
     }
@@ -444,9 +445,9 @@ pub fn zigSteps(sh: *Shell) Allocator.Error![]const Named {
     // Keyed by the mode too: toggling `workspace_exec` must not keep the
     // other mode's answer.
     if (project.steps_loaded and project.steps_exec == sh.config.workspace_exec) return project.steps;
-    project.steps_loaded = true;
     project.steps_exec = sh.config.workspace_exec;
     project.steps = &.{};
+    if (nowMs() < project.steps_retry_at) return &.{};
 
     var arena_state = std.heap.ArenaAllocator.init(sh.gpa);
     defer arena_state.deinit();
@@ -455,6 +456,7 @@ pub fn zigSteps(sh: *Shell) Allocator.Error![]const Named {
         // Read build.zig as text: `zig build -l` would run project code.
         const path = try joinPath(arena, project.root, "build.zig");
         const text = (fs.readRegularAlloc(arena, path, marker_max) catch null) orelse return &.{};
+        project.steps_loaded = true;
         const found = try scanBuildSteps(arena, text);
         const keep = cache_arena.?.allocator();
         const copy = try keep.alloc(Named, found.len);
@@ -462,8 +464,15 @@ pub fn zigSteps(sh: *Shell) Allocator.Error![]const Named {
         project.steps = copy;
         return project.steps;
     }
+    const started = nowMs();
     const listing = runList(sh, arena, &.{ "zig", "build", "-l" }, steps_timeout_ms) catch null;
-    const text = listing orelse return &.{};
+    const text = listing orelse {
+        // A missing `zig` fails at once and is tried again next call; a run
+        // that hung is left alone for a while.
+        if (nowMs() - started >= 1000) project.steps_retry_at = nowMs() + steps_retry_backoff_ms;
+        return &.{};
+    };
+    project.steps_loaded = true;
     project.steps = try parseZigSteps(cache_arena.?.allocator(), text);
     return project.steps;
 }
@@ -471,6 +480,8 @@ pub fn zigSteps(sh: *Shell) Allocator.Error![]const Named {
 /// Steps `zig build -l` may take: it compiles `build.zig` on a cold cache,
 /// and completion must not hang on a build script that does not finish.
 const steps_timeout_ms = 10_000;
+/// How long a stalled `zig build -l` is left alone before the next try.
+const steps_retry_backoff_ms = 30_000;
 const steps_output_max = 1 << 18;
 
 fn nowMs() i64 {
@@ -1410,6 +1421,75 @@ test "the steps follow workspace_exec on every call" {
     try testing.expectEqual(@as(usize, 0), (try zigSteps(&sh)).len);
     sh.config.workspace_exec = false;
     try testing.expectEqual(@as(usize, 1), (try zigSteps(&sh)).len);
+
+    removeTree(arena, root);
+}
+
+test "a marker that appears between the directory and the root is noticed" {
+    var state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    const root = try scratch(arena, "between");
+    try makeDirs(arena, try std.fmt.allocPrint(arena, "{s}/.git", .{root}));
+    const middle = try std.fmt.allocPrint(arena, "{s}/src", .{root});
+    const deep = try std.fmt.allocPrint(arena, "{s}/deep", .{middle});
+    try makeDirs(arena, deep);
+    try setMtime(arena, middle, 1_000_000_000);
+    var sh = try shellAt(deep);
+    defer sh.deinit();
+    defer reset();
+
+    try testing.expectEqualStrings(root, (try current(&sh)).root);
+    // `src` now holds the nearest marker. Neither the working directory nor
+    // the old root changed, so only a watch on `src` can see it.
+    try fixture(arena, middle, "Cargo.toml", "[package]\nname = \"mid\"\n");
+    try setMtime(arena, middle, 1_000_000_100);
+    try testing.expectEqualStrings(middle, (try current(&sh)).root);
+
+    removeTree(arena, root);
+}
+
+test "a branch name keeps its slashes" {
+    var state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    const root = try scratch(arena, "branch");
+    try fixture(arena, root, ".git/HEAD", "ref: refs/heads/feature/login\n");
+    var sh = try shellAt(root);
+    defer sh.deinit();
+    defer reset();
+
+    try testing.expectEqualStrings("feature/login", (try current(&sh)).branch.?);
+
+    removeTree(arena, root);
+}
+
+test "a failed step listing is tried again on the next call" {
+    var state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    const root = try scratch(arena, "retry");
+    try fixture(arena, root, "build.zig", "pub fn build(b: *std.Build) void { _ = b; }\n");
+    var sh = try shellAt(root);
+    defer sh.deinit();
+    defer reset();
+    sh.config.workspace_exec = true;
+
+    // No `zig` yet: nothing to list.
+    try sh.setEnv("PATH", "/nonexistent");
+    try testing.expectEqual(@as(usize, 0), (try zigSteps(&sh)).len);
+
+    // Once it exists the next call finds it, without touching build.zig.
+    // The directory sits outside the project, so nothing watched changes.
+    const bin = try scratch(arena, "retrybin");
+    defer removeTree(arena, bin);
+    try fixture(arena, bin, "zig", "#!/bin/sh\necho '  sparkle   Make it shine'\n");
+    const zig_path = try std.fmt.allocPrintSentinel(arena, "{s}/zig", .{bin}, 0);
+    try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.fchmodat(linux.AT.FDCWD, zig_path.ptr, 0o755)));
+    try sh.setEnv("PATH", bin);
+    const steps = try zigSteps(&sh);
+    try testing.expectEqual(@as(usize, 1), steps.len);
+    try testing.expectEqualStrings("sparkle", steps[0].name);
 
     removeTree(arena, root);
 }
