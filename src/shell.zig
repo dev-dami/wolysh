@@ -54,6 +54,9 @@ pub const Config = struct {
     /// the way out, as `source .venv/bin/activate` would
     /// (`let python_venv = true` turns it on).
     python_venv: bool = false,
+    /// Allow completion to run project code (`zig build -l`)
+    /// (`let workspace_exec = true` turns it on).
+    workspace_exec: bool = false,
     git_prompt: bool = true,
     /// Print up to two dim lines naming the next step after an interactive
     /// command fails (`let recovery_hints = false` turns it off).
@@ -1529,6 +1532,7 @@ pub const Shell = struct {
             .node_switch => self.config.node_switch = v.truthy(),
             .recovery_hints => self.config.recovery_hints = v.truthy(),
             .python_venv => self.config.python_venv = v.truthy(),
+            .workspace_exec => self.config.workspace_exec = v.truthy(),
             .history_limit => {
                 if (v.asInt()) |n| {
                     if (n > 0) {

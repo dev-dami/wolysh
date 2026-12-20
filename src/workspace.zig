@@ -431,8 +431,9 @@ fn removeAddedEntry(sh: *Shell, arena: Allocator) !void {
 
 // --- completion's questions -------------------------------------------------
 
-/// The project's `zig build` steps, running `zig build -l` the first time and
-/// keeping the answer until `build.zig` changes.
+/// The project's `zig build` steps, read from `build.zig` as text (it is never
+/// run) unless `workspace_exec` allows `zig build -l`, and kept until
+/// `build.zig` changes.
 pub fn zigSteps(sh: *Shell) Allocator.Error![]const Named {
     if (!(try current(sh)).kinds.contains(.zig)) return &.{};
     const project = &cached.?;
@@ -442,6 +443,17 @@ pub fn zigSteps(sh: *Shell) Allocator.Error![]const Named {
     var arena_state = std.heap.ArenaAllocator.init(sh.gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
+    if (!sh.config.workspace_exec) {
+        // Read build.zig as text: `zig build -l` would run project code.
+        const path = try joinPath(arena, project.root, "build.zig");
+        const text = (fs.readFileAlloc(arena, path, marker_max) catch null) orelse return &.{};
+        const found = try scanBuildSteps(arena, text);
+        const keep = cache_arena.?.allocator();
+        const copy = try keep.alloc(Named, found.len);
+        for (found, copy) |f, *d| d.* = .{ .name = try keep.dupe(u8, f.name), .description = try keep.dupe(u8, f.description) };
+        project.steps = copy;
+        return project.steps;
+    }
     const listing = runList(sh, arena, &.{ "zig", "build", "-l" }, steps_timeout_ms) catch null;
     const text = listing orelse return &.{};
     project.steps = try parseZigSteps(cache_arena.?.allocator(), text);
@@ -728,6 +740,74 @@ pub fn parseZigSteps(arena: Allocator, text: []const u8) Allocator.Error![]const
             rest = try std.fmt.allocPrint(arena, "default: {s}", .{tail});
         }
         try out.append(arena, .{ .name = name, .description = rest });
+    }
+    return out.items;
+}
+
+/// Reads the steps a `build.zig` declares with `b.step("name", "description")`
+/// without running it: completion must not execute project code.
+pub fn scanBuildSteps(arena: Allocator, text: []const u8) Allocator.Error![]const Named {
+    var out: std.ArrayList(Named) = .empty;
+    const needle = ".step(";
+    var i: usize = 0;
+    while (i < text.len) {
+        const c = text[i];
+        if (c == '/' and i + 1 < text.len and text[i + 1] == '/') {
+            i = std.mem.indexOfScalarPos(u8, text, i, '\n') orelse text.len;
+        } else if (c == '\\' and i + 1 < text.len and text[i + 1] == '\\') {
+            // A multiline string line: its text is data.
+            i = std.mem.indexOfScalarPos(u8, text, i, '\n') orelse text.len;
+        } else if (c == '"') {
+            i = (stringEnd(text, i) orelse text.len);
+        } else if (std.mem.startsWith(u8, text[i..], needle)) {
+            i += needle.len;
+            var at = skipSpace(text, i);
+            const name = (try stringLiteral(arena, text, &at)) orelse continue;
+            at = skipSpace(text, at);
+            if (at >= text.len or text[at] != ',') continue;
+            at = skipSpace(text, at + 1);
+            const description = (try stringLiteral(arena, text, &at)) orelse "";
+            if (name.len == 0) continue;
+            try out.append(arena, .{ .name = name, .description = description });
+            i = at;
+        } else i += 1;
+    }
+    return out.items;
+}
+
+/// Index just past the string literal that opens at `start`, or null if
+/// unterminated.
+fn stringEnd(text: []const u8, start: usize) ?usize {
+    var i = start + 1;
+    while (i < text.len) : (i += 1) {
+        switch (text[i]) {
+            '\\' => i += 1,
+            '"' => return i + 1,
+            '\n' => return null,
+            else => {},
+        }
+    }
+    return null;
+}
+
+fn skipSpace(text: []const u8, from: usize) usize {
+    var i = from;
+    while (i < text.len and std.mem.indexOfScalar(u8, " \t\r\n", text[i]) != null) i += 1;
+    return i;
+}
+
+/// Reads a `"..."` literal at `at.*`, undoing `\\"` and `\\\\`, and moves `at`
+/// past it. Null when no literal starts there.
+fn stringLiteral(arena: Allocator, text: []const u8, at: *usize) Allocator.Error!?[]const u8 {
+    if (at.* >= text.len or text[at.*] != '"') return null;
+    const end = stringEnd(text, at.*) orelse return null;
+    const body = text[at.* + 1 .. end - 1];
+    at.* = end;
+    var out: std.ArrayList(u8) = .empty;
+    var k: usize = 0;
+    while (k < body.len) : (k += 1) {
+        if (body[k] == '\\' and k + 1 < body.len) k += 1;
+        try out.append(arena, body[k]);
     }
     return out.items;
 }
@@ -1260,4 +1340,32 @@ test "turning python_venv off inside the project undoes the activation" {
     try testing.expect(sh.getEnv("VIRTUAL_ENV") == null);
 
     removeTree(arena, root);
+}
+
+test "build.zig steps are scanned without running it" {
+    var state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    const steps = try scanBuildSteps(arena,
+        \\const std = @import("std");
+        \\pub fn build(b: *std.Build) void {
+        \\    // b.step("commented", "no");
+        \\    const t = b.step("test", "Run unit tests");
+        \\    const x = b.step(
+        \\        "check",
+        \\        "Format \"and\" test",
+        \\    );
+        \\    const s = "b.step(\"inside\", \"string\")";
+        \\    _ = b.step("bare", name_var);
+        \\    _ = t; _ = x; _ = s;
+        \\}
+        \\
+    );
+    try testing.expectEqual(@as(usize, 3), steps.len);
+    try testing.expectEqualStrings("test", steps[0].name);
+    try testing.expectEqualStrings("Run unit tests", steps[0].description);
+    try testing.expectEqualStrings("check", steps[1].name);
+    try testing.expectEqualStrings("Format \"and\" test", steps[1].description);
+    try testing.expectEqualStrings("bare", steps[2].name);
+    try testing.expectEqualStrings("", steps[2].description);
 }
