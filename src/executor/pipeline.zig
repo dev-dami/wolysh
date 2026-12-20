@@ -652,7 +652,10 @@ fn waitStages(
     statuses: []u8,
 ) u8 {
     const interrupted_before = strict.interruptPending();
-    const launched = proc.launch(arena, stages, .{ .new_group = sh.job_control }) catch |err| {
+    const launched = proc.launch(arena, stages, .{
+        .new_group = sh.job_control,
+        .terminal_fd = if (sh.job_control) sh.tty_fd else -1,
+    }) catch |err| {
         const status = expression_error(sh, err);
         @memset(statuses, status);
         return status;

@@ -68,6 +68,12 @@ pub const LaunchOptions = struct {
     /// command substitution does not, and staying in the shell's group means
     /// it still receives terminal signals.
     new_group: bool = true,
+    /// Terminal to hand to the job's group from the child itself, for a
+    /// foreground job under job control. As Bash does, the child takes the
+    /// terminal before it runs, so a Ctrl-Z typed as soon as the child has
+    /// printed something reaches the job and not a shell that has not yet
+    /// called `tcsetpgrp` in the parent.
+    terminal_fd: i32 = -1,
 };
 
 pub const Launched = struct {
@@ -414,9 +420,16 @@ pub fn waitAny(flags: u32) ?ChildEvent {
 
 /// `group` is the process group to join: 0 makes this child the leader of a
 /// new one, null keeps the shell's.
-fn childRun(stage: Stage, fd_in: i32, fd_out: i32, pipes: []const [2]i32, group: ?i32) noreturn {
+fn childRun(stage: Stage, fd_in: i32, fd_out: i32, pipes: []const [2]i32, group: ?i32, terminal_fd: i32) noreturn {
     // Both parent and child call setpgid so neither has to win the race.
-    if (group) |pgid| _ = linux.setpgid(0, pgid);
+    if (group) |pgid| {
+        _ = linux.setpgid(0, pgid);
+        if (terminal_fd >= 0) {
+            // A background group may not call tcsetpgrp without ignoring TTOU.
+            setHandler(.TTOU, linux.SIG.IGN);
+            sys.tcsetpgrp(terminal_fd, @intCast(linux.getpgid(0)));
+        }
+    }
     resetSignals();
 
     const sources = [3]i32{ fd_in, fd_out, stage.stdio.err };
@@ -549,7 +562,7 @@ pub fn launch(arena: std.mem.Allocator, stages: []const Stage, options: LaunchOp
             return error.ForkFailed;
         }
         const pid: i32 = @intCast(rc);
-        if (pid == 0) childRun(stage, fd_in, fd_out, pipes.items, if (options.new_group) pgid else null);
+        if (pid == 0) childRun(stage, fd_in, fd_out, pipes.items, if (options.new_group) pgid else null, options.terminal_fd);
 
         pids[idx] = pid;
         if (options.new_group) {
