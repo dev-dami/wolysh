@@ -420,6 +420,18 @@ class WorkspaceTests(unittest.TestCase):
         session.read_for(1.5)
         return session, log
 
+    def awaited_pids(self, log, args, timeout=10.0):
+        """The pids that ran `args`, once at least one has been logged. The
+        shell starts the fake zig some time after Tab, and on a busy machine
+        a fixed read window can end before the first call is written."""
+        end = time.time() + timeout
+        while time.time() < end:
+            pids = self.logged_pids(log, args)
+            if pids:
+                return pids
+            time.sleep(0.05)
+        return self.logged_pids(log, args)
+
     def logged_pids(self, log, args):
         lines = log.read_text().splitlines() if log.exists() else []
         return [int(line.split()[0]) for line in lines if line.split(" ", 1)[1:] == [args]]
@@ -431,35 +443,35 @@ class WorkspaceTests(unittest.TestCase):
         self.assertLess(latency, 1.0, "Tab waited for zig build -l")
         first = session.read_for(0.3)
         self.assertNotIn("glowstep", first)
-        self.assertEqual(1, len(self.logged_pids(log, "build -l")))
+        self.assertEqual(1, len(self.awaited_pids(log, "build -l")))
         # The listing finishes meanwhile; a later Tab shows its steps.
         session.write(b"\x03")
         session.read_for(2.5)
         session.write(b"\n")
         session.read_for(0.5)
         session.write(b"zig build \t")
-        self.assertIn("glowstep", session.read_for(1.5))
+        self.assertIn("glowstep", session.read_for(10.0, until="glowstep"))
         # Run once, and nothing of it is left: no child, no zombie.
-        self.assertEqual(1, len(self.logged_pids(log, "build -l")))
+        self.assertEqual(1, len(self.awaited_pids(log, "build -l")))
         self.assertEqual([], session.children())
 
     def test_tab_after_zig_build_dash_never_holds_tab(self):
         session, log = self.slow_zig_session("sleep 2")
         latency = session.tab_latency(b"zig build --gl\t")
         self.assertLess(latency, 1.0, "Tab waited for zig build --help")
-        self.assertEqual(1, len(self.logged_pids(log, "build --help")))
+        self.assertEqual(1, len(self.awaited_pids(log, "build --help")))
         session.write(b"\x03")
         session.read_for(2.5)
         session.write(b"zig build --gl\t")
-        self.assertIn("glowflag", session.read_for(1.5))
-        self.assertEqual(1, len(self.logged_pids(log, "build --help")))
+        self.assertIn("glowflag", session.read_for(10.0, until="glowflag"))
+        self.assertEqual(1, len(self.awaited_pids(log, "build --help")))
         self.assertEqual([], session.children())
 
     def test_a_zig_build_list_that_never_ends_is_killed_at_the_limit(self):
         session, log = self.slow_zig_session("exec sleep 30", {"WSH_STEPS_LIMIT_MS": "500"})
         session.write(b"zig build \t")
         session.read_for(1.0)
-        (pid,) = self.logged_pids(log, "build -l")
+        (pid,) = self.awaited_pids(log, "build -l")
         # The next prompt collects it past its limit.
         session.write(b"\x03\n")
         session.read_for(0.5)
@@ -472,7 +484,7 @@ class WorkspaceTests(unittest.TestCase):
         session.read_for(0.5)
         session.write(b"\x03")
         session.read_for(0.3)
-        (pid,) = self.logged_pids(log, "build -l")
+        (pid,) = self.awaited_pids(log, "build -l")
         self.assertEqual([], session.children())
         started = time.time()
         session.write(b"wait; wait -n; echo waited-$?; jobs; echo jobs-$!-done\n")
@@ -490,7 +502,7 @@ class WorkspaceTests(unittest.TestCase):
         session, log = self.slow_zig_session("exec sleep 30", {"WSH_STEPS_LIMIT_MS": "60000"})
         session.write(b"zig build \t")
         session.read_for(0.5)
-        (pid,) = self.logged_pids(log, "build -l")
+        (pid,) = self.awaited_pids(log, "build -l")
         self.assertTrue(pid_alive(pid))
         # SIGKILL: no exit handler runs, but the supervisor sees the shell's
         # end of its pipe close and kills the group, long before the limit.
@@ -504,7 +516,7 @@ class WorkspaceTests(unittest.TestCase):
         )
         session.write(b"zig build \t")
         session.read_for(0.5)
-        (pid,) = self.logged_pids(log, "build -l")
+        (pid,) = self.awaited_pids(log, "build -l")
         (child,) = [int(line) for line in children.read_text().split()]
         self.assertTrue(pid_alive(pid))
         self.assertTrue(pid_alive(child))
@@ -532,14 +544,14 @@ class WorkspaceTests(unittest.TestCase):
         self.assertNotIn("failstep", shown)
         # The text scan still answers: `sparkle` and `shine` share an `s`.
         self.assertIn("build s", shown)
-        self.assertEqual(1, len(self.logged_pids(log, "build -l")), "the failed listing was retried at once")
+        self.assertEqual(1, len(self.awaited_pids(log, "build -l")), "the failed listing was retried at once")
         self.assertEqual([], session.children())
 
     def test_exec_stops_the_listing_first(self):
         session, log = self.slow_zig_session("exec sleep 30")
         session.write(b"zig build \t")
         session.read_for(0.5)
-        (pid,) = self.logged_pids(log, "build -l")
+        (pid,) = self.awaited_pids(log, "build -l")
         session.write(b"\x03")
         session.read_for(0.3)
         session.write(b"exec sleep 5\n")
