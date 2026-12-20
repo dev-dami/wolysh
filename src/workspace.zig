@@ -58,6 +58,8 @@ pub const Project = struct {
     /// `zig build -l`, once something asked for it.
     steps: []const Named = &.{},
     steps_loaded: bool = false,
+    /// Which mode `steps` came from: the text scan or `zig build -l`.
+    steps_exec: bool = false,
     /// The compose file's services.
     services: []const Named = &.{},
     /// The Makefile's targets.
@@ -86,7 +88,8 @@ pub fn current(sh: *Shell) Allocator.Error!*const Project {
     if (cache_arena == null) cache_arena = std.heap.ArenaAllocator.init(sh.gpa);
     const arena = cache_arena.?.allocator();
     cached_cwd = try arena.dupe(u8, sh.cwd);
-    cached = try detect(arena, sh.cwd, &watched);
+    // The cache's own copy: detection keeps slices of it (the root).
+    cached = try detect(arena, cached_cwd, &watched);
     return &cached.?;
 }
 
@@ -437,8 +440,12 @@ fn removeAddedEntry(sh: *Shell, arena: Allocator) !void {
 pub fn zigSteps(sh: *Shell) Allocator.Error![]const Named {
     if (!(try current(sh)).kinds.contains(.zig)) return &.{};
     const project = &cached.?;
-    if (project.steps_loaded) return project.steps;
+    // Keyed by the mode too: toggling `workspace_exec` must not keep the
+    // other mode's answer.
+    if (project.steps_loaded and project.steps_exec == sh.config.workspace_exec) return project.steps;
     project.steps_loaded = true;
+    project.steps_exec = sh.config.workspace_exec;
+    project.steps = &.{};
 
     var arena_state = std.heap.ArenaAllocator.init(sh.gpa);
     defer arena_state.deinit();
@@ -1375,4 +1382,52 @@ test "build.zig steps are scanned without running it" {
     try testing.expectEqualStrings("Format \"and\" test", steps[1].description);
     try testing.expectEqualStrings("bare", steps[2].name);
     try testing.expectEqualStrings("", steps[2].description);
+}
+
+test "the cached project does not point into the shell's cwd" {
+    var state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    const root = try scratch(arena, "owned");
+    try fixture(arena, root, "package.json", "{\"name\":\"app\"}");
+    var sh = try shellAt(root);
+    defer sh.deinit();
+    defer reset();
+
+    _ = try current(&sh);
+    // `cd .` replaces the cwd string with an identical one and frees the
+    // old; the cache still holds.
+    const fresh = try testing.allocator.dupe(u8, root);
+    testing.allocator.free(sh.cwd);
+    sh.cwd = fresh;
+    const project = try current(&sh);
+    try testing.expectEqualStrings(root, project.root);
+
+    removeTree(arena, root);
+}
+
+test "the steps follow workspace_exec on every call" {
+    var state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    const root = try scratch(arena, "execmode");
+    try fixture(arena, root, "build.zig",
+        \\pub fn build(b: *std.Build) void {
+        \\    _ = b.step("sparkle", "Make it shine");
+        \\}
+        \\
+    );
+    var sh = try shellAt(root);
+    defer sh.deinit();
+    defer reset();
+
+    try testing.expectEqual(@as(usize, 1), (try zigSteps(&sh)).len);
+    // With no `zig` on the (empty) PATH the listing finds nothing, which
+    // tells the exec path from the text scan.
+    sh.config.workspace_exec = true;
+    try testing.expectEqual(@as(usize, 0), (try zigSteps(&sh)).len);
+    sh.config.workspace_exec = false;
+    try testing.expectEqual(@as(usize, 1), (try zigSteps(&sh)).len);
+
+    removeTree(arena, root);
 }
