@@ -14,7 +14,8 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
   after the entry, and suggestions entered on the branch now checked out
   outrank those from another branch of the same project. The file stays
   format v3, so an older wsh reads it and appends to it as before; it skips
-  the branch lines and loses them only when it trims or forgets entries. The
+  the branch lines and loses them only when it trims, forgets entries or runs
+  `history -w` (each rewrites the file from the entries it holds). The
   branch is looked up again at each prompt, so a `git init` shows at once.
 - Confidence-aware completion while typing. `let autocomplete = "auto"` (the
   new default) shows only the inline suggestion when one candidate
@@ -214,7 +215,8 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
   shell itself was killed.
 - A background `zig build -l` or `--help` runs under a small supervisor, so
   at the 120 s limit, or as soon as the shell is gone (even by SIGKILL), its
-  whole process group ends, including anything `build.zig` started. Only a
+  supervised process group ends. A process that `build.zig` started in a new
+  session or process group is outside it and can outlive the shell. Only a
   listing that exits with status 0 is kept; one that fails or is killed
   part-way is not taken for a partial step list, and is retried after 30 s.
 
