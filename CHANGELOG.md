@@ -136,8 +136,8 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
   its own child as a job stop and sent `SIGSTOP` to the whole group, so the
   scheduler was stopped again after `SIGCONT`. Without job control a stopped
   child is now just waited on, as Bash does.
-- Atomic state-file writes in the agent state directory (`wsh run` and
-  session files) use a random temporary name created exclusively and without
+- Atomic writes of `wsh run` records and the agent daemon's pid and metadata
+  files use a random temporary name created exclusively and without
   following symlinks, and replace a symlinked target instead of writing
   through it.
 

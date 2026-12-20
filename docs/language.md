@@ -185,7 +185,9 @@ typing past one to run something else, both count: the command you took gains
 score for the prefix it was shown for and the one you passed over loses it.
 That feedback lives in the session and in
 `$XDG_DATA_HOME/wsh/history.feedback` beside the history file, one append-only
-line per reaction, compacted when the shell starts. The history file itself is
+line per reaction, compacted when the shell starts or when it grows past a few
+hundred lines (under the history lock, so notes from other shells are kept);
+only its last megabyte is read. The history file itself is
 unchanged: format v3 has no field for the git branch, so two checkouts of one
 repository are told apart by directory only.
 
@@ -309,7 +311,6 @@ parentheses, lined up after the names:
 | Command on `PATH` | `command` |
 | Variable (`$HO<Tab>`) | Its value, cut to fit, with control characters shown as `^X` |
 | Directory / symlink / executable file | `directory` / `link` / `executable` (a plain file has none) |
-
 | Option (`ls -<Tab>`) | Its text from the command's `--help` |
 | Subcommand, git ref, process, man page, script | See the table below |
 
@@ -561,7 +562,7 @@ Configuration is loaded from `$XDG_CONFIG_HOME/wsh/config` or
 See [`examples/config`](../examples/config) for a working example.
 
 `wsh config` finds and changes the interactive settings without reading this
-page. It does not start a shell:
+page. It does not start a shell (`wsh config list` is the same as `wsh config`):
 
 ```sh
 wsh config                    # every setting: value, default, description
@@ -591,6 +592,26 @@ run. A value set inside an `if`, a function or a sourced file, or one computed
 from another variable, may differ from what is shown, and `list` marks such a
 line with `*`. A script file named `config` must be run as `wsh ./config`.
 
+Every setting, as `wsh config` lists them:
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `prompt` | empty | Prompt text; empty uses the built-in prompt. `$variables` and `$(...)` expand when it is drawn |
+| `git_prompt` | `true` | Show the git branch in the built-in prompt |
+| `autosuggest` | `true` | Inline history suggestions while typing |
+| `suggest` | `context` | `context` ranks by directory and previous command, `recent` takes the newest match |
+| `highlight` | `true` | Syntax highlighting of the command line |
+| `completion` | `true` | Tab completion |
+| `autocomplete` | `auto` | Live completion list: `auto`, `always`, `tab` (`true` and `false` mean `always` and `tab`) |
+| `autocomplete_rows` | `4` | Most rows the live list takes |
+| `node_bin` | `true` | Run commands `PATH` lacks from the nearest `node_modules/.bin` |
+| `node_switch` | `true` | Follow `.nvmrc` and `.node-version` when entering a directory |
+| `recovery_hints` | `true` | Failure hints after a command fails |
+| `python_venv` | `false` | Enter a project's `.venv` or `venv` on arrival and leave it on the way out |
+| `workspace_exec` | `false` | Let completion run `zig build -l`, which executes the project's `build.zig`; off reads it as text |
+| `history_limit` | `5000` | Most history entries kept |
+| `color_command`, `color_error`, `color_param`, `color_quote`, `color_operator`, `color_comment`, `color_suggestion`, `color_path` | empty | Editor colours; empty is the built-in colour |
+
 ### Universal variables and `path`
 
 `universal NAME=VALUE` (or `universal NAME VALUE`) sets a variable in this
@@ -599,7 +620,10 @@ as with fish's `set -U`. `universal -x NAME=VALUE` also exports it, and a plain
 `universal NAME=VALUE` on an exported variable keeps it exported.
 `universal -e NAME...` erases variables from the shell and the store, and
 `universal` alone lists the stored variables as lines that set them again.
-Bash's `set` is unchanged: there is no `set -U`.
+Bash's `set` is unchanged: there is no `set -U`. Only interactive shells keep
+in step with the store: `universal` and `path add` in a script or `-c` command
+change that shell and the store but do not import the rest of it (including
+`wsh_user_paths`).
 
 The store is `$XDG_CONFIG_HOME/wsh/universal` or `~/.config/wsh/universal`,
 mode 0600, replaced atomically on every change. It is text with one variable

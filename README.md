@@ -31,6 +31,18 @@ Once installed, `wsh update` fetches and installs the next release.
   fuzzy and substring matching, abbreviated paths (`/u/lo/b`), git, process,
   man page and package script completion, and inline hints.
 - Use syntax highlighting, history suggestions, and `Ctrl-R`.
+- Define fish-style abbreviations with `abbr`, and keep variables and `PATH`
+  entries across terminals with `universal` and `path add`.
+- Completion shows only as much as it is sure of: an inline suggestion when one
+  candidate dominates, a short list when a few are plausible, and nothing
+  until Tab otherwise. History suggestions are ranked by recency, frequency,
+  directory and project, and adapt to the ones you accept or pass over.
+- See the next step when a command fails: the package that provides a missing
+  command, a `chmod +x`, the closest directory for a failed `cd`, or the
+  process holding a port. Hints only print; they never run anything.
+- Complete what the project holds, not only what the shell knows: `zig build`
+  steps, compose services, Cargo workspace members, and `workspace` to see
+  them in one block.
 - Work in Node projects without `npx` or nvm plugins: `node_modules/.bin`
   commands run directly, and `.nvmrc` switches Node as you `cd`. Bash setup
   such as `npm completion`, `nvm.sh` and `venv/bin/activate` runs as it is.
