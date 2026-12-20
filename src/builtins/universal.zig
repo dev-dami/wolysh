@@ -29,6 +29,7 @@ fn storeFailure(ctx: Ctx, name: []const u8, err: store.StoreError) u8 {
     switch (err) {
         error.ReadonlyVariable => ctx.errFmt("wsh: universal: {s}: readonly variable\n", .{name}),
         error.CannotWrite => ctx.errFmt("wsh: universal: cannot write the store for {s}\n", .{name}),
+        error.StoreUnreadable => ctx.errFmt("wsh: universal: cannot read the store (unreadable or too large); left untouched, {s} not changed\n", .{name}),
     }
     return 1;
 }
@@ -149,7 +150,7 @@ fn inList(list_items: []const []const u8, item: []const u8) bool {
 }
 
 /// The stored `wsh_user_paths`, as a list.
-fn storedPaths(ctx: Ctx, arena: Allocator) Allocator.Error![]const []const u8 {
+fn storedPaths(ctx: Ctx, arena: Allocator) store.ReadError![]const []const u8 {
     for (try store.readEntries(ctx.sh, arena)) |e| {
         if (std.mem.eql(u8, e.name, store.user_paths_name)) return store.splitList(arena, e.value);
     }

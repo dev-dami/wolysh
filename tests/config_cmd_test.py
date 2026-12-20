@@ -51,7 +51,7 @@ class ConfigCommandTests(unittest.TestCase):
         self.assertIn("false", [l.split()[1] for l in self.wsh().stdout.splitlines() if l.startswith("git_prompt")])
 
         self.wsh("set", "suggest", "recent")
-        self.assertIn('let suggest = "recent"', self.config.read_text())
+        self.assertIn("let suggest = 'recent'", self.config.read_text())
         self.assertEqual(self.wsh("get", "suggest").stdout, "recent\n")
 
         r = self.wsh("unset", "git_prompt")
@@ -103,6 +103,43 @@ class ConfigCommandTests(unittest.TestCase):
             capture_output=True, text=True, env=e, timeout=20,
         )
         self.assertEqual(r.stdout.strip(), "123", r.stderr)
+
+    def test_values_are_written_as_literal_text_that_never_runs(self):
+        mark = self.home / "ran"
+        for name, value in (
+            ("color_command", f"$(touch {mark})"),
+            ("color_error", f"`touch {mark}`"),
+            ("prompt", f"it's $(touch {mark}) \\ \"q\" $USER"),
+        ):
+            r = self.wsh("set", name, value)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual(self.wsh("get", name).stdout, value + "\n", name)
+            self.assertNotIn("*", [l.split()[1] for l in self.wsh().stdout.splitlines() if l.startswith(name)][0])
+        e = dict(os.environ, HOME=str(self.home), XDG_CONFIG_HOME=str(self.home / "cfg"))
+        r = subprocess.run(
+            [str(SHELL), "-i", "-c", "echo \"$color_command|$color_error|$prompt\""],
+            capture_output=True, text=True, env=e, timeout=20,
+        )
+        self.assertFalse(mark.exists(), "a config value was executed")
+        self.assertIn(f"$(touch {mark})|`touch {mark}`|it's $(touch {mark})", r.stdout, r.stderr)
+
+    def test_set_refuses_to_replace_an_unreadable_config(self):
+        self.config.parent.mkdir(parents=True)
+        self.config.mkdir()  # a directory where the file should be: open or read fails
+        r = self.wsh("set", "git_prompt", "false")
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("cannot read", r.stderr)
+        self.assertTrue(self.config.is_dir())
+        self.assertEqual(self.wsh("unset", "git_prompt").returncode, 1)
+
+    def test_set_refuses_to_truncate_an_oversized_config(self):
+        self.config.parent.mkdir(parents=True)
+        big = "# pad\n" * (3 << 20) + "alias keep = ls\n"  # about 21 MiB
+        self.config.write_text(big)
+        r = self.wsh("set", "git_prompt", "false")
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("too large", r.stderr)
+        self.assertEqual(self.config.read_text(), big)
 
     def test_help_lists_the_subcommand(self):
         r = subprocess.run([str(SHELL), "--help"], capture_output=True, text=True, timeout=20)
