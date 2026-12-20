@@ -213,7 +213,10 @@ pub fn capture(
         .child_ctx = setup,
         .stdio = options.stdio,
         .redirects = &redirects,
-    }}, .{ .new_group = own_group }) catch |err| {
+    }}, .{
+        .new_group = own_group,
+        .terminal_fd = if (job_control) options.sh.?.tty_fd else -1,
+    }) catch |err| {
         _ = linux.close(writer);
         return err;
     };

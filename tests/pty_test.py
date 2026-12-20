@@ -549,6 +549,46 @@ def main():
         "/bin/sh -c 'echo pl-$((40 + 2)) >&2; exec sleep 30' | /bin/sh -c 'exec sleep 30'",
         b"pl-42", 1)
 
+    # 10c. Ctrl-Z sent the instant the job's first output appears, without
+    # waiting for the job to own the terminal, must still stop it: the job
+    # takes the terminal itself, as Bash's children do, so the keystroke
+    # cannot reach the shell's group. Set WSH_PTY_RACE_ROUNDS to repeat it.
+    def early_ctrl_z_rounds(label, command, marker, count, rounds):
+        bad = []
+        for n in range(rounds):
+            s.clear()
+            s.send(command + "\r")
+            ok = s.read_until_count(marker, count, TIMEOUT)
+            s.send(b"\x1a")
+            # The prompt returns only once the job has stopped; `jobs` then
+            # confirms it (a parallel scheduler stops without a notice).
+            ok = ok and s.read_until(b"\xe2\x9d\xaf", timeout=TIMEOUT)
+            if ok:
+                s.clear()
+                s.send("jobs\r")
+                ok = s.read_until(b"Stopped")
+            if not ok:
+                bad.append(n)
+            s.drain(0.2)
+            s.clear()
+            s.send("kill -9 %%\r")
+            s.drain(0.3)
+            s.send("\r")
+            s.drain(0.2)
+        check(label, not bad, f"rounds that did not stop: {bad}")
+
+    race_rounds = int(os.environ.get("WSH_PTY_RACE_ROUNDS", "10"))
+    early_ctrl_z_rounds(
+        f"an immediate Ctrl-Z stops a foreground command ({race_rounds} rounds)",
+        "/bin/sh -c 'echo ez-$((40 + 2)); exec sleep 30'", b"ez-42", 1, race_rounds)
+    early_ctrl_z_rounds(
+        f"an immediate Ctrl-Z stops a foreground pipeline ({race_rounds} rounds)",
+        "/bin/sh -c 'echo ep-$((40 + 2)) >&2; exec sleep 30' | /bin/sh -c 'exec sleep 30'",
+        b"ep-42", 1, race_rounds)
+    early_ctrl_z_rounds(
+        f"an immediate Ctrl-Z stops a foreground parallel ({race_rounds} rounds)",
+        "parallel -j 1 '/bin/echo pz-$((40 + 2)); /bin/sleep 30'", b"pz-42", 1, race_rounds)
+
     # 11. rendering geometry: a wrapped line must keep the cursor inside the
     # terminal, and the prompt must land on the line right after the output.
     s.clear()

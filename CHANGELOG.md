@@ -152,6 +152,13 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ### Fixed
 
+- A foreground job under job control now takes the terminal in the child
+  itself (`tcsetpgrp` after `setpgid`, with SIGTTOU ignored first), as Bash
+  does, as well as from the shell. Before, the shell handed the terminal over
+  after `fork`, so a Ctrl-Z typed right after the job's first output could
+  reach the shell's own group and be lost instead of stopping the job. This
+  covers pipelines and single commands, `command NAME`, `parallel` and the
+  login helper shell.
 - With `workspace_exec` on, Tab after `zig build ` or `zig build -` no longer
   blocks while `zig build -l` or `zig build --help` compiles `build.zig`
   (5 to 45 s on a cold cache). The run goes to the background, Tab waits at

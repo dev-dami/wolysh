@@ -214,7 +214,10 @@ pub fn run(sh: *Shell, argv: []const []const u8, run_source: RunSource) u8 {
         .child_ctx = &payload,
         .stdio = .{ .in = sh.default_in, .out = sh.default_out, .err = sh.default_err },
     };
-    const launched = proc.launch(arena, &.{stage}, .{ .new_group = sh.job_control }) catch {
+    const launched = proc.launch(arena, &.{stage}, .{
+        .new_group = sh.job_control,
+        .terminal_fd = if (sh.job_control) sh.tty_fd else -1,
+    }) catch {
         sys.writeStr(sh.default_err, "wsh: parallel: cannot launch scheduler\n");
         return 1;
     };
