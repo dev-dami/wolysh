@@ -94,7 +94,15 @@ class ShellCompatibilityTests(unittest.TestCase):
                 "    with open(sys.argv[1], 'a') as out:\n"
                 "        fcntl.flock(out, fcntl.LOCK_EX)\n"
                 "        out.write(f'{kind} {os.getpid()}\\n')\n"
+                "def starts():\n"
+                "    return sum(line.startswith('start ') for line in open(sys.argv[1]).read().splitlines())\n"
                 "event('start')\n"
+                # Wait until a second worker has started, so the overlap is
+                # guaranteed rather than racing a fixed sleep against Python
+                # start-up time on a loaded machine.
+                "deadline = time.monotonic() + 5\n"
+                "while starts() < 2 and time.monotonic() < deadline:\n"
+                "    time.sleep(0.005)\n"
                 "time.sleep(0.06)\n"
                 "event('end')\n"
             )
