@@ -327,8 +327,9 @@ fn writeArgument(out: *std.Io.Writer, ctx: *Ctx, word: []const u8, check_path: b
         var colour: []const u8 = "";
         var end = i;
         if (c == '\'' or c == '"') {
-            end = quoteEnd(word, i);
-            const closed = end - i >= 2 and word[end - 1] == c;
+            const span = quoteEnd(word, i);
+            end = span.end;
+            const closed = span.closed;
             colour = if (closed) ctx.theme.quote.orElse(yellow) else ctx.err();
         } else if (c == '$') {
             end = variableEnd(word, i);
@@ -350,7 +351,9 @@ fn writeArgument(out: *std.Io.Writer, ctx: *Ctx, word: []const u8, check_path: b
     if (base.len > 0) try out.writeAll(reset);
 }
 
-fn quoteEnd(word: []const u8, start: usize) usize {
+/// Where the quote opened at `start` ends, and whether an unescaped closing
+/// quote was found (`"abc\"` runs to the end of the word, still open).
+fn quoteEnd(word: []const u8, start: usize) struct { end: usize, closed: bool } {
     const quote = word[start];
     var i = start + 1;
     while (i < word.len) : (i += 1) {
@@ -358,9 +361,9 @@ fn quoteEnd(word: []const u8, start: usize) usize {
             i += 1;
             continue;
         }
-        if (word[i] == quote) return i + 1;
+        if (word[i] == quote) return .{ .end = i + 1, .closed = true };
     }
-    return word.len;
+    return .{ .end = word.len, .closed = false };
 }
 
 fn variableEnd(word: []const u8, start: usize) usize {
@@ -459,6 +462,11 @@ test "unterminated quotes and stray brackets use the error colour" {
     const quote = try renderToString(&sh, "echo 'abc");
     defer std.testing.allocator.free(quote);
     try std.testing.expect(std.mem.indexOf(u8, quote, red ++ "'abc" ++ reset) != null);
+
+    // A backslash-escaped quote inside double quotes does not close it.
+    const escaped = try renderToString(&sh, "echo \"abc\\\"");
+    defer std.testing.allocator.free(escaped);
+    try std.testing.expect(std.mem.indexOf(u8, escaped, red ++ "\"abc\\\"" ++ reset) != null);
 
     const closed = try renderToString(&sh, "echo 'abc'");
     defer std.testing.allocator.free(closed);
