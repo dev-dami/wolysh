@@ -231,7 +231,14 @@ class WorkspaceTests(unittest.TestCase):
             fakebin = home / "fakebin"
             fakebin.mkdir()
             script = fakebin / "zig"
-            script.write_text(f'#!/bin/sh\necho "$@" >> "{fake_zig}"\n')
+            # `zig build -l` also answers with a step list, as the real one does.
+            script.write_text(
+                f'#!/bin/sh\necho "$@" >> "{fake_zig}"\n'
+                'if [ "$1 $2" = "build -l" ]; then\n'
+                "  printf '  install (default)  Copy build artifacts to prefix path\\n'\n"
+                "  printf '  sparkle            Make it shine\\n'\n"
+                "fi\n"
+            )
             script.chmod(0o755)
             env["PATH"] = f"{fakebin}:{env['PATH']}"
         if fake_elf is not None:
@@ -352,10 +359,14 @@ class WorkspaceTests(unittest.TestCase):
         self.check_no_zig_build(b"zig build x\t")
 
     def test_workspace_exec_lets_tab_run_zig_build(self):
-        marker = self.zig_marker_project()
-        shown = self.tab_after_zig_build("let workspace_exec = true\n", wait=15)
+        # A fake `zig` answers at once. The real one compiles build.zig cold:
+        # about 5 s idle but 11 to 45 s on a loaded machine, past the helper's
+        # 10 s deadline, so the test measured the machine and not the feature.
+        calls = self.root / "zig-calls"
+        self.zig_marker_project()
+        shown = self.tab_after_zig_build("let workspace_exec = true\n", wait=6, fake_zig=calls)
         self.assertIn("sparkle", shown)
-        self.assertTrue(marker.exists(), "workspace_exec should run zig build -l")
+        self.assertIn("build -l", calls.read_text() if calls.exists() else "", "workspace_exec should run zig build -l")
 
 
 if __name__ == "__main__":
