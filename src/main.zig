@@ -408,6 +408,7 @@ fn loadInteractiveConfig(sh: *Shell, gpa: std.mem.Allocator, no_config: bool) vo
         // Before the configuration, so that it can override them.
         universal.sync(sh);
         loadConfig(sh);
+        loadSettings(sh);
     }
 }
 
@@ -466,6 +467,7 @@ fn runRepl(sh: *Shell, gpa: std.mem.Allocator, no_config: bool) u8 {
         // Before the configuration, so that it can override them.
         universal.sync(sh);
         loadConfig(sh);
+        loadSettings(sh);
     }
     loadHistory(sh);
 
@@ -675,6 +677,47 @@ fn loadConfig(sh: *Shell) void {
     defer sh.gpa.free(data);
     _ = exec.runSource(sh, data);
     sh.last_status = 0;
+    sh.applyConfig();
+}
+
+/// Applies `settings.wsh`, which `wsh config set` writes, after the config so
+/// its values win. The file is parsed, never run: only `let NAME = '...'`
+/// lines for known settings are accepted, and anything else skips the whole
+/// file with a warning, as does a file that cannot be read in full.
+fn loadSettings(sh: *Shell) void {
+    const home = sh.getEnv("HOME");
+    const dir = sh.getEnv("XDG_CONFIG_HOME");
+    var arena_state = std.heap.ArenaAllocator.init(sh.gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const path = if (dir) |d|
+        std.fmt.allocPrintSentinel(arena, "{s}/wsh/" ++ settings.settings_file, .{d}, 0) catch return
+    else if (home) |h|
+        std.fmt.allocPrintSentinel(arena, "{s}/.config/wsh/" ++ settings.settings_file, .{h}, 0) catch return
+    else
+        return;
+    const data = fs.readFileChecked(arena, path, settings.max_config_bytes) catch |err| {
+        switch (err) {
+            error.OutOfMemory => {},
+            error.TooLarge => sys.writeStr(2, "wsh: config: settings.wsh is too large (over 16 MiB); not loading it\n"),
+            error.Unreadable => sys.writeStr(2, "wsh: config: cannot read settings.wsh in full; not loading it\n"),
+        }
+        return;
+    };
+    if (data.len == 0) return;
+    const values = switch (settings.parseSettings(arena, data) catch return) {
+        .values => |v| v,
+        .bad_line => |n| {
+            var buf: [256]u8 = undefined;
+            const msg = std.fmt.bufPrint(&buf, "wsh: config: settings.wsh line {d} is not a line wsh config writes; not loading it\n", .{n}) catch return;
+            sys.writeStr(2, msg);
+            return;
+        },
+    };
+    for (settings.all, values) |s, v| {
+        const text = v orelse continue;
+        sh.setVar(s.name(), .{ .string = text }) catch return;
+    }
     sh.applyConfig();
 }
 
