@@ -55,6 +55,11 @@ const HelperArg = struct {
     parent: linux.pid_t,
 };
 
+/// Helper exit statuses that are not `flock` errnos. Linux errnos stop below
+/// 200, so these cannot be mistaken for one (a bare `1` would read as EPERM).
+const status_parent_gone: u8 = 200;
+const status_no_close_range: u8 = 201;
+
 /// Runs in the helper. Only raw syscalls: it shares the shell's memory and
 /// thread pointer, so it must not touch anything the shell might be using.
 fn helper(arg_addr: usize) callconv(.c) u8 {
@@ -62,9 +67,12 @@ fn helper(arg_addr: usize) callconv(.c) u8 {
     const fd = arg.fd;
     _ = linux.prctl(@intFromEnum(linux.PR.SET_PDEATHSIG), @intFromEnum(linux.SIG.KILL), 0, 0, 0);
     // The shell died before the line above: nothing is waiting for the lock.
-    if (linux.getppid() != arg.parent) return 1;
-    if (fd > 0) _ = linux.close_range(0, fd - 1, .{ .UNSHARE = false, .CLOEXEC = false });
-    _ = linux.close_range(fd + 1, std.math.maxInt(i32), .{ .UNSHARE = false, .CLOEXEC = false });
+    if (linux.getppid() != arg.parent) return status_parent_gone;
+    // `close_range` needs Linux 5.9. Without it the helper would keep the
+    // shell's descriptors (a pipe write end, say) open for the whole wait, so
+    // it gives up and the caller polls instead.
+    if (fd > 0 and linux.errno(linux.close_range(0, fd - 1, .{ .UNSHARE = false, .CLOEXEC = false })) != .SUCCESS) return status_no_close_range;
+    if (linux.errno(linux.close_range(fd + 1, std.math.maxInt(i32), .{ .UNSHARE = false, .CLOEXEC = false })) != .SUCCESS) return status_no_close_range;
     while (true) switch (linux.errno(linux.flock(fd, posix.LOCK.EX))) {
         .SUCCESS => return 0,
         .INTR => continue,
@@ -101,7 +109,9 @@ pub fn lockExclusive(fd: i32, wait_ms: u64, stop: ?StopCheck) Result {
 }
 
 /// Fallback when no helper can be started (an old kernel without
-/// `CLONE_PIDFD`, a process limit): poll with short naps.
+/// `CLONE_PIDFD`, a process limit) or the helper cannot close the shell's
+/// descriptors (a kernel before 5.9, which lacks `close_range`): poll with
+/// short naps.
 fn pollUntil(fd: i32, deadline: u64, stop: ?StopCheck) Result {
     while (true) {
         if (tryLock(fd)) |r| return r;
@@ -159,6 +169,11 @@ fn waitWithHelper(fd: i32, deadline: u64, stop: ?StopCheck) ?Result {
     };
     // The helper may have taken the lock just before it was killed; it is
     // ours either way, through the shared open file description.
+    if (linux.W.IFEXITED(status)) {
+        // The helper never waited on the lock; poll for the rest of the time.
+        const code = linux.W.EXITSTATUS(status);
+        if (code == status_parent_gone or code == status_no_close_range) return null;
+    }
     if (linux.W.IFEXITED(status) and linux.W.EXITSTATUS(status) != 0) {
         return .{ .failed = @enumFromInt(linux.W.EXITSTATUS(status)) };
     }
