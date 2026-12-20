@@ -51,6 +51,11 @@ alias gs = git status --short
 alias gd = git diff
 alias .. = cd ..
 
+# --- abbreviations ----------------------------------------------------------
+# Expanded in the editor on Space or Enter, so you see the full command.
+
+abbr -a gco git checkout
+
 # --- functions --------------------------------------------------------------
 
 fn mkcd(dir) {

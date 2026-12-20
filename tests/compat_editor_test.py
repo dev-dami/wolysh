@@ -288,5 +288,57 @@ class EditorTests(unittest.TestCase):
         s.send(b"\x15")
 
 
+    ABBR_CONFIG = 'let prompt = "wsh>"\nabbr -a ee echo expanded-ok\n'
+
+    def test_abbreviation_expands_on_space(self):
+        s = self.session(config=self.ABBR_CONFIG)
+        s.buf = b""
+        s.send(b"ee ")
+        self.assertTrue(s.read_until(b"echo expanded-ok ", plain=True), s.plain()[-300:])
+        s.send(b"\x15")
+
+    def test_abbreviation_expands_on_enter_and_history_keeps_it(self):
+        s = self.session(config=self.ABBR_CONFIG)
+        self.assertTrue(s.run("ee", b"\nexpanded-ok\n"), s.plain()[-300:])
+        s.buf = b""
+        s.send(b"history\r")
+        self.assertTrue(s.read_until(b"echo expanded-ok", plain=True), s.plain()[-300:])
+        self.assertNotRegex(s.plain().decode(), r"\d\s+ee\n")
+
+    def test_abbreviation_expands_after_a_pipe_only_in_command_position(self):
+        s = self.session(config=self.ABBR_CONFIG)
+        s.buf = b""
+        s.send(b"echo hi | ee ")
+        self.assertTrue(s.read_until(b"echo hi | echo expanded-ok ", plain=True), s.plain()[-300:])
+        s.send(b"\x15")
+        s.buf = b""
+        s.send(b"echo ee ")
+        s.drain(0.4)
+        self.assertNotIn(b"expanded-ok", s.plain())
+        s.send(b"\x15")
+
+    def test_quoted_abbreviation_does_not_expand(self):
+        s = self.session(config=self.ABBR_CONFIG)
+        s.buf = b""
+        s.send(b"'ee' ")
+        s.drain(0.4)
+        self.assertNotIn(b"expanded-ok", s.plain())
+        s.send(b"\x15")
+        s.buf = b""
+        s.send(b"\\ee ")
+        s.drain(0.4)
+        self.assertNotIn(b"expanded-ok", s.plain())
+        s.send(b"\x15")
+
+    def test_undo_restores_an_expanded_abbreviation(self):
+        s = self.session(config=self.ABBR_CONFIG)
+        s.send(b"ee ")
+        self.assertTrue(s.read_until(b"echo expanded-ok ", plain=True))
+        s.buf = b""
+        s.send(b"\x1fX")
+        self.assertTrue(s.read_until(b"eeX", plain=True), s.plain()[-300:])
+        s.send(b"\x15")
+
+
 if __name__ == "__main__":
     unittest.main()

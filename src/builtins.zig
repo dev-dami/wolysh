@@ -31,6 +31,7 @@ const getopts_builtin = @import("builtins/getopts.zig");
 const help_builtin = @import("builtins/help.zig");
 const process_builtin = @import("builtins/process.zig");
 const dirstack_builtin = @import("builtins/dirstack.zig");
+const abbr_builtin = @import("builtins/abbr.zig");
 const exports_builtin = @import("builtins/exports.zig");
 const test_builtin = @import("builtins/test.zig");
 const strict = @import("strict.zig");
@@ -1094,6 +1095,7 @@ const table = [_]Builtin{
     .{ .name = "typeset", .summary = "set variable attributes and arrays", .run = declare_builtin.declare },
     .{ .name = "readonly", .summary = "mark variables readonly", .run = exports_builtin.readonlyBuiltin },
     .{ .name = "alias", .summary = "define or list aliases", .run = builtinAlias },
+    .{ .name = "abbr", .summary = "define fish-style abbreviations expanded as you type", .run = abbr_builtin.run },
     .{ .name = "unalias", .summary = "remove an alias", .run = builtinUnalias },
     .{ .name = "funcsave", .summary = "save functions to the autoload directory", .run = funcsave_builtin.run },
     .{ .name = "jobs", .summary = "list background jobs", .run = jobctl_builtin.jobsBuiltin },

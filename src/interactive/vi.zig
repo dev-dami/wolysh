@@ -123,7 +123,7 @@ fn command(ed: *Editor, c: u8) Outcome {
     switch (c) {
         '\r', '\n' => {
             st.clearPending();
-            return .accept;
+            return ed.acceptLine();
         },
         3 => {
             st.clearPending();

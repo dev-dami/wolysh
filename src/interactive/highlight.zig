@@ -204,6 +204,7 @@ fn writeCommandWord(out: *std.Io.Writer, ctx: *Ctx, word: []const u8) !void {
     const colour: []const u8 = if (builtins.isBuiltin(word) or
         sh.getFunc(word) != null or
         sh.getAlias(word) != null or
+        sh.getAbbr(word) != null or
         isExecBuiltin(word) or
         isAutoloadable(sh, word))
         ctx.theme.command.orElse(bold ++ cyan)
