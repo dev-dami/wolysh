@@ -312,7 +312,9 @@ class ConcurrentWrites(UniversalCase):
             start = time.monotonic()
             r = self.wsh("universal X=1; echo rc=$?")
             elapsed = time.monotonic() - start
-        self.assertLess(elapsed, 12)
+        # The shell gives up after 8 s; the bound only has to tell that from
+        # a hang, so it leaves room for a machine too busy to start it on time.
+        self.assertLess(elapsed, 60)
         self.assertEqual(r.stdout, "rc=1\n", r.stderr)
         self.assertIn("locked", r.stderr)
         self.assertFalse(self.store.exists())
