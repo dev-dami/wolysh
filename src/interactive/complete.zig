@@ -34,6 +34,7 @@ const type_builtin = @import("../builtins/describe.zig");
 const fuzzy = @import("../fuzzy.zig");
 const node = @import("../node.zig");
 const workspace = @import("../workspace.zig");
+const globhint = @import("globhint.zig");
 
 const Shell = shellmod.Shell;
 const Allocator = std.mem.Allocator;
@@ -463,13 +464,64 @@ pub fn hintOf(result: Result, line: []const u8) ?[]const u8 {
 pub fn live(sh: *Shell, arena: Allocator, line: []const u8) !Result {
     const none: Result = .{ .start = line.len, .items = &.{} };
     if (line.len == 0 or isBlankByte(line[line.len - 1]) or line[line.len - 1] == '\n') return none;
+    // A word with an unquoted glob character is a pattern, not a name: it
+    // would only make the whole directory be read (twice) for nothing.
+    if (globhint.wordAt(line, line.len)) |w| {
+        if (hasUnquotedGlob(line[w.start..w.end])) return none;
+    }
     helpers_allowed = false;
     defer helpers_allowed = true;
     const first = (try completePass(sh, arena, line, line.len)).result;
     if (first.items.len > 0) return first;
     match_mode = .substring;
     defer match_mode = .prefix;
-    return (try completePass(sh, arena, line, line.len)).result;
+    scan_left = globhint.max_entries;
+    scan_exceeded = false;
+    const second = (try completePass(sh, arena, line, line.len)).result;
+    // A directory too big to scan within the bound shows nothing rather
+    // than a partial, arbitrary list.
+    if (scan_exceeded) return none;
+    return second;
+}
+
+/// Directory entries the substring pass may still read, and whether it ran
+/// out. Only `live` sets them; other callers leave the scan unbounded.
+var scan_left: usize = std.math.maxInt(usize);
+var scan_exceeded = false;
+
+/// Test counters: directory listings opened and entries read by the path
+/// completers.
+pub var dir_listings: usize = 0;
+pub var listed_entries: usize = 0;
+
+/// Counts one entry read and reports whether the scan may go on.
+fn scanEntry() bool {
+    listed_entries += 1;
+    if (match_mode != .substring) return true;
+    if (scan_left == 0) {
+        scan_exceeded = true;
+        return false;
+    }
+    scan_left -= 1;
+    return true;
+}
+
+fn hasUnquotedGlob(word: []const u8) bool {
+    var quote_char: u8 = 0;
+    var i: usize = 0;
+    while (i < word.len) : (i += 1) {
+        const c = word[i];
+        if (c == '\\' and quote_char != '\'') {
+            i += 1;
+        } else if (quote_char != 0) {
+            if (c == quote_char) quote_char = 0;
+        } else if (c == '\'' or c == '"') {
+            quote_char = c;
+        } else if (c == '*' or c == '?' or c == '[') {
+            return true;
+        }
+    }
+    return false;
 }
 
 const Pass = struct {
@@ -983,9 +1035,11 @@ fn completePaths(sh: *Shell, arena: Allocator, raw: []const u8, kind: PathKind, 
 fn listPaths(arena: Allocator, shown_dir: []const u8, dir: []const u8, base: []const u8, quote_char: ?u8, kind: PathKind, in_dir: bool, items: *std.ArrayList([]const u8)) !void {
     var handle = fs.openDir(try arena.dupeZ(u8, dir)) orelse return;
     defer handle.close();
+    dir_listings += 1;
 
     const allow_hidden = base.len > 0 and base[0] == '.';
     while (handle.next()) |entry| {
+        if (!scanEntry()) break;
         if (!allow_hidden and entry.name.len > 0 and entry.name[0] == '.') continue;
         if (std.mem.eql(u8, entry.name, ".") or std.mem.eql(u8, entry.name, "..")) continue;
         if (!pathMatches(entry.name, base)) continue;
@@ -1075,9 +1129,11 @@ fn pathNames(sh: *Shell, arena: Allocator, word: []const u8, kind: PathKind, out
     const dir = if (dir_part.len == 0) "." else try sh.tildeExpand(arena, dir_part);
     var handle = fs.openDir(try arena.dupeZ(u8, dir)) orelse return;
     defer handle.close();
+    dir_listings += 1;
 
     const allow_hidden = base.len > 0 and base[0] == '.';
     while (handle.next()) |entry| {
+        if (!scanEntry()) break;
         if (!allow_hidden and entry.name.len > 0 and entry.name[0] == '.') continue;
         if (std.mem.eql(u8, entry.name, ".") or std.mem.eql(u8, entry.name, "..")) continue;
         if (!std.mem.startsWith(u8, entry.name, base)) continue;
@@ -3478,4 +3534,59 @@ test "options already on the line are not offered again" {
     try testing.expect(optionUsed(ctx, "--all"));
     try testing.expect(optionUsed(ctx, "--block-size="));
     try testing.expect(!optionUsed(ctx, "--almost-all"));
+}
+
+/// Makes `count` empty files `f0`.. in a scratch directory and removes them.
+const BigDir = struct {
+    name: [64]u8 = undefined,
+    path: []const u8 = "",
+    count: usize = 0,
+
+    fn init(self: *BigDir, tag: []const u8, count: usize) !void {
+        self.path = try std.fmt.bufPrint(&self.name, "zig-cache-live-{s}-{d}", .{ tag, sys.getpid() });
+        var z: [96]u8 = undefined;
+        const dir = try std.fmt.bufPrintZ(&z, "{s}", .{self.path});
+        _ = linux.mkdirat(linux.AT.FDCWD, dir.ptr, 0o700);
+        self.count = count;
+        for (0..count) |i| {
+            const f = try std.fmt.bufPrintZ(&z, "{s}/f{d}", .{ self.path, i });
+            const rc = linux.openat(linux.AT.FDCWD, f.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .CLOEXEC = true }, 0o600);
+            if (linux.errno(rc) == .SUCCESS) _ = linux.close(@intCast(rc));
+        }
+    }
+
+    fn deinit(self: *BigDir) void {
+        var z: [96]u8 = undefined;
+        for (0..self.count) |i| {
+            if (std.fmt.bufPrintZ(&z, "{s}/f{d}", .{ self.path, i })) |f| _ = fs.removeFile(f) else |_| {}
+        }
+        if (std.fmt.bufPrintZ(&z, "{s}", .{self.path})) |d| _ = linux.unlinkat(linux.AT.FDCWD, d.ptr, linux.AT.REMOVEDIR) else |_| {}
+    }
+};
+
+test "live completion leaves a glob word alone and bounds the substring scan" {
+    var sh = try Shell.initBare(testing.allocator);
+    defer sh.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var big = BigDir{};
+    try big.init("glob", 20000);
+    defer big.deinit();
+
+    var buf: [128]u8 = undefined;
+    dir_listings = 0;
+    listed_entries = 0;
+    const globbed = try live(&sh, arena, try std.fmt.bufPrint(&buf, "cat {s}/*.unlikely", .{big.path}));
+    try testing.expectEqual(@as(usize, 0), globbed.items.len);
+    try testing.expectEqual(@as(usize, 0), dir_listings);
+    try testing.expectEqual(@as(usize, 0), listed_entries);
+
+    // No name starts with the word, so the substring pass runs; it stops at
+    // the bound and shows nothing.
+    listed_entries = 0;
+    const subs = try live(&sh, arena, try std.fmt.bufPrint(&buf, "cat {s}/zzz", .{big.path}));
+    try testing.expectEqual(@as(usize, 0), subs.items.len);
+    try testing.expect(listed_entries <= 20000 + globhint.max_entries + 1);
+    try testing.expect(listed_entries < 2 * 20000);
 }
