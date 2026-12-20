@@ -9,12 +9,14 @@
 const std = @import("std");
 const linux = std.os.linux;
 const shellmod = @import("../shell.zig");
+const builtins = @import("../builtins.zig");
 const ports = @import("../builtins/ports.zig");
 const command_suggest = @import("../command_suggest.zig");
 const fs = @import("../fs.zig");
 const fuzzy = @import("../fuzzy.zig");
 const helper_proc = @import("../helper_proc.zig");
 const highlight = @import("highlight.zig");
+const param_ops = @import("../param_ops.zig");
 const proc = @import("../proc.zig");
 const sys = @import("../sys.zig");
 
@@ -122,14 +124,31 @@ fn notFoundHint(arena: std.mem.Allocator, sh: *Shell, ctx: Context) !?Hint {
 fn notExecutableHint(arena: std.mem.Allocator, sh: *Shell, ctx: Context) !?Hint {
     const name = commandWord(ctx.line) orelse return null;
 
-    // A name without a slash fails through `PATH`, so the file to blame is
-    // the first match there, whether or not `execve` would run it.
+    // The executor's own lookup decides which file is to blame: the first
+    // executable on `PATH` runs, so a non-executable earlier match is not the
+    // cause. A builtin, function or alias never reaches `PATH` at all.
+    var operand: []const u8 = name;
     const file = if (std.mem.indexOfScalar(u8, name, '/') != null)
         (resolve(arena, ctx.cwd, name) orelse return null)
-    else
-        (firstPathMatch(arena, sh, name) orelse return null);
+    else blk: {
+        if (builtins.lookup(name) != null or sh.funcs.contains(name) or sh.aliases.contains(name)) return null;
+        const found = (proc.locate(arena, name, sh.pathEnv()) catch return null) orelse return null;
+        operand = found;
+        break :blk (arena.dupeZ(u8, found) catch return null);
+    };
     if (fs.kind(file) != .file or fs.isExecutable(file)) return null;
-    return try std.fmt.allocPrint(arena, "{s} is not executable — chmod +x {s}", .{ name, name });
+    return try std.fmt.allocPrint(arena, "{s} is not executable — chmod +x {s}", .{ name, try shellWord(arena, operand) });
+}
+
+/// `text` as one shell word: left alone when it holds only characters that
+/// need no quoting, single-quoted otherwise.
+fn shellWord(arena: std.mem.Allocator, text: []const u8) ![]const u8 {
+    for (text) |c| {
+        if (std.ascii.isAlphanumeric(c)) continue;
+        if (std.mem.indexOfScalar(u8, "_./+:@%,=-", c) != null) continue;
+        return param_ops.quoteSingle(arena, text);
+    }
+    return text;
 }
 
 /// A `cd` that failed: the closest existing sibling directory.
@@ -138,13 +157,19 @@ fn directoryHint(arena: std.mem.Allocator, ctx: Context) !?Hint {
     const first = commandWord(line) orelse return null;
     if (!std.mem.eql(u8, first, "cd") and !std.mem.eql(u8, first, "pushd")) return null;
     if (ctx.status == 0) return null;
+    // After `;`, `&&` or a pipe the status may belong to another command, and
+    // `cd` may have run somewhere else: only a single simple command is
+    // known to be the one that failed.
+    const end = simpleEnd(line) orelse return null;
 
-    const operand = lastOperand(line, first) orelse return null;
+    const operand = lastOperand(line[0..end], first) orelse return null;
     if (exists(arena, ctx.cwd, operand)) return null;
 
     const parent = std.fs.path.dirname(operand) orelse "";
-    const base = if (parent.len == 0) operand else operand[parent.len + 1 ..];
-    if (base.len == 0) return null;
+    // `basename` rather than slicing past `parent`: the parent of `/etx` is
+    // `/`, which already ends in its separator.
+    const base = std.fs.path.basename(operand);
+    if (base.len == 0 or operand[operand.len - 1] == '/') return null;
     const match = (try closestDirectory(arena, ctx.cwd, parent, base)) orelse return null;
     return try std.fmt.allocPrint(arena, "no directory {s} — did you mean {s}{s}?", .{ operand, operand[0 .. operand.len - base.len], match });
 }
@@ -270,10 +295,10 @@ fn lastOperand(line: []const u8, command: []const u8) ?[]const u8 {
     return found;
 }
 
-/// The ports the failed command names, which is only known when the line is
-/// one simple command: after `;`, `&&`, a pipe or a substitution the status
-/// may belong to any part, so none of its ports is evidence.
-pub fn portEvidence(arena: std.mem.Allocator, line: []const u8) ![]const u16 {
+/// Where the command ends when the line is one simple command, which is
+/// before a trailing comment; null after `;`, `&&`, a pipe or a substitution,
+/// where the status may belong to any part.
+fn simpleEnd(line: []const u8) ?usize {
     var quote: u8 = 0;
     var end: usize = line.len;
     var i: usize = 0;
@@ -284,10 +309,10 @@ pub fn portEvidence(arena: std.mem.Allocator, line: []const u8) ![]const u16 {
         } else if (quote != 0) {
             if (c == quote) quote = 0;
             // Substitutions still run inside double quotes.
-            if (quote == '"' and (c == '`' or (c == '$' and i + 1 < line.len and line[i + 1] == '('))) return &.{};
+            if (quote == '"' and (c == '`' or (c == '$' and i + 1 < line.len and line[i + 1] == '('))) return null;
         } else switch (c) {
             '\'', '"' => quote = c,
-            ';', '&', '|', '\n', '(', ')', '`' => return &.{},
+            ';', '&', '|', '\n', '(', ')', '`' => return null,
             // An unquoted `#` that starts a word begins a comment, as in
             // Bash; what follows it is never run.
             '#' => if (i == 0 or line[i - 1] == ' ' or line[i - 1] == '\t') {
@@ -297,6 +322,14 @@ pub fn portEvidence(arena: std.mem.Allocator, line: []const u8) ![]const u16 {
             else => {},
         }
     }
+    return end;
+}
+
+/// The ports the failed command names, which is only known when the line is
+/// one simple command: after `;`, `&&`, a pipe or a substitution the status
+/// may belong to any part, so none of its ports is evidence.
+pub fn portEvidence(arena: std.mem.Allocator, line: []const u8) ![]const u16 {
+    const end = simpleEnd(line) orelse return &.{};
     return portCandidates(arena, line[0..end]);
 }
 
@@ -473,13 +506,14 @@ fn monotonicMs() u64 {
     return @as(u64, @intCast(ts.sec)) * 1000 + @as(u64, @intCast(ts.nsec)) / 1_000_000;
 }
 
-/// Runs `handler name` and returns what it printed, or null past
+/// Runs `handler name` and returns what it printed to stdout or stderr (Debian's
+/// handler advises on stderr), or null past
 /// `timeout_ms`. The shared helper runner kills the whole group at the
 /// deadline and reaps it, so a stalled handler cannot hold up the prompt.
 fn runHandler(arena: std.mem.Allocator, sh: *Shell, handler: []const u8, name: []const u8, timeout_ms: u32) ?[]const u8 {
     const argv: []const []const u8 = &.{ handler, name };
     const envp = sh.buildEnvp(arena) catch return null;
-    return helper_proc.run(arena, handler, argv, envp, .{ .timeout_ms = timeout_ms, .max_output = 4096 });
+    return helper_proc.run(arena, handler, argv, envp, .{ .timeout_ms = timeout_ms, .max_output = 4096, .merge_stderr = true });
 }
 
 /// The package named in a `command-not-found` report. Ubuntu says
@@ -540,7 +574,7 @@ const Fixture = struct {
 
     fn deinit(self: *Fixture) void {
         // The files first, then the directories that hold them.
-        for ([_][]const u8{ "run.sh", "src", "docs" }) |name| {
+        for ([_][]const u8{ "run.sh", "tool", "echo", "a/tool", "b/tool", "a", "b", "src", "docs" }) |name| {
             const path = self.dirPath(self.arena(), name) catch continue;
             if (linux.errno(linux.unlinkat(linux.AT.FDCWD, path.ptr, 0)) != .SUCCESS) {
                 _ = linux.unlinkat(linux.AT.FDCWD, path.ptr, linux.AT.REMOVEDIR);
@@ -790,6 +824,17 @@ test "a handler that closes stdout and keeps running is killed at the deadline" 
     try helper_proc.expectNoChildren();
 }
 
+test "a handler that reports on stderr is still read" {
+    var fixture = try Fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena();
+    // Debian's `command-not-found` prints its `apt install` advice to stderr.
+    const script = try scriptFile(arena, "advice.sh", "echo 'apt install sl' >&2\n");
+    defer _ = linux.unlink(script.ptr);
+    const output = runHandler(arena, &fixture.sh, "/bin/sh", script, 2000).?;
+    try testing.expectEqualStrings("sl", packageFrom(output).?);
+}
+
 test "a handler that floods its output is killed at the deadline" {
     var fixture = try Fixture.init();
     defer fixture.deinit();
@@ -842,6 +887,59 @@ test "a cd that failed suggests the closest sibling directory" {
 
     const hints = try fixture.collect(.{ .line = "cd srcc", .status = 1, .cwd = fixture.root });
     try testing.expectEqualStrings("no directory srcc — did you mean src?", hints[0]);
+}
+
+test "the chmod hint names the file found on PATH, quoted" {
+    var fixture = try Fixture.init();
+    defer fixture.deinit();
+    try fixture.writeFile("tool", "#!/bin/sh\n");
+    try fixture.sh.setEnv("PATH", fixture.root);
+
+    const hints = try fixture.collect(.{ .line = "tool", .status = 126, .cwd = "/" });
+    const want = try std.fmt.allocPrint(fixture.arena(), "tool is not executable — chmod +x {s}/tool", .{fixture.root});
+    try expectHint(hints, want);
+}
+
+test "a later executable on PATH means the first file is not to blame" {
+    var fixture = try Fixture.init();
+    defer fixture.deinit();
+    try fixture.makeDir("a");
+    try fixture.makeDir("b");
+    try fixture.writeFile("a/tool", "#!/bin/sh\n");
+    try fixture.writeFile("b/tool", "#!/bin/sh\n");
+    try fixture.makeExecutable("b/tool");
+    const path = try std.fmt.allocPrint(fixture.arena(), "{s}/a:{s}/b", .{ fixture.root, fixture.root });
+    try fixture.sh.setEnv("PATH", path);
+
+    const hints = try fixture.collect(.{ .line = "tool", .status = 1, .cwd = fixture.root });
+    try testing.expectEqual(@as(usize, 0), hints.len);
+}
+
+test "a builtin is never blamed on a same-named file on PATH" {
+    var fixture = try Fixture.init();
+    defer fixture.deinit();
+    try fixture.writeFile("echo", "x\n");
+    try fixture.sh.setEnv("PATH", fixture.root);
+
+    const hints = try fixture.collect(.{ .line = "echo hi", .status = 1, .cwd = fixture.root });
+    try testing.expectEqual(@as(usize, 0), hints.len);
+}
+
+test "a cd inside a compound line is not guessed at" {
+    var fixture = try Fixture.init();
+    defer fixture.deinit();
+    try fixture.makeDir("src");
+
+    const hints = try fixture.collect(.{ .line = "cd .; false srcc", .status = 1, .cwd = fixture.root });
+    try testing.expectEqual(@as(usize, 0), hints.len);
+}
+
+test "a cd directly under the root keeps the whole name" {
+    var fixture = try Fixture.init();
+    defer fixture.deinit();
+
+    const hints = try fixture.collect(.{ .line = "cd /etx", .status = 1, .cwd = fixture.root });
+    try testing.expectEqualStrings("no directory /etx — did you mean /etc?", hints[0]);
 }
 
 test "a cd that worked, or that names nothing close, stays quiet" {
