@@ -7,6 +7,17 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ## [Unreleased]
 
+### Added
+
+- Fish-style highlighting feedback: an argument that names an existing file
+  or directory is underlined (at most 16 checks per render), and an
+  unterminated quote or an unmatched `)` or `}` shows in the error colour.
+- Themable editor colours: `color_command`, `color_error`, `color_param`,
+  `color_quote`, `color_operator`, `color_comment`, `color_suggestion` and
+  `color_path` take colour names, `bold`, `dim`, `underline` or `#rrggbb`.
+- Alt-Right (also `ESC ESC [ C`) accepts one word of the suggestion at the
+  end of the line, and Alt-Left moves a word left.
+
 ## [0.7.0] - 2026-12-01
 
 ### Added

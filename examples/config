@@ -30,6 +30,16 @@ let git_prompt = true
 # let autosuggest = true      # inline history suggestions
 # let suggest = "context"     # rank them by directory and previous command; "recent" = newest match
 # let highlight = true        # syntax highlighting
+# Colours: names (black red green yellow blue magenta cyan white, bright-NAME),
+# bold, dim, underline, or #rrggbb; separate several with spaces.
+# let color_command = "bold green"
+# let color_error = "bold red"       # unknown commands, unterminated quotes
+# let color_param = ""               # arguments
+# let color_quote = "yellow"
+# let color_operator = "magenta"
+# let color_comment = "bright-black"
+# let color_suggestion = "bright-black"
+# let color_path = "underline"       # existing paths
 # let completion = true       # tab completion
 
 # --- aliases ----------------------------------------------------------------
