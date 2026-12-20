@@ -123,9 +123,18 @@ class Session:
 
     def wait_for_job_terminal(self, timeout=TIMEOUT):
         """Waits until a job rather than the shell owns the terminal, so a
-        control key sent next reaches that job instead of the editor."""
+        control key sent next reaches that job instead of the editor.
+
+        The previous job can still own the terminal for a moment after its
+        output arrives, so a foreign group alone does not prove the new line
+        was read: input typed then reaches the editor while it is still in raw
+        mode (no echo, no CR-to-NL), and the job later reads `text\\r` with no
+        line end. So it first waits for the command-start mark (OSC 133;C),
+        which the shell writes only after it has left raw mode. Callers clear
+        the buffer before sending the line."""
         shell_pgrp = os.getpgid(self.pid)
         deadline = time.time() + timeout
+        self.read_until(b"\x1b]133;C", timeout)
         while time.time() < deadline:
             try:
                 if os.tcgetpgrp(self.fd) != shell_pgrp:
@@ -463,6 +472,12 @@ def main():
     s.clear()
     s.send("(cat -; echo SUBSHELL_DONE)\r")
     switched = s.wait_for_job_terminal()
+    # The shell announced the command after leaving raw mode, so the job
+    # reads in the terminal's normal mode (a regression check for that order).
+    import termios
+    attrs = termios.tcgetattr(s.fd)
+    normal = bool(attrs[0] & termios.ICRNL) and bool(attrs[3] & termios.ICANON) and bool(attrs[3] & termios.ECHO)
+    check("the terminal is in normal mode once the command starts", normal, repr(attrs[:4]))
     s.drain(0.3)
     initial = strip_ansi(s.buf)
     initial_lines = [line.strip() for line in initial.replace(b"\r", b"").split(b"\n")]

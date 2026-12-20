@@ -152,6 +152,8 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ### Fixed
 
+- `fg` gives the job the terminal before it sends SIGCONT, as Bash does, so
+  a job that reads as soon as it resumes no longer stops again on SIGTTIN.
 - A background job killed by a signal is reported as Bash reports it. A
   shell without a terminal prints `NAME: line N: 4242 Killed  cmd` at the
   next line it reads (or at the end of the text), for `jobs`, `wait` and
