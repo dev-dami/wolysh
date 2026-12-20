@@ -581,6 +581,44 @@ class JobTableTests(unittest.TestCase):
         self.check(start + 'x=$(jobs); echo "[$x]"', keep_line=True)
         self.check(start + "( jobs; echo in ); echo out", keep_line=True)
 
+    def test_background_commands_ignore_interrupt_and_quit(self):
+        # POSIX: an asynchronous command of a shell without job control starts
+        # with SIGINT and SIGQUIT ignored. What it forks itself does not
+        # inherit that, and `set -m`, a coprocess and a trap in the child all
+        # lift it.
+        for sig in ("INT", "QUIT"):
+            self.check(f"sh -c 'kill -{sig} $$; echo alive' & wait; echo rc=$?")
+            self.check(f"sh -c 'kill -{sig} $$; echo alive' | cat & wait; echo rc=$?")
+            self.check(f"( sh -c 'kill -{sig} $PPID'; echo after ) & wait; echo rc=$?")
+            self.check(f"{{ sh -c 'kill -{sig} $PPID'; echo after; }} & wait; echo rc=$?")
+            self.check(f"f() {{ sh -c 'kill -{sig} $PPID'; echo after; }}; f & wait; echo rc=$?")
+            self.check(f"( trap 'echo got' {sig}; sh -c 'kill -{sig} $PPID'; echo after ) & wait; echo rc=$?")
+            self.check(f"coproc X {{ sh -c 'kill -{sig} $$; echo alive'; }}; cat <&${{X[0]}}; wait; echo rc=$?")
+        # What a background subshell or list forks keeps the default action.
+        self.check("( sh -c 'kill -INT $$; echo alive' ) & wait; echo rc=$?")
+        self.check("true && sh -c 'kill -INT $$; echo alive' & wait; echo rc=$?")
+        self.check("grep SigIgn /proc/self/status & wait")
+        self.check("{ grep SigIgn /proc/self/status; } & wait")
+
+    def test_kill_notice_names_the_line_bash_has_read(self):
+        # Bash has read a whole compound command before it runs, so a notice
+        # raised inside it names the closing `)`, `}`, `fi` or `done`; a
+        # `for`, `case` or function names its own header line.
+        start = "sleep 5 &\n"
+        body = "kill -9 $!\n  sleep 0.2\n"
+        forms = [
+            "{ " + body + "}",
+            "( " + body + ")",
+            "if true; then " + body + "fi",
+            "while true; do " + body + "  break\ndone",
+            "for i in 1; do " + body + "done",
+            "case 1 in 1) " + body + ";;\nesac",
+            "f() { " + body + "}\nf",
+            "{ kill -9 $!; sleep 0.2\n  for i in 1\n  do\n  :\n  done\n  :\n  }",
+        ]
+        for form in forms:
+            self.check(start + form + "\necho end", keep_line=True)
+
     def test_fg_and_bg_without_job_control(self):
         self.check("fg; echo rc=$?; bg; echo rc=$?; sleep 5 & sleep 0.1; fg %1; echo rc=$?; bg %1; echo rc=$?; kill %1")
 

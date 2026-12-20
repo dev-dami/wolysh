@@ -664,7 +664,9 @@ fn startBackground(
     // A script that starts many jobs must not keep the finished ones as
     // zombies until it next waits; their statuses stay for `wait` and `jobs`.
     sh.collectExits();
-    const launched = proc.launch(arena, stages, .{}) catch |err| return expression_error(sh, err);
+    // A shell without job control starts asynchronous commands with SIGINT
+    // and SIGQUIT ignored, as Bash does (`setup_async_signals`).
+    const launched = proc.launch(arena, stages, .{ .ignore_interrupts = !sh.job_control and !sh.options.monitor }) catch |err| return expression_error(sh, err);
     const last_pid = launched.pids[launched.pids.len - 1];
     sh.last_bg_pid = last_pid;
 

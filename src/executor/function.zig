@@ -52,6 +52,8 @@ pub fn run(
     const saved_return = sh.return_pending;
     const saved_code = sh.return_code;
     const saved_line = sh.current_line;
+    const saved_notice = sh.notice_line;
+    if (declaration.line != 0) sh.notice_line = declaration.line;
     sh.beginScope() catch return 1;
     const saved_positional = sh.pushPositional(if (argv.len > 1) argv[1..] else &.{});
     sh.return_pending = false;
@@ -63,6 +65,7 @@ pub fn run(
         sh.return_pending = saved_return;
         sh.return_code = saved_code;
         sh.current_line = saved_line;
+        sh.notice_line = saved_notice;
     }
     sh.pushFrame(name, saved_line, sh.getFuncFile(name)) catch return 1;
     defer sh.popFrame();

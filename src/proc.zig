@@ -74,6 +74,11 @@ pub const LaunchOptions = struct {
     /// printed something reaches the job and not a shell that has not yet
     /// called `tcsetpgrp` in the parent.
     terminal_fd: i32 = -1,
+    /// An asynchronous command of a shell without job control starts with
+    /// SIGINT and SIGQUIT ignored, as POSIX requires and Bash does. What the
+    /// child itself forks gets the default dispositions again, and a `trap`
+    /// in the child can still catch them.
+    ignore_interrupts: bool = false,
 };
 
 pub const Launched = struct {
@@ -451,7 +456,7 @@ pub fn waitAny(flags: u32) ?ChildEvent {
 
 /// `group` is the process group to join: 0 makes this child the leader of a
 /// new one, null keeps the shell's.
-fn childRun(stage: Stage, fd_in: i32, fd_out: i32, pipes: []const [2]i32, group: ?i32, terminal_fd: i32) noreturn {
+fn childRun(stage: Stage, fd_in: i32, fd_out: i32, pipes: []const [2]i32, group: ?i32, terminal_fd: i32, ignore_interrupts: bool) noreturn {
     // Both parent and child call setpgid so neither has to win the race.
     if (group) |pgid| {
         _ = linux.setpgid(0, pgid);
@@ -462,6 +467,10 @@ fn childRun(stage: Stage, fd_in: i32, fd_out: i32, pipes: []const [2]i32, group:
         }
     }
     resetSignals();
+    if (ignore_interrupts) {
+        setHandler(.INT, linux.SIG.IGN);
+        setHandler(.QUIT, linux.SIG.IGN);
+    }
 
     const sources = [3]i32{ fd_in, fd_out, stage.stdio.err };
     var cross_standard = false;
@@ -719,7 +728,7 @@ fn supervise(stage: Stage, alive: i32, limit_ms: u64) noreturn {
     if (linux.errno(rc) != .SUCCESS) killOwnGroup();
     if (rc == 0) {
         sys.closeFd(alive);
-        childRun(stage, stage.stdio.in, stage.stdio.out, &.{}, null, -1);
+        childRun(stage, stage.stdio.in, stage.stdio.out, &.{}, null, -1, false);
     }
     const child: i32 = @intCast(rc);
     // A forked child has no timer, so only the supervisor carries it. The
@@ -813,7 +822,7 @@ pub fn launch(arena: std.mem.Allocator, stages: []const Stage, options: LaunchOp
             return error.ForkFailed;
         }
         const pid: i32 = @intCast(rc);
-        if (pid == 0) childRun(stage, fd_in, fd_out, pipes.items, if (options.new_group) pgid else null, options.terminal_fd);
+        if (pid == 0) childRun(stage, fd_in, fd_out, pipes.items, if (options.new_group) pgid else null, options.terminal_fd, options.ignore_interrupts);
 
         pids[idx] = pid;
         if (options.new_group) {

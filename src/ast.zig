@@ -121,6 +121,10 @@ pub const Pipeline = struct {
     negate: bool = false,
     /// Source line of the pipeline's first word, for `$LINENO`.
     line: u32 = 0,
+    /// Source line of the last token of the whole list, where Bash's reader
+    /// stands once it has read the command (the closing `)`, `}`, `fi` or
+    /// `done` of a compound). Kill notices name it. 0 when not recorded.
+    end_line: u32 = 0,
     time: TimeMode = .none,
 };
 

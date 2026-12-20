@@ -178,6 +178,14 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 - `select` with an empty list (`select x; do ...; done` with no positional
   parameters) no longer prints the prompt: the loop does not run and exits 0,
   as in Bash.
+- A background command (`cmd &`) in a shell without job control (a script
+  or `-c`, not `set -m`) now starts with SIGINT and SIGQUIT ignored, as
+  POSIX requires and Bash does. What it forks itself, a coprocess, and a
+  `trap` in a background subshell are unaffected.
+- A kill notice for a job that ended inside a multi-line `( )`, `{ }`, `if`
+  or `while` names the line of its closing token, and one inside a `for`,
+  `case` or function the header line, as Bash's reader does, not the line of
+  the inner command.
 - `wsh -c` (and `-i -c`) now execs its last simple external command, as
   Bash does when nothing is left to do after it: the parent sees the
   program's own exit or signal (not `128+n`), and the program's `$PPID` is
