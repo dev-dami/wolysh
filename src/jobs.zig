@@ -171,7 +171,9 @@ pub fn formatJob(buf: []u8, job: *const Job, mark: u8, format: Format) []const u
         var before_buf: [32]u8 = undefined;
         const this_text = if (ends) exitText(job.exits[index].?, &this_buf) else "";
         const before_text = if (ends) exitText(job.exits[index - 1].?, &before_buf) else "";
-        if (ends and !std.mem.eql(u8, this_text, before_text)) {
+        // A core dump on one of two same-signal results still shows.
+        const same_core = ends and job.exits[index].?.core == job.exits[index - 1].?.core;
+        if (ends and !(std.mem.eql(u8, this_text, before_text) and same_core)) {
             writeStatus(&w, this_text, job.exits[index].?.core);
         } else {
             w.splatByteAll(' ', state_width - 2) catch {};
@@ -654,5 +656,24 @@ test "job lines follow Bash's layout" {
     try std.testing.expectEqualStrings(
         "[1]+  Segmentation fault      (core dumped) sleep 1 | cat\n",
         formatJob(&buf, job, '+', .short),
+    );
+}
+
+test "a core dump on only the second of two same-signal processes still shows" {
+    const a = std.testing.allocator;
+    var table = Table{};
+    defer table.deinit(a);
+
+    const job = try table.add(a, 4242, &.{ 4242, 4243 }, "sleep 1 | cat", false);
+    job.pids[0] = 0;
+    job.pids[1] = 0;
+    job.state = .done;
+    job.signal = 11;
+    job.exits[0] = .{ .status = 139, .signal = 11 };
+    job.exits[1] = .{ .status = 139, .signal = 11, .core = true };
+    var buf: [256]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        " 4242 Segmentation fault      sleep 1\n      4243 Segmentation fault      (core dumped) | cat\n",
+        formatJob(&buf, job, ' ', .notice),
     );
 }
