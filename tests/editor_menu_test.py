@@ -234,9 +234,14 @@ class Wsh:
         os.kill(self.pid, signal.SIGWINCH)
         self.settle()
 
-    def settle(self, quiet=0.15, limit=3.0):
-        end = time.time() + limit
-        last = time.time()
+    def settle(self, quiet=0.15, limit=3.0, first=0.0):
+        """Reads output until it has been quiet for `quiet` seconds. A busy
+        machine can delay wsh's reply by more than `quiet`, so with `first`
+        the wait is also held open until the first byte of the reply
+        arrives (or `first` seconds pass, for keys that print nothing)."""
+        end = time.time() + limit + first
+        start = last = time.time()
+        got = first == 0.0
         while time.time() < end:
             ready, _, _ = select.select([self.fd], [], [], 0.03)
             if ready:
@@ -248,12 +253,16 @@ class Wsh:
                     return
                 self.screen.feed(chunk)
                 last = time.time()
-            elif time.time() - last > quiet:
+                got = True
+            elif got and time.time() - last > quiet:
                 return
+            elif not got and time.time() - start > first:
+                got = True
+                last = time.time()
 
     def send(self, data):
         os.write(self.fd, data)
-        self.settle()
+        self.settle(0.25, first=2.0)
 
     def type(self, text):
         for ch in text.encode():
