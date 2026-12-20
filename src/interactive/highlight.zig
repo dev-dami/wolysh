@@ -153,6 +153,7 @@ fn writeCommandWord(out: *std.Io.Writer, sh: *Shell, word: []const u8) !void {
     const colour: []const u8 = if (builtins.isBuiltin(word) or
         sh.getFunc(word) != null or
         sh.getAlias(word) != null or
+        sh.getAbbr(word) != null or
         isExecBuiltin(word))
         bold ++ cyan
     else if (resolves(sh, word))

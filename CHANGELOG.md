@@ -7,6 +7,12 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ## [Unreleased]
 
+### Added
+
+- `abbr` defines fish-style abbreviations. The editor expands one in command
+  position when you press Space or Enter, so you see the full text first and
+  history records it. `abbr -l`, `-e` and `-q` list, erase and query them.
+
 ## [0.7.0] - 2026-12-01
 
 ### Added

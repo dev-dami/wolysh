@@ -28,6 +28,7 @@ const wcwidth = @import("wcwidth.zig");
 const histexpand = @import("histexpand.zig");
 const vi = @import("vi.zig");
 const bindings = @import("bindings.zig");
+const abbr = @import("abbr.zig");
 const pager = @import("pager.zig");
 
 const Shell = shellmod.Shell;
@@ -789,7 +790,7 @@ pub const Editor = struct {
 
     fn runFunction(self: *Editor, function: bindings.Function, key: Key) Outcome {
         switch (function) {
-            .accept_line => return .accept,
+            .accept_line => return self.acceptLine(),
             .abort => {},
             .backward_char => self.moveLeft(),
             .backward_delete_char => self.deleteBefore(),
@@ -867,7 +868,8 @@ pub const Editor = struct {
 
     fn handleControlOrByte(self: *Editor, b: u8) Outcome {
         switch (b) {
-            '\r', '\n' => return .accept,
+            '\r', '\n' => return self.acceptLine(),
+            ' ' => self.typeSpace(),
             3 => return self.cancelLine(),
             4 => return self.endOfInput(), // Ctrl-D
             1 => self.moveLineStart(), // Ctrl-A
@@ -894,6 +896,32 @@ pub const Editor = struct {
             },
         }
         return .handled;
+    }
+
+    /// Enter: expands an abbreviation in the last word, then accepts the line.
+    pub fn acceptLine(self: *Editor) Outcome {
+        _ = self.expandAbbr(self.buf.items.len);
+        return .accept;
+    }
+
+    /// Space: expands an abbreviation before the cursor, then inserts the
+    /// blank. An expansion is its own undo step, so undo brings back the
+    /// abbreviation as typed.
+    fn typeSpace(self: *Editor) void {
+        const expanded = self.expandAbbr(self.cursor);
+        self.insertSlice(" ");
+        self.this_command = if (expanded) .other else .insert;
+    }
+
+    /// Replaces the abbreviation ending at `at` with its expansion and puts
+    /// the cursor after it.
+    fn expandAbbr(self: *Editor, at: usize) bool {
+        const m = abbr.find(self.sh, self.buf.items, at) orelse return false;
+        const text = self.sh.gpa.dupe(u8, m.expansion) catch return false;
+        defer self.sh.gpa.free(text);
+        self.buf.replaceRange(self.sh.gpa, m.start, m.end - m.start, text) catch return false;
+        self.cursor = m.start + text.len;
+        return true;
     }
 
     /// Ctrl-D: end of input on an empty line, otherwise delete forward.
@@ -2351,6 +2379,32 @@ test "undo restores earlier states" {
     _ = ed.handleKey(.{ .byte = 24 }); // Ctrl-X Ctrl-U
     _ = ed.handleKey(.{ .byte = 21 });
     try testing.expectEqualStrings("", ed.buf.items);
+}
+
+test "abbreviations expand on space and enter, and undo restores them" {
+    var sh = try Shell.initBare(testing.allocator);
+    defer sh.deinit();
+    try sh.setAbbr("gco", "git checkout");
+    var ed = Editor.init(&sh, -1, -1);
+    defer ed.deinit();
+
+    typeText(&ed, "gco ");
+    try testing.expectEqualStrings("git checkout ", ed.buf.items);
+    try testing.expectEqual(ed.buf.items.len, ed.cursor);
+    _ = ed.handleKey(.{ .byte = 31 });
+    try testing.expectEqualStrings("gco", ed.buf.items);
+
+    ed.setLine("ls | gco");
+    try testing.expectEqual(Outcome.accept, ed.handleKey(.{ .byte = '\r' }));
+    try testing.expectEqualStrings("ls | git checkout", ed.buf.items);
+
+    ed.setLine("echo gco");
+    typeText(&ed, " ");
+    try testing.expectEqualStrings("echo gco ", ed.buf.items);
+    ed.setLine("'gco");
+    typeText(&ed, "'");
+    typeText(&ed, " ");
+    try testing.expectEqualStrings("'gco' ", ed.buf.items);
 }
 
 test "yank-last-arg walks back through history" {

@@ -61,6 +61,7 @@ test {
     _ = @import("interactive/wcwidth.zig");
     _ = @import("interactive/histexpand.zig");
     _ = @import("interactive/highlight.zig");
+    _ = @import("interactive/abbr.zig");
     _ = @import("interactive/term.zig");
     _ = @import("interactive/vi.zig");
     _ = @import("interactive/complete.zig");

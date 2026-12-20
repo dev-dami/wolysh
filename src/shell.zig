@@ -190,6 +190,9 @@ pub const Shell = struct {
     /// Functions locked by `readonly -f`; they cannot be redefined or unset.
     readonly_funcs: std.StringHashMap(void),
     aliases: std.StringHashMap([]const u8),
+    /// Fish-style abbreviations (`abbr`): name to expansion. Only the line
+    /// editor expands them, as you type.
+    abbrs: std.StringHashMap([]const u8),
     /// Names locked by `readonly`; `setVar`/`setEnv` refuse to rebind them.
     readonly: std.StringHashMap(void),
     /// `declare -i/-l/-u` attributes, applied by `setVar` on every assignment.
@@ -357,6 +360,7 @@ pub const Shell = struct {
             .exported_funcs = std.StringHashMap(void).init(gpa),
             .readonly_funcs = std.StringHashMap(void).init(gpa),
             .aliases = std.StringHashMap([]const u8).init(gpa),
+            .abbrs = std.StringHashMap([]const u8).init(gpa),
             .readonly = std.StringHashMap(void).init(gpa),
             .attrs = std.StringHashMap(Attrs).init(gpa),
             .jobs = .{},
@@ -470,6 +474,13 @@ pub const Shell = struct {
             self.gpa.free(entry.value_ptr.*);
         }
         self.aliases.deinit();
+
+        var abit = self.abbrs.iterator();
+        while (abit.next()) |entry| {
+            self.gpa.free(entry.key_ptr.*);
+            self.gpa.free(entry.value_ptr.*);
+        }
+        self.abbrs.deinit();
 
         var rit = self.readonly.iterator();
         while (rit.next()) |entry| self.gpa.free(entry.key_ptr.*);
@@ -1155,6 +1166,32 @@ pub const Shell = struct {
 
     pub fn getAlias(self: *const Shell, name: []const u8) ?[]const u8 {
         return self.aliases.get(name);
+    }
+
+    pub fn setAbbr(self: *Shell, name: []const u8, val: []const u8) !void {
+        const owned = try self.gpa.dupe(u8, val);
+        errdefer self.gpa.free(owned);
+        const gop = try self.abbrs.getOrPut(name);
+        if (gop.found_existing) {
+            self.gpa.free(gop.value_ptr.*);
+        } else {
+            gop.key_ptr.* = self.gpa.dupe(u8, name) catch |err| {
+                _ = self.abbrs.remove(name);
+                return err;
+            };
+        }
+        gop.value_ptr.* = owned;
+    }
+
+    pub fn getAbbr(self: *const Shell, name: []const u8) ?[]const u8 {
+        return self.abbrs.get(name);
+    }
+
+    pub fn eraseAbbr(self: *Shell, name: []const u8) bool {
+        const kv = self.abbrs.fetchRemove(name) orelse return false;
+        self.gpa.free(kv.key);
+        self.gpa.free(kv.value);
+        return true;
     }
 
     // --- working directory --------------------------------------------------

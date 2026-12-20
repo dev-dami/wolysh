@@ -422,5 +422,33 @@ class InteractiveReadTests(unittest.TestCase):
         s.send("x")
         self.assertTrue(s.read_until(b"|key=x"), strip_ansi(s.buf))
 
+class AbbrTests(unittest.TestCase):
+    def test_add_list_query_and_erase(self):
+        script = (
+            "abbr -a gco git checkout; abbr gp git push; abbr -a q \"it's ok\"; "
+            "abbr -l; abbr -q gco; echo q=$?; abbr -q nope; echo q=$?; "
+            "abbr -e gco; echo e=$?; abbr -q gco; echo q=$?; abbr -e gco 2>/dev/null; echo e=$?"
+        )
+        out = run_shell(script).stdout.decode()
+        self.assertEqual(
+            out,
+            "abbr -a gco 'git checkout'\nabbr -a gp 'git push'\nabbr -a q 'it'\\''s ok'\n"
+            "q=0\nq=1\ne=0\nq=1\ne=1\n",
+        )
+
+    def test_list_output_can_be_run_again(self):
+        script = "abbr -a a 'x y'; abbr --show > /tmp/wsh-abbr-$$; abbr -e a; . /tmp/wsh-abbr-$$; rm /tmp/wsh-abbr-$$; abbr"
+        self.assertEqual(run_shell(script).stdout.decode(), "abbr -a a 'x y'\n")
+
+    def test_nothing_expands_outside_the_editor(self):
+        result = run_shell("abbr -a gco echo expanded; gco hi")
+        self.assertEqual(result.returncode, 127)
+        self.assertEqual(result.stdout, b"")
+
+    def test_bad_usage(self):
+        self.assertEqual(run_shell("abbr -a onlyname").returncode, 2)
+        self.assertEqual(run_shell("abbr --bogus").returncode, 2)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -282,8 +282,22 @@ remains. Already completed jobs retain their exit status until consumed.
 Interactive shells define `la` as `ls -A` and `lh` as `ls -lh` by default;
 configuration can override either alias.
 
+### Abbreviations
+
+`abbr -a NAME EXPANSION...` (or `abbr NAME EXPANSION...`) defines a
+fish-style abbreviation. Unlike an alias, the editor replaces it as you type:
+Space or Enter after `NAME` in command position (the first word of a line, or
+the first after `|`, `&&`, `||` or `;`) swaps in the expansion, so you see the
+full text before it runs and history records it. Quoted or escaped words never
+expand. Space puts the cursor after the expansion and a space; undo
+(Ctrl-_) brings back the abbreviation as you typed it. `abbr`, `abbr -l` and
+`abbr --show` list definitions as re-runnable `abbr -a` lines, `abbr -e NAME`
+erases one, and `abbr -q NAME` exits 0 if it exists. The highlighter shows an
+abbreviation in command position as a valid command. Scripts and `wsh -c`
+accept the builtin, but nothing expands there.
+
 Builtins include `cd`, `pwd`, `echo`, `print`, `printf`, `exit`, `export`,
-`unset`, `alias`, `unalias`, `jobs`, `fg`, `bg`, `wait`, `parallel`, `out`, `history`, `read`,
+`unset`, `alias`, `unalias`, `abbr`, `jobs`, `fg`, `bg`, `wait`, `parallel`, `out`, `history`, `read`,
 `test`, `source`, `eval`, `shift`, `type`, `command`, `builtin`, `local`,
 `readonly`, `trap`, `umask`, `kill`, `exec`, `pushd`, `popd`, `dirs`, `fc`,
 `enable`, `bind`, `caller`, `compopt`, `suspend`, and `:`.
