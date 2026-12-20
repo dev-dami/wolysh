@@ -796,9 +796,11 @@ fn commandNames(sh: *Shell, arena: Allocator, prefix: []const u8, out: *std.Arra
         try out.append(arena, try arena.dupe(u8, name.*));
     }
 
-    // Functions that `NAME.wsh` in the function path would define.
+    // Functions that `NAME.wsh` in the function path would define. The list
+    // is not narrowed here: its own check is a case-sensitive prefix, which
+    // would drop what the active match mode (`wordMatches`) still accepts.
     var autoloadable: std.ArrayList([]const u8) = .empty;
-    try autoload.names(sh, arena, prefix, &autoloadable);
+    try autoload.names(sh, arena, "", &autoloadable);
     for (autoloadable.items) |name| {
         if (!wordMatches(name, prefix) or seen.contains(name)) continue;
         try seen.put(name, {});
@@ -3211,6 +3213,38 @@ test "menu descriptions name each command's kind" {
     try testing.expectEqualStrings("command", descriptions[5]);
     try testing.expectEqualStrings("directory", descriptions[6]);
     try testing.expectEqualStrings("", descriptions[7]);
+}
+
+test "an autoloadable function completes in every match mode" {
+    var sh = try Shell.initBare(testing.allocator);
+    defer sh.deinit();
+    sh.interactive = true; // autoload lookup is off outside an interactive shell
+    try sh.setEnv("PATH", "/nonexistent");
+    const dir = try std.fmt.allocPrintSentinel(testing.allocator, "/tmp/wsh-complete-autoload-{d}", .{linux.getpid()}, 0);
+    defer testing.allocator.free(dir);
+    _ = linux.mkdir(dir.ptr, 0o700);
+    const file = try std.fmt.allocPrintSentinel(testing.allocator, "{s}/hello.wsh", .{dir}, 0);
+    defer testing.allocator.free(file);
+    defer {
+        _ = linux.unlink(file.ptr);
+        _ = linux.rmdir(dir.ptr);
+    }
+    try testing.expect(fs.writeFile(file, "hello() { echo hi; }\n"));
+    try sh.setEnv("wsh_function_path", dir);
+
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    for ([_][]const u8{ "HeL", "ell" }) |typed| {
+        const res = try complete(&sh, arena, typed, typed.len);
+        var found = false;
+        for (res.items) |item| {
+            if (std.mem.eql(u8, item, "hello ")) found = true;
+        }
+        if (!found) std.debug.print("'{s}' did not complete hello ({d} items)\n", .{ typed, res.items.len });
+        try testing.expect(found);
+    }
 }
 
 test "command completion offers keywords, as Bash does" {
