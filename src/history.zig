@@ -625,7 +625,7 @@ fn readFile(allocator: std.mem.Allocator, path: []const u8) !?[]u8 {
 
 /// Creates the directories leading to `path`, private to the user as the XDG
 /// base directory specification asks.
-fn makeParents(allocator: std.mem.Allocator, path: []const u8) !void {
+pub fn makeParents(allocator: std.mem.Allocator, path: []const u8) !void {
     const parent = std.fs.path.dirname(path) orelse return;
     const z = try allocator.dupeZ(u8, parent);
     defer allocator.free(z);

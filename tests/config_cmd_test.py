@@ -1,0 +1,114 @@
+#!/usr/bin/env python3
+"""End-to-end checks for `wsh config`: list, get, set, unset, path and edit,
+with XDG_CONFIG_HOME pointed at a temporary directory."""
+import os
+import pathlib
+import subprocess
+import tempfile
+import unittest
+
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+SHELL = ROOT / "zig-out" / "bin" / "wsh"
+
+SETTINGS = [
+    "prompt", "git_prompt", "autosuggest", "suggest", "highlight",
+    "completion", "autocomplete", "node_bin", "node_switch", "history_limit",
+]
+
+
+class ConfigCommandTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.home = pathlib.Path(self.tmp.name)
+        self.config = self.home / "cfg" / "wsh" / "config"
+
+    def wsh(self, *args, **env):
+        e = dict(os.environ)
+        e.update(HOME=str(self.home), XDG_CONFIG_HOME=str(self.home / "cfg"))
+        e.update(env)
+        return subprocess.run(
+            [str(SHELL), "config", *args],
+            capture_output=True, text=True, env=e, timeout=20,
+        )
+
+    def test_list_shows_every_setting_with_defaults(self):
+        for args in ((), ("list",)):
+            r = self.wsh(*args)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            names = [l.split()[0] for l in r.stdout.splitlines()[1:11]]
+            self.assertEqual(names, SETTINGS)
+            self.assertIn("default", r.stdout.splitlines()[2])
+            self.assertIn(str(self.config), r.stdout)
+
+    def test_set_get_unset_round_trip(self):
+        r = self.wsh("set", "git_prompt", "false")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.wsh("get", "git_prompt").stdout, "false\n")
+        text = self.config.read_text()
+        self.assertIn("# set by wsh config\nlet git_prompt = false\n", text)
+        self.assertIn("false", [l.split()[1] for l in self.wsh().stdout.splitlines() if l.startswith("git_prompt")])
+
+        self.wsh("set", "suggest", "recent")
+        self.assertIn('let suggest = "recent"', self.config.read_text())
+        self.assertEqual(self.wsh("get", "suggest").stdout, "recent\n")
+
+        r = self.wsh("unset", "git_prompt")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.wsh("get", "git_prompt").stdout, "true\n")
+        self.assertNotIn("git_prompt", self.config.read_text())
+
+    def test_set_replaces_an_existing_line_in_place(self):
+        self.config.parent.mkdir(parents=True)
+        self.config.write_text("alias ll = ls -l\nlet highlight = true # keep\nalias gs = git status\n")
+        self.assertEqual(self.wsh("set", "highlight", "false").returncode, 0)
+        self.assertEqual(
+            self.config.read_text(),
+            "alias ll = ls -l\nlet highlight = false\nalias gs = git status\n",
+        )
+
+    def test_invalid_values_are_rejected(self):
+        for name, value in (("git_prompt", "maybe"), ("suggest", "newest"), ("history_limit", "0"), ("history_limit", "x")):
+            r = self.wsh("set", name, value)
+            self.assertEqual(r.returncode, 2, (name, value, r.stderr))
+            self.assertIn(name, r.stderr)
+        self.assertFalse(self.config.exists())
+
+    def test_unknown_name_suggests_the_closest(self):
+        r = self.wsh("get", "git_promt")
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("did you mean 'git_prompt'", r.stderr)
+        r = self.wsh("set", "zzzzzzzz", "true")
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("unknown setting", r.stderr)
+
+    def test_computed_values_are_flagged(self):
+        self.config.parent.mkdir(parents=True)
+        self.config.write_text("let history_limit = $LIMIT\n")
+        self.assertIn("*", self.wsh().stdout)
+        self.assertIn("may be computed", self.wsh("get", "history_limit").stderr)
+
+    def test_path_and_edit(self):
+        self.assertEqual(self.wsh("path").stdout, f"{self.config}\n")
+        r = self.wsh("edit", EDITOR="echo editing", VISUAL="")
+        self.assertEqual(r.stdout, f"editing {self.config}\n")
+        self.assertTrue(self.config.parent.is_dir())
+
+    def test_a_fresh_interactive_shell_honours_a_set_value(self):
+        self.assertEqual(self.wsh("set", "history_limit", "123").returncode, 0)
+        e = dict(os.environ, HOME=str(self.home), XDG_CONFIG_HOME=str(self.home / "cfg"))
+        r = subprocess.run(
+            [str(SHELL), "-i", "-c", "echo $history_limit"],
+            capture_output=True, text=True, env=e, timeout=20,
+        )
+        self.assertEqual(r.stdout.strip(), "123", r.stderr)
+
+    def test_help_lists_the_subcommand(self):
+        r = subprocess.run([str(SHELL), "--help"], capture_output=True, text=True, timeout=20)
+        self.assertIn("wsh config", r.stdout)
+        self.assertEqual(self.wsh("--help").returncode, 0)
+
+
+if __name__ == "__main__":
+    unittest.main()

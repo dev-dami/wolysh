@@ -7,6 +7,13 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ## [Unreleased]
 
+### Added
+
+- `wsh config` lists every interactive setting with its value, default and
+  meaning, and `get`, `set`, `unset`, `path` and `edit` change the config
+  file without opening it. `set` checks the value's type and rewrites the
+  file atomically; a mistyped name suggests the closest setting.
+
 ## [0.7.0] - 2026-12-01
 
 ### Added

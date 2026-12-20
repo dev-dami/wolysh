@@ -20,6 +20,7 @@ const stdin_script = @import("stdin_script.zig");
 const histexpand = @import("interactive/histexpand.zig");
 const agent = @import("agent/cli.zig");
 const update = @import("update.zig");
+const config_cmd = @import("config_cmd.zig");
 
 const Shell = shellmod.Shell;
 
@@ -35,6 +36,7 @@ const help_text =
     \\       wsh run status|wait|logs|kill|rm ...
     \\       wsh session new|ls|exec|attach|kill ...
     \\       wsh update [--check] [--force]
+    \\       wsh config [list|get|set|unset|path|edit]
     \\
     \\options:
     \\  -c               run the first argument as a command; the next one is $0
@@ -92,6 +94,9 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     }
     if (argv.len >= 2 and eql(argv[1], "update")) {
         return update.main(gpa, argv[2..], init.environ.block.slice.ptr);
+    }
+    if (argv.len >= 2 and eql(argv[1], "config")) {
+        return config_cmd.main(gpa, argv[2..], init.environ.block.slice.ptr);
     }
 
     var options = Options{};
