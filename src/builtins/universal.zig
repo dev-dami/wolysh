@@ -242,10 +242,14 @@ fn pathAdd(ctx: Ctx, arena: Allocator) u8 {
 
     const merged = if (append) std.mem.concat(arena, []const u8, &.{ current, added.items }) else std.mem.concat(arena, []const u8, &.{ added.items, current });
     const joined = store.joinList(arena, merged catch return 1) catch return 1;
-    ctx.sh.setEnv("PATH", joined) catch return 1;
-    if (session) return status;
+    if (session) {
+        ctx.sh.setEnv("PATH", joined) catch return 1;
+        return status;
+    }
 
-    // The list is read, changed and stored back: hold the store lock across
+    // PATH changes only once the store write has succeeded, so a lock or
+    // storage failure leaves it as it was and a retry is not seen as
+    // "already present". The list is read, changed and stored back: hold the store lock across
     // all of it so a concurrent shell's change is not lost.
     const lock = lockStore(ctx, arena) orelse return 1;
     defer lock.release();
@@ -258,6 +262,7 @@ fn pathAdd(ctx: Ctx, arena: Allocator) u8 {
         ctx.err("wsh: path: cannot save wsh_user_paths\n");
         return 1;
     }
+    ctx.sh.setEnv("PATH", joined) catch return 1;
     return status;
 }
 
@@ -291,11 +296,11 @@ fn pathRemove(ctx: Ctx, arena: Allocator) u8 {
         }
     }
     const joined = store.joinList(arena, current.items) catch return 1;
-    ctx.sh.setEnv("PATH", joined) catch return 1;
     if (stored_changed and !saveStoredPaths(ctx, arena, stored.items)) {
         ctx.err("wsh: path: cannot save wsh_user_paths\n");
         return 1;
     }
+    ctx.sh.setEnv("PATH", joined) catch return 1;
     return status;
 }
 

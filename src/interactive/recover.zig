@@ -784,12 +784,15 @@ test "a handler that closes stdout and keeps running is killed at the deadline" 
     try testing.expect(elapsed < 1500);
     const bytes = (try fs.readFileAlloc(arena, pidfile, 64)).?;
     const child = try std.fmt.parseInt(i32, std.mem.trim(u8, bytes, " \n"), 10);
+    // A zombie counts as dead (kill(pid, 0) succeeds on one); a live process
+    // does not.
     var tries: usize = 0;
     while (tries < 100) : (tries += 1) {
-        if (linux.errno(linux.kill(child, @enumFromInt(0))) != .SUCCESS) break;
+        if (!helper_proc.pidAlive(child)) break;
         _ = linux.nanosleep(&.{ .sec = 0, .nsec = 5_000_000 }, null);
     }
-    try testing.expect(linux.errno(linux.kill(child, @enumFromInt(0))) != .SUCCESS);
+    try testing.expect(!helper_proc.pidAlive(child));
+    try helper_proc.expectNoChildren();
 }
 
 test "a handler that floods its output is killed at the deadline" {
