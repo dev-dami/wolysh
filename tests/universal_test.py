@@ -192,6 +192,23 @@ class PathBuiltin(UniversalCase):
             f"  3  {self.a}  (duplicate)",
         ])
 
+    def test_empty_path_components_survive_edits(self):
+        # An empty component is the working directory, as in Bash.
+        got = self.wsh(f"path add --session {self.a}; echo \"$PATH\"", PATH=":/usr/bin:").stdout.strip()
+        self.assertEqual(got, f"{self.a}::/usr/bin:")
+        got = self.wsh(f"path add --session {self.a}; path remove {self.a}; echo \"$PATH\"",
+                       PATH=":/usr/bin:").stdout.strip()
+        self.assertEqual(got, ":/usr/bin:")
+
+    def test_remove_drops_every_stored_spelling(self):
+        # `a` and its absolute form are two stored entries for one directory.
+        self.store.parent.mkdir(parents=True)
+        self.store.write_text(f"-\twsh_user_paths\t{self.a}:a\n")
+        r = self.fresh(f"cd {self.home}; path remove a; echo \"$PATH\"")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn("wsh_user_paths", self.store.read_text())
+        self.assertEqual(r.stdout.strip(), BASE_PATH)
+
     def test_usage_errors(self):
         for script in ("path", "path add", "path remove", "path bogus", "path add --nope x"):
             self.assertEqual(self.wsh(script).returncode, 2, script)
@@ -213,6 +230,27 @@ class CrossSession(UniversalCase):
             self.assertEqual(two.run("universal -e SHARED"), (0, b""))
             one.run("true")
             self.assertEqual(one.run("echo [$SHARED]"), (0, b"[]\n"))
+        finally:
+            one.close()
+            two.close()
+
+    def test_path_add_keeps_a_change_made_elsewhere_since_the_last_prompt(self):
+        b, c = self.home / "bin-b", self.home / "bin-c"
+        b.mkdir()
+        c.mkdir()
+        one, two = self.start(), self.start()
+        try:
+            self.assertIsNotNone(one.wait_prompt())
+            self.assertIsNotNone(two.wait_prompt())
+            two.run(f"path add {b}")
+            one.run(f"path add {c}")  # no prompt has been drawn in `one` since
+            one.run("true")
+            status, out = one.run("echo $PATH")
+            self.assertEqual(out.decode().strip(), f"{c}:{b}:{BASE_PATH}")
+            two.run(f"path remove {c}")
+            one.run("true")
+            two.run("true")
+            self.assertEqual(two.run("echo $PATH")[1].decode().strip(), f"{b}:{BASE_PATH}")
         finally:
             one.close()
             two.close()
@@ -364,6 +402,22 @@ class StoreRobustness(UniversalCase):
 
 
 class UniversalUnreadableStore(UniversalCase):
+    def test_a_fifo_store_does_not_stall_startup(self):
+        self.store.parent.mkdir(parents=True)
+        os.mkfifo(self.store)
+        r = self.fresh("echo ok")
+        self.assertEqual(r.stdout, "ok\n", r.stderr)
+
+    def test_an_inherited_variable_the_store_marks_plain_is_not_exported(self):
+        self.store.parent.mkdir(parents=True)
+        self.store.write_text("-\tPLAIN\tnew\n")
+        r = self.fresh("/usr/bin/printenv PLAIN; echo rc=$?; echo [$PLAIN]", PLAIN="old")
+        self.assertEqual(r.stdout, "rc=1\n[new]\n", r.stderr)
+
+    def test_moving_xdg_config_home_keeps_the_stored_variables(self):
+        r = self.fresh(f"universal KEPT=1; universal -x XDG_CONFIG_HOME={self.home}/elsewhere; echo [$XDG_CONFIG_HOME][$KEPT]")
+        self.assertEqual(r.stdout, f"[{self.home}/elsewhere][1]\n", r.stderr)
+
     def test_a_store_that_cannot_be_read_is_not_replaced(self):
         self.store.parent.mkdir(parents=True)
         self.store.mkdir()  # a directory where the file should be

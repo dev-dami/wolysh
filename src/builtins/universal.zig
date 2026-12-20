@@ -225,7 +225,13 @@ fn pathAdd(ctx: Ctx, arena: Allocator) u8 {
         return 2;
     }
 
-    const current = store.splitList(arena, ctx.sh.pathEnv()) catch return 1;
+    // A persistent change reads the stored list, so take the lock and catch
+    // up with other shells' changes first: PATH is then built from what the
+    // store holds now, and no change made elsewhere is overwritten.
+    const lock: ?store.Lock = if (session) null else (lockStore(ctx, arena) orelse return 1);
+    defer if (lock) |l| l.release();
+    if (!session) store.resyncIfLoaded(ctx.sh);
+    const current = store.splitPath(arena, ctx.sh.pathEnv()) catch return 1;
     var added: std.ArrayList([]const u8) = .empty;
     var status: u8 = 0;
     for (dirs) |raw| {
@@ -251,8 +257,6 @@ fn pathAdd(ctx: Ctx, arena: Allocator) u8 {
     // storage failure leaves it as it was and a retry is not seen as
     // "already present". The list is read, changed and stored back: hold the store lock across
     // all of it so a concurrent shell's change is not lost.
-    const lock = lockStore(ctx, arena) orelse return 1;
-    defer lock.release();
     const stored = storedPaths(ctx, arena) catch return 1;
     var keep: std.ArrayList([]const u8) = .empty;
     if (!append) keep.appendSlice(arena, added.items) catch return 1;
@@ -275,8 +279,9 @@ fn pathRemove(ctx: Ctx, arena: Allocator) u8 {
     }
     const lock = lockStore(ctx, arena) orelse return 1;
     defer lock.release();
+    store.resyncIfLoaded(ctx.sh);
     var current: std.ArrayList([]const u8) = .empty;
-    current.appendSlice(arena, store.splitList(arena, ctx.sh.pathEnv()) catch return 1) catch return 1;
+    current.appendSlice(arena, store.splitPath(arena, ctx.sh.pathEnv()) catch return 1) catch return 1;
     var stored: std.ArrayList([]const u8) = .empty;
     stored.appendSlice(arena, storedPaths(ctx, arena) catch return 1) catch return 1;
     var stored_changed = false;
@@ -286,7 +291,10 @@ fn pathRemove(ctx: Ctx, arena: Allocator) u8 {
         var found = false;
         found = dropAll(&current, dir) or found;
         found = dropAll(&current, raw) or found;
-        if (dropAll(&stored, dir) or dropAll(&stored, raw)) {
+        // Both run: `dir` and `raw` can name different stored entries.
+        const dropped_dir = dropAll(&stored, dir);
+        const dropped_raw = dropAll(&stored, raw);
+        if (dropped_dir or dropped_raw) {
             found = true;
             stored_changed = true;
         }

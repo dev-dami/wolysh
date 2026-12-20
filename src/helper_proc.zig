@@ -153,11 +153,13 @@ fn runLeader(
             stopped = true;
             break;
         }
-        if (output.items.len + n > options.max_output) {
+        // Keep what still fits of this chunk, then stop reading.
+        const room = options.max_output -| output.items.len;
+        output.appendSlice(arena, buf[0..@min(n, room)]) catch break;
+        if (n > room) {
             stopped = true;
             break;
         }
-        output.appendSlice(arena, buf[0..n]) catch break;
     }
     sys.closeFd(fds[0]);
     read_open = false;
@@ -395,4 +397,18 @@ test "a helper that floods its output is killed at the deadline" {
 
 test "a descendant holding the pipe after the leader exits is killed" {
     try expectKilled("orphan", "sleep 30 &\necho $! > %s\nexit 0\n", 300);
+}
+
+test "output past max_output is cut at the limit, not dropped with its chunk" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // One byte first, then a burst larger than the cap: the second read
+    // crosses the limit, and the bytes that still fit must be kept.
+    const script = try scriptPath(arena, "cap", "printf a\nsleep 0.3\nhead -c 8192 /dev/zero | tr '\\000' b\n");
+    defer _ = linux.unlink(script.ptr);
+    const out = run(arena, "/bin/sh", &.{ "sh", script }, try testEnvp(arena), .{ .timeout_ms = 3000, .max_output = 4096 });
+    try testing.expectEqual(@as(usize, 4096), out.?.len);
+    try testing.expectEqual(@as(u8, 'a'), out.?[0]);
+    try testing.expectEqual(@as(u8, 'b'), out.?[4095]);
 }

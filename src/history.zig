@@ -95,9 +95,10 @@ const weights = struct {
     /// Entered right after the command this shell ran last, in this
     /// directory: a workflow is a place and a sequence together.
     const same_prev: i32 = 500;
-    /// Its latest run exited zero; more than every other factor together, so a
-    /// command that keeps failing stays below one that works.
-    const success: i32 = 4096;
+    /// Its latest run exited zero; more than every other factor together, with
+    /// room for feedback to differ by `2 * feedback_max` between two commands,
+    /// so a command that keeps failing stays below one that works.
+    const success: i32 = 8192;
     /// Per net accept of this command for this prefix, clamped to
     /// `feedback_max` either way.
     const feedback: i32 = 300;
@@ -107,7 +108,9 @@ const weights = struct {
 comptime {
     const others = weights.recency + weights.frequency_max + weights.same_cwd +
         weights.same_project + weights.same_prev + weights.feedback_max;
-    if (weights.success <= others) @compileError("a success must outweigh every other factor");
+    // Feedback is signed: a success can carry -feedback_max against a failure's
+    // +feedback_max, so the other factors count the clamp a second time.
+    if (weights.success <= others + weights.feedback_max) @compileError("a success must outweigh every other factor");
 }
 
 /// Half-life of the recency score: a command entered a week ago is worth half
@@ -1979,4 +1982,13 @@ test "an oversized sidecar is read from its tail only" {
     const after = (try readFile(a, path)).?;
     defer a.free(after);
     try std.testing.expect(after.len < 1024);
+}
+
+test "a success beats a failure even at the extremes of every other factor" {
+    // Feedback is signed: the worst success carries -feedback_max, the best
+    // failure +feedback_max, so the gap must cover twice the clamp.
+    const worst_success = weights.success - weights.feedback_max;
+    const best_failure = weights.recency + weights.frequency_max +
+        @max(weights.same_cwd, weights.same_project) + weights.same_prev + weights.feedback_max;
+    try std.testing.expect(worst_success > best_failure);
 }

@@ -127,12 +127,37 @@ fn descriptorInode(buf: *[64]u8, pid: []const u8, descriptor: []const u8) ?u64 {
     return std.fmt.parseInt(u64, link[prefix.len .. link.len - 1], 10) catch null;
 }
 
-/// The `comm` of a process, without its trailing newline.
+/// The `comm` of a process, without its trailing newline and with any other
+/// control byte shown as `\xNN`.
 fn processName(arena: std.mem.Allocator, pid: []const u8) []const u8 {
     var buf: [32]u8 = undefined;
     const path = std.fmt.bufPrintSentinel(&buf, "/proc/{s}/comm", .{pid}, 0) catch return "";
     const text = (fs.readFileAlloc(arena, path, 64) catch return "") orelse return "";
-    return std.mem.trimEnd(u8, text, "\r\n");
+    // The kernel ends the file with one newline; any other control byte is
+    // the process's own, so show it escaped rather than let a name forge a
+    // row or drive the terminal.
+    const name = if (std.mem.endsWith(u8, text, "\n")) text[0 .. text.len - 1] else text;
+    return escapeControls(arena, name);
+}
+
+fn escapeControls(arena: std.mem.Allocator, text: []const u8) []const u8 {
+    var extra: usize = 0;
+    for (text) |c| {
+        if (c < 0x20 or c == 0x7f) extra += 3;
+    }
+    if (extra == 0) return text;
+    const out = arena.alloc(u8, text.len + extra) catch return "";
+    var at: usize = 0;
+    for (text) |c| {
+        if (c < 0x20 or c == 0x7f) {
+            _ = std.fmt.bufPrint(out[at..], "\\x{x:0>2}", .{c}) catch unreachable;
+            at += 4;
+        } else {
+            out[at] = c;
+            at += 1;
+        }
+    }
+    return out;
 }
 
 /// Fills in the process holding each of `list`. One pass over `/proc`, and the
@@ -321,4 +346,22 @@ test "one process on two addresses is one listener, two processes are two" {
     try testing.expectEqual(@as(u16, 22), merged[0].port);
     try testing.expectEqual(@as(i32, 1), merged[1].pid);
     try testing.expectEqual(@as(i32, 2), merged[2].pid);
+}
+
+test "a process name with control bytes is shown escaped" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var saved: [16:0]u8 = @splat(0);
+    _ = linux.prctl(@intFromEnum(linux.PR.GET_NAME), @intFromPtr(&saved), 0, 0, 0);
+    defer _ = linux.prctl(@intFromEnum(linux.PR.SET_NAME), @intFromPtr(&saved), 0, 0, 0);
+    const forged = "a\n80 x\x1b[2J\x7f";
+    var name: [16:0]u8 = @splat(0);
+    @memcpy(name[0..forged.len], forged);
+    try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.prctl(@intFromEnum(linux.PR.SET_NAME), @intFromPtr(&name), 0, 0, 0)));
+    var pid_buf: [16]u8 = undefined;
+    const pid = try std.fmt.bufPrint(&pid_buf, "{d}", .{linux.getpid()});
+    const shown = processName(arena, pid);
+    for (shown) |c| try testing.expect(c >= 0x20 and c != 0x7f);
+    try testing.expectEqualStrings("a\\x0a80 x\\x1b[2J\\x7f", shown);
 }
