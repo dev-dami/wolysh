@@ -76,6 +76,35 @@ class ConfigCommandTests(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(self.listed_names(r.stdout), SETTINGS)
 
+    def test_a_bare_config_lists_even_beside_a_regular_file_named_config(self):
+        script_dir = self.script_dir()
+        r = self.wsh(cwd=script_dir)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.listed_names(r.stdout), SETTINGS)
+        self.assertNotIn("script:", r.stdout)
+
+    def test_a_symlinked_config_script_runs_with_a_non_verb_argument(self):
+        where = self.home / "linked"
+        where.mkdir()
+        (where / "real").write_text("echo script:$1\n")
+        (where / "config").symlink_to("real")
+        r = self.wsh("hi", cwd=where)
+        self.assertEqual((r.returncode, r.stdout), (0, "script:hi\n"), r.stderr)
+
+    def test_a_directory_named_config_is_not_a_script(self):
+        where = self.home / "dirproj"
+        (where / "config").mkdir(parents=True)
+        r = self.wsh("hi", cwd=where)
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("unknown subcommand 'hi'", r.stderr)
+
+    def test_dot_slash_config_always_runs_the_script(self):
+        script_dir = self.script_dir()
+        e = dict(os.environ, HOME=str(self.home), XDG_CONFIG_HOME=str(self.home / "cfg"))
+        r = subprocess.run([str(SHELL), "./config", "list"], capture_output=True,
+                           text=True, env=e, cwd=script_dir, timeout=20)
+        self.assertEqual((r.returncode, r.stdout), (0, "script:list\n"), r.stderr)
+
     @property
     def settings(self):
         return self.home / "cfg" / "wsh" / "settings.wsh"

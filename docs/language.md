@@ -574,11 +574,12 @@ wsh config edit               # open your config in $VISUAL or $EDITOR (vi other
 ```
 
 A script named `config` in the current directory runs as a script, the way
-Bash runs any script file given by name: `wsh config` and `wsh config ARG...`
-run `./config` with those arguments when that regular file is there. A word
-the command takes after `config` (`list`, `get`, `set`, `unset`, `path`,
-`edit`, `help`, `-h`, `--help`) always reaches the command, so
-`wsh config list` beside such a script still lists the settings. Write
+Bash runs any script file given by name: `wsh config ARG...` runs `./config`
+with those arguments when that regular file is there. A bare `wsh config`, and
+a word the command takes after `config` (`list`, `get`, `set`, `unset`,
+`path`, `edit`, `help`, `-h`, `--help`), always reach the command, so
+`wsh config` or `wsh config list` beside such a script (your own rc file, in
+`~/.config/wsh`) still lists the settings. Write
 `wsh ./config` to run the script whatever the arguments are.
 
 `set` and `unset` never edit your config. They write only

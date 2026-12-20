@@ -62,9 +62,9 @@ const help_text =
     \\or `session` as `wsh ./run`.
     \\
     \\`wsh config` manages the interactive settings. A script named `config`
-    \\in the current directory is run as one by `wsh config` and by
-    \\`wsh config ARG...`; a word the command takes (`list`, `get`, `set`,
-    \\`unset`, `path`, `edit`, `help`, `-h`, `--help`) always reaches the
+    \\in the current directory is run as one by `wsh config ARG...`; a bare
+    \\`wsh config` and a word the command takes (`list`, `get`, `set`,
+    \\`unset`, `path`, `edit`, `help`, `-h`, `--help`) always reach the
     \\command, and `wsh ./config` always runs the script.
     \\
     \\Short options combine (`-lc`, `-ec`), `+` clears a flag, and `--` or `-`
@@ -247,11 +247,13 @@ fn eql(a: []const u8, b: []const u8) bool {
 /// Whether `wsh config ...` is the subcommand rather than a script named
 /// `config`. Bash runs any script file given by name, so `wsh config arg1`
 /// runs `./config` with `arg1` when that file is there; a word `config`
-/// accepts always means the subcommand, and with nothing after it the script
-/// is meant only when it exists. One `statx`, and no memory: `config` is a
-/// literal, so it is already null-terminated.
+/// accepts always means the subcommand. A bare `wsh config` is always the
+/// subcommand (no stat), since the user's rc file is itself named `config`
+/// in `~/.config/wsh`. One `statx`, and no memory: `config` is a literal, so
+/// it is already null-terminated.
 fn isConfigCommand(argv: []const [:0]const u8) bool {
-    if (argv.len > 2 and config_cmd.isSubcommand(argv[2])) return true;
+    if (argv.len <= 2) return true;
+    if (config_cmd.isSubcommand(argv[2])) return true;
     return fs.kind("config") != .file;
 }
 

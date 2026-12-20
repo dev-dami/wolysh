@@ -138,10 +138,10 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 ### Fixed
 
 - A script named `config` in the current directory runs as a script again:
-  `wsh config` and `wsh config ARG...` run `./config` when no word the command
-  takes follows it, while `wsh config list`, `get`, `set`, `unset`, `path`,
-  `edit`, `help` and `-h`/`--help` still reach the command. `wsh ./config`
-  always runs the script.
+  `wsh config ARG...` runs `./config` when ARG is not a word the command
+  takes, while a bare `wsh config` and `wsh config list`, `get`, `set`,
+  `unset`, `path`, `edit`, `help` and `-h`/`--help` still reach the command,
+  even beside a file named `config`. `wsh ./config` always runs the script.
 - `fg` on a stopped `parallel` job often returned 147 at once and left the
   job stopped. Each worker, which has no job control, treated the Ctrl-Z of
   its own child as a job stop and sent `SIGSTOP` to the whole group, so the
