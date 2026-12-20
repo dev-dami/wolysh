@@ -274,6 +274,7 @@ fn lastOperand(line: []const u8, command: []const u8) ?[]const u8 {
 /// may belong to any part, so none of its ports is evidence.
 pub fn portEvidence(arena: std.mem.Allocator, line: []const u8) ![]const u16 {
     var quote: u8 = 0;
+    var end: usize = line.len;
     var i: usize = 0;
     while (i < line.len) : (i += 1) {
         const c = line[i];
@@ -286,10 +287,16 @@ pub fn portEvidence(arena: std.mem.Allocator, line: []const u8) ![]const u16 {
         } else switch (c) {
             '\'', '"' => quote = c,
             ';', '&', '|', '\n', '(', ')', '`' => return &.{},
+            // An unquoted `#` that starts a word begins a comment, as in
+            // Bash; what follows it is never run.
+            '#' => if (i == 0 or line[i - 1] == ' ' or line[i - 1] == '\t') {
+                end = i;
+                break;
+            },
             else => {},
         }
     }
-    return portCandidates(arena, line);
+    return portCandidates(arena, line[0..end]);
 }
 
 /// Every port a line names, in the order it appears: `PORT=3000`,
@@ -702,6 +709,18 @@ test "a port named by another command of the line is not evidence" {
     }
     // Operators inside quotes do not split the command.
     try testing.expectEqual(@as(usize, 1), (try portEvidence(fixture.arena(), "curl 'http://h:3000/a;b'")).len);
+}
+
+test "a port named only in a shell comment is not evidence" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    try testing.expectEqual(@as(usize, 0), (try portEvidence(a, "false # curl localhost:3000")).len);
+    try testing.expectEqual(@as(usize, 0), (try portEvidence(a, "#curl :3000")).len);
+    // A `#` inside a word or quotes is not a comment.
+    try testing.expectEqual(@as(usize, 1), (try portEvidence(a, "echo 'a#b' :3000")).len);
+    try testing.expectEqual(@as(usize, 1), (try portEvidence(a, "curl a#b:3000")).len);
+    try testing.expectEqual(@as(usize, 1), (try portEvidence(a, "curl :3000 # note")).len);
 }
 
 test "an exported PORT the line never names is not evidence" {
