@@ -314,6 +314,11 @@ pub const Shell = struct {
     options: Options = .{},
     /// Source line of the statement being executed, for `$LINENO`.
     current_line: u32 = 0,
+    /// The line Bash's reader has reached, which a kill notice names: the
+    /// end of the top-level command being run (its closing `}`, `fi` or
+    /// `done`), or the header line of the `for`, `case` or function running.
+    /// 0 until a command has run.
+    notice_line: u32 = 0,
     /// Set for `-c` until its text starts running: its last command is
     /// where Bash execs instead of forking.
     exec_last: bool = false,
@@ -1786,6 +1791,7 @@ pub const Shell = struct {
         var lines: usize = std.mem.count(u8, text, "\n");
         if (text.len != 0 and text[text.len - 1] != '\n') lines += 1;
         self.current_line = @intCast(@min(lines + 1, std.math.maxInt(u32)));
+        self.notice_line = self.current_line;
         self.notifyKilledJobs();
     }
 
@@ -1796,7 +1802,7 @@ pub const Shell = struct {
         // it `environment` while one runs.
         if (self.command_string and self.call_depth > 0) name = "environment";
         // Bash does not print `0` for a line number.
-        const prefix = std.fmt.bufPrint(&buf, "{s}: line {d}: ", .{ name, @max(self.current_line, 1) }) catch return;
+        const prefix = std.fmt.bufPrint(&buf, "{s}: line {d}: ", .{ name, @max(if (self.notice_line != 0) self.notice_line else self.current_line, 1) }) catch return;
         const line = jobs.formatJob(buf[prefix.len..], job, ' ', .notice);
         sys.writeStr(self.default_err, buf[0 .. prefix.len + line.len]);
     }

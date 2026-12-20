@@ -600,6 +600,25 @@ class JobTableTests(unittest.TestCase):
         self.check("grep SigIgn /proc/self/status & wait")
         self.check("{ grep SigIgn /proc/self/status; } & wait")
 
+    def test_kill_notice_names_the_line_bash_has_read(self):
+        # Bash has read a whole compound command before it runs, so a notice
+        # raised inside it names the closing `)`, `}`, `fi` or `done`; a
+        # `for`, `case` or function names its own header line.
+        start = "sleep 5 &\n"
+        body = "kill -9 $!\n  sleep 0.2\n"
+        forms = [
+            "{ " + body + "}",
+            "( " + body + ")",
+            "if true; then " + body + "fi",
+            "while true; do " + body + "  break\ndone",
+            "for i in 1; do " + body + "done",
+            "case 1 in 1) " + body + ";;\nesac",
+            "f() { " + body + "}\nf",
+            "{ kill -9 $!; sleep 0.2\n  for i in 1\n  do\n  :\n  done\n  :\n  }",
+        ]
+        for form in forms:
+            self.check(start + form + "\necho end", keep_line=True)
+
     def test_fg_and_bg_without_job_control(self):
         self.check("fg; echo rc=$?; bg; echo rc=$?; sleep 5 & sleep 0.1; fg %1; echo rc=$?; bg %1; echo rc=$?; kill %1")
 

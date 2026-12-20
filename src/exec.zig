@@ -143,6 +143,8 @@ fn runList(sh: *Shell, stmts: []const ast.Stmt, top: ?ast.Tail) u8 {
         // `.` do in Bash.
         if (top_level) {
             const line = stmtLine(stmt);
+            const end_line = stmtEndLine(stmt);
+            if (end_line != 0) sh.notice_line = end_line;
             // This is also where a script drops the jobs `wait %N` reported,
             // so `wait %1; wait %1` on one line reports the status twice.
             if (stmt_index == 0 or (line != 0 and previous_line != 0 and line != previous_line)) {
@@ -187,6 +189,15 @@ fn forkFree(stmt: ast.Stmt, starts_line: bool) bool {
     if (line.commands.len != 1) return false;
     const cmd = line.commands[0];
     return cmd.subshell == null and cmd.group == null and cmd.compound == null and cmd.coproc == null and cmd.redirects.len == 0;
+}
+
+/// The line of a statement's last token, 0 when the parser did not record
+/// one.
+fn stmtEndLine(stmt: ast.Stmt) u32 {
+    return switch (stmt) {
+        .pipeline => |chain| @max(chain.end_line, chain.line),
+        else => stmtLine(stmt),
+    };
 }
 
 /// The source line a statement starts on, or 0 when the parser did not
@@ -464,6 +475,8 @@ fn expandItems(sh: *Shell, words: []const ast.Word) Error![]const []const u8 {
 }
 
 fn runFor(sh: *Shell, loop: ast.For) u8 {
+    // Bash's reader line becomes the `for` line while the loop runs.
+    if (sh.current_line != 0) sh.notice_line = sh.current_line;
     // `for f in <(ls)` keeps the substitution open for the whole loop.
     const substitutions = procsub.mark();
     defer procsub.release(substitutions);
@@ -568,6 +581,7 @@ fn namesBound(sh: *Shell, expr: *const ast.Expr) bool {
 }
 
 fn runCase(sh: *Shell, case: ast.Case) u8 {
+    if (sh.current_line != 0) sh.notice_line = sh.current_line;
     const substitutions = procsub.mark();
     defer procsub.release(substitutions);
     const arena = sh.scratch();
@@ -604,6 +618,7 @@ fn caseMatches(sh: *Shell, arena: std.mem.Allocator, patterns: []const ast.Word,
 /// a choice from standard input into `REPLY` and runs the body with NAME set
 /// to the chosen word (empty for an invalid choice) until `break` or EOF.
 fn runSelect(sh: *Shell, loop: ast.For) u8 {
+    if (sh.current_line != 0) sh.notice_line = sh.current_line;
     const substitutions = procsub.mark();
     defer procsub.release(substitutions);
     const items = expandItems(sh, loop.items) catch |err| return exprError(sh, err);

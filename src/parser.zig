@@ -153,6 +153,8 @@ pub const Parser = struct {
     lex: lexer.Lexer,
     arena: std.mem.Allocator,
     tok: lexer.Token,
+    /// Line on which the last token `advance` moved past ends.
+    prev_line: u32 = 0,
     err_msg: []const u8 = "",
     err_tok: lexer.Token = .{ .tag = .eof, .text = "", .start = 0, .line = 0, .depth_before = 0, .group_depth_before = 0 },
     /// Here-document redirects in source order; bodies are read when the
@@ -253,6 +255,7 @@ pub const Parser = struct {
     fn advance(self: *Parser) void {
         // Here-document bodies start on the line after their operator.
         if (self.tok.tag == .newline) self.readHereDocBodies();
+        self.prev_line = lineOf(self.tok) +| @as(u32, @intCast(std.mem.count(u8, self.tok.text, "\n")));
         self.tok = self.lex.next();
     }
 
@@ -1155,6 +1158,7 @@ pub const Parser = struct {
             try links.append(self.arena, .{ .op = op, .pipeline = p });
         }
         first.links = try links.toOwnedSlice(self.arena);
+        first.end_line = self.prev_line;
         return first;
     }
 
