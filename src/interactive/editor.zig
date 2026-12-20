@@ -1117,7 +1117,7 @@ pub const Editor = struct {
                 } else null;
                 if (suggestion) |hint_text| {
                     pos = layout(pos, hint_text, width, .buffer);
-                    self.frame.writer.writeAll(if (highlight.colorEnabled(self.sh)) highlight.gray else highlight.dim) catch {};
+                    self.frame.writer.writeAll(if (highlight.colorEnabled(self.sh)) self.sh.config.theme.suggestion.orElse(highlight.gray) else highlight.dim) catch {};
                     self.frame.writer.writeAll(self.visible(hint_text)) catch {};
                     self.frame.writer.writeAll(highlight.reset) catch {};
                 }
@@ -1298,7 +1298,19 @@ pub const Editor = struct {
         if (b >= 0xC0) return self.readUtf8(b);
         if (b != 0x1b) return .{ .byte = b };
 
-        const second = self.readByteTimeout(30) orelse return .escape;
+        var second = self.readByteTimeout(30) orelse return .escape;
+        // `ESC ESC [ C` is Alt-Right from terminals that prefix arrows with
+        // an extra escape; treat it as the Alt-modified arrow.
+        var alt_prefix = false;
+        if (second == 0x1b) {
+            const third = self.readByteTimeout(30) orelse return .{ .alt = second };
+            if (third != '[' and third != 'O') {
+                self.pending_byte = third;
+                return .{ .alt = second };
+            }
+            alt_prefix = true;
+            second = third;
+        }
         if (second != '[' and second != 'O') return .{ .alt = second };
 
         var params: [16]u8 = undefined;
@@ -1310,7 +1322,7 @@ pub const Editor = struct {
                 count += 1;
                 continue;
             }
-            return decodeCsi(params[0..count], c);
+            return decodeCsi(params[0..count], c, alt_prefix);
         }
         return .unknown;
     }
@@ -1333,9 +1345,9 @@ pub const Editor = struct {
         return key;
     }
 
-    fn decodeCsi(params: []const u8, final: u8) Key {
+    fn decodeCsi(params: []const u8, final: u8, alt_prefix: bool) Key {
         const ctrl = std.mem.endsWith(u8, params, ";5");
-        const alt = std.mem.endsWith(u8, params, ";3");
+        const alt = alt_prefix or std.mem.endsWith(u8, params, ";3");
 
         return switch (final) {
             'A' => .up,

@@ -10,6 +10,7 @@ const shellmod = @import("../shell.zig");
 const builtins = @import("../builtins.zig");
 const proc = @import("../proc.zig");
 const sys = @import("../sys.zig");
+const theme_mod = @import("theme.zig");
 
 const Shell = shellmod.Shell;
 
@@ -57,23 +58,70 @@ fn keywordKind(word: []const u8) ?KeywordKind {
     return null;
 }
 
+/// Most `stat` calls one render makes for path feedback.
+const max_path_checks = 16;
+
+/// Per-render state: the theme, the stat budget and bracket depth.
+const Ctx = struct {
+    sh: *Shell,
+    theme: *const theme_mod.Theme,
+    checks_left: u8 = max_path_checks,
+
+    fn op(self: *const Ctx) []const u8 {
+        return self.theme.operator.orElse(magenta);
+    }
+    fn err(self: *const Ctx) []const u8 {
+        return self.theme.@"error".orElse(red);
+    }
+};
+
+fn paint(out: *std.Io.Writer, colour: []const u8, text: []const u8) !void {
+    try out.writeAll(colour);
+    try out.writeAll(text);
+    try out.writeAll(reset);
+}
+
+/// Writes whitespace the lexer skipped, colouring any `#` comment in it.
+fn writeGap(out: *std.Io.Writer, ctx: *const Ctx, gap: []const u8) !void {
+    var i: usize = 0;
+    var plain: usize = 0;
+    while (i < gap.len) {
+        const comment_start = gap[i] == '#' and (i == 0 or gap[i - 1] == ' ' or gap[i - 1] == '\t' or gap[i - 1] == '\n');
+        if (!comment_start) {
+            i += 1;
+            continue;
+        }
+        try out.writeAll(gap[plain..i]);
+        const end = std.mem.indexOfScalarPos(u8, gap, i, '\n') orelse gap.len;
+        try paint(out, ctx.theme.comment.orElse(gray), gap[i..end]);
+        i = end;
+        plain = end;
+    }
+    try out.writeAll(gap[plain..]);
+}
+
 /// Appends `src` with ANSI colours to `out`.
 pub fn render(out: *std.Io.Writer, sh: *Shell, src: []const u8) !void {
     if (!colorEnabled(sh)) return out.writeAll(src);
 
+    var ctx: Ctx = .{ .sh = sh, .theme = &sh.config.theme };
     var lx = lexer.Lexer.init(src);
     var prev_end: usize = 0;
     var expect_command = true;
     var expect_filename = false;
     // Counts down the words of `for NAME in`, `case WORD in`.
     var in_countdown: u8 = 0;
+    // `case` blocks whose `)` pattern terminators are not unmatched.
+    var case_depth: u8 = 0;
 
     while (true) {
+        // A `)` is unmatched only when the lexer holds no open group for it.
+        const stray_paren = lx.group_depth == 0 and !lx.case_pattern and case_depth == 0;
         const tok = lx.next();
         if (tok.tag == .eof) break;
 
-        // Copy the whitespace the lexer skipped.
-        if (tok.start > prev_end) try out.writeAll(src[prev_end..tok.start]);
+        // Copy the whitespace and comments the lexer skipped.
+        if (tok.start > prev_end) try writeGap(out, &ctx, src[prev_end..tok.start]);
         prev_end = @min(tok.start + tok.text.len, src.len);
 
         switch (tok.tag) {
@@ -87,6 +135,8 @@ pub fn render(out: *std.Io.Writer, sh: *Shell, src: []const u8) !void {
                 }
                 if (expect_command) {
                     if (keywordKind(tok.text)) |kind| {
+                        if (std.mem.eql(u8, tok.text, "case")) case_depth +|= 1;
+                        if (std.mem.eql(u8, tok.text, "esac") and case_depth > 0) case_depth -= 1;
                         try out.writeAll(keyword);
                         try out.writeAll(tok.text);
                         try out.writeAll(reset);
@@ -94,7 +144,11 @@ pub fn render(out: *std.Io.Writer, sh: *Shell, src: []const u8) !void {
                         in_countdown = if (kind == .name_then_in) 2 else 0;
                         continue;
                     }
-                    try writeCommandWord(out, sh, tok.text);
+                    if (std.mem.eql(u8, tok.text, "}") and lx.depth == 0) {
+                        try paint(out, ctx.err(), tok.text);
+                        continue;
+                    }
+                    try writeCommandWord(out, &ctx, tok.text);
                     expect_command = false;
                 } else if (in_countdown == 1 and std.mem.eql(u8, tok.text, "in")) {
                     try out.writeAll(keyword);
@@ -102,51 +156,47 @@ pub fn render(out: *std.Io.Writer, sh: *Shell, src: []const u8) !void {
                     try out.writeAll(reset);
                     in_countdown = 0;
                 } else {
-                    try writeArgument(out, sh, tok.text);
+                    try writeArgument(out, &ctx, tok.text, true);
                     if (in_countdown > 0) in_countdown -= 1;
                 }
             },
             .out, .out_append, .in => {
-                try out.writeAll(magenta);
-                try out.writeAll(tok.text);
-                try out.writeAll(reset);
+                try paint(out, ctx.op(), tok.text);
                 expect_filename = true;
             },
             .pipe, .pipepipe, .semi, .amp, .ampamp => {
-                try out.writeAll(magenta);
-                try out.writeAll(tok.text);
-                try out.writeAll(reset);
+                try paint(out, ctx.op(), tok.text);
                 expect_command = true;
                 in_countdown = 0;
             },
             .lbrace, .rbrace => {
-                try out.writeAll(magenta);
-                try out.writeAll(tok.text);
-                try out.writeAll(reset);
+                try paint(out, ctx.op(), tok.text);
                 expect_command = true;
                 in_countdown = 0;
+            },
+            .rparen => if (stray_paren) {
+                try paint(out, ctx.err(), tok.text);
+            } else {
+                try out.writeAll(tok.text);
             },
             .newline => {
                 try out.writeAll("\n");
                 expect_command = true;
                 in_countdown = 0;
             },
-            .invalid => {
-                try out.writeAll(red);
-                try out.writeAll(tok.text);
-                try out.writeAll(reset);
-            },
+            .invalid => try paint(out, ctx.err(), tok.text),
             else => try out.writeAll(tok.text),
         }
     }
 
-    if (prev_end < src.len) try out.writeAll(src[prev_end..]);
+    if (prev_end < src.len) try writeGap(out, &ctx, src[prev_end..]);
 }
 
 /// Colours a word in command position by how it would actually resolve.
-fn writeCommandWord(out: *std.Io.Writer, sh: *Shell, word: []const u8) !void {
+fn writeCommandWord(out: *std.Io.Writer, ctx: *Ctx, word: []const u8) !void {
+    const sh = ctx.sh;
     if (!isPlainName(word)) {
-        try writeArgument(out, sh, word);
+        try writeArgument(out, ctx, word, false);
         return;
     }
 
@@ -154,11 +204,11 @@ fn writeCommandWord(out: *std.Io.Writer, sh: *Shell, word: []const u8) !void {
         sh.getFunc(word) != null or
         sh.getAlias(word) != null or
         isExecBuiltin(word))
-        bold ++ cyan
+        ctx.theme.command.orElse(bold ++ cyan)
     else if (resolves(sh, word))
-        bold ++ green
+        ctx.theme.command.orElse(bold ++ green)
     else
-        bold ++ red;
+        ctx.theme.@"error".orElse(bold ++ red);
 
     try out.writeAll(colour);
     try out.writeAll(word);
@@ -199,38 +249,84 @@ fn isPlainName(word: []const u8) bool {
     return true;
 }
 
+/// True when `word` names an existing file or directory, as fish underlines
+/// it. Words with globs, `$`, quotes or escapes are skipped, and each call
+/// spends one of the render's stat checks.
+fn namesExistingPath(ctx: *Ctx, word: []const u8) bool {
+    if (word.len == 0 or ctx.checks_left == 0) return false;
+    for (word) |c| {
+        switch (c) {
+            '*', '?', '[', ']', '$', '\'', '"', '\\', '`', '(', ')', '{', '}', '<', '>' => return false,
+            else => {},
+        }
+    }
+    var buf: [std.os.linux.PATH_MAX]u8 = undefined;
+    var n: usize = 0;
+    if (word[0] == '~') {
+        if (word.len > 1 and word[1] != '/') return false;
+        const home = ctx.sh.getEnv("HOME") orelse return false;
+        if (home.len + word.len > buf.len - 1) return false;
+        @memcpy(buf[0..home.len], home);
+        n = home.len;
+        @memcpy(buf[n .. n + word.len - 1], word[1..]);
+        n += word.len - 1;
+    } else {
+        if (word.len > buf.len - 1) return false;
+        @memcpy(buf[0..word.len], word);
+        n = word.len;
+    }
+    buf[n] = 0;
+    ctx.checks_left -= 1;
+    return @import("../fs.zig").exists(buf[0..n :0]);
+}
+
 /// Colours the quoted spans and variable references inside an argument.
-fn writeArgument(out: *std.Io.Writer, sh: *Shell, word: []const u8) !void {
-    _ = sh;
+/// `check_path` underlines the word when it names an existing path.
+fn writeArgument(out: *std.Io.Writer, ctx: *Ctx, word: []const u8, check_path: bool) !void {
+    // Attributes that stay on between the coloured pieces of the word.
+    var base_buf: [128]u8 = undefined;
+    var base_len: usize = 0;
+    const param = ctx.theme.param.get();
+    @memcpy(base_buf[0..param.len], param);
+    base_len = param.len;
+    if (check_path and namesExistingPath(ctx, word)) {
+        const path = ctx.theme.path.orElse("\x1b[4m");
+        if (base_len + path.len <= base_buf.len) {
+            @memcpy(base_buf[base_len .. base_len + path.len], path);
+            base_len += path.len;
+        }
+    }
+    const base = base_buf[0..base_len];
+    try out.writeAll(base);
+
     var i: usize = 0;
+    var plain: usize = 0;
     while (i < word.len) {
         const c = word[i];
+        var colour: []const u8 = "";
+        var end = i;
         if (c == '\'' or c == '"') {
-            const end = quoteEnd(word, i);
-            try out.writeAll(yellow);
-            try out.writeAll(word[i..end]);
-            try out.writeAll(reset);
-            i = end;
+            end = quoteEnd(word, i);
+            const closed = end - i >= 2 and word[end - 1] == c;
+            colour = if (closed) ctx.theme.quote.orElse(yellow) else ctx.err();
+        } else if (c == '$') {
+            end = variableEnd(word, i);
+            colour = blue;
+        } else if (c == '\\' and i + 1 < word.len) {
+            end = i + 2;
+            colour = gray;
+        } else {
+            i += 1;
             continue;
         }
-        if (c == '$') {
-            const end = variableEnd(word, i);
-            try out.writeAll(blue);
-            try out.writeAll(word[i..end]);
-            try out.writeAll(reset);
-            i = end;
-            continue;
-        }
-        if (c == '\\' and i + 1 < word.len) {
-            try out.writeAll(gray);
-            try out.writeAll(word[i .. i + 2]);
-            try out.writeAll(reset);
-            i += 2;
-            continue;
-        }
-        try out.writeAll(word[i .. i + 1]);
-        i += 1;
+        try out.writeAll(word[plain..i]);
+        try paint(out, colour, word[i..end]);
+        try out.writeAll(base);
+        i = end;
+        plain = end;
     }
+    try out.writeAll(word[plain..]);
+    if (base.len > 0) try out.writeAll(reset);
 }
 
 fn quoteEnd(word: []const u8, start: usize) usize {
@@ -308,4 +404,68 @@ test "keywords are highlighted and NO_COLOR disables colour" {
     allocating.writer.end = 0;
     try render(&allocating.writer, &sh, "if true; then echo hi; fi");
     try std.testing.expectEqualStrings("if true; then echo hi; fi", allocating.writer.buffered());
+}
+
+fn renderToString(sh: *Shell, src: []const u8) ![]u8 {
+    var allocating: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer allocating.deinit();
+    try render(&allocating.writer, sh, src);
+    return std.testing.allocator.dupe(u8, allocating.writer.buffered());
+}
+
+test "existing paths are underlined and missing ones are not" {
+    var sh = try Shell.initBare(std.testing.allocator);
+    defer sh.deinit();
+
+    const hit = try renderToString(&sh, "echo /etc");
+    defer std.testing.allocator.free(hit);
+    try std.testing.expect(std.mem.indexOf(u8, hit, "\x1b[4m/etc" ++ reset) != null);
+
+    const miss = try renderToString(&sh, "echo /no/such/wsh-path");
+    defer std.testing.allocator.free(miss);
+    try std.testing.expect(std.mem.indexOf(u8, miss, "\x1b[4m") == null);
+
+    // Globs and variables are never stat-ed.
+    const glob = try renderToString(&sh, "echo /et* $HOME");
+    defer std.testing.allocator.free(glob);
+    try std.testing.expect(std.mem.indexOf(u8, glob, "\x1b[4m") == null);
+}
+
+test "unterminated quotes and stray brackets use the error colour" {
+    var sh = try Shell.initBare(std.testing.allocator);
+    defer sh.deinit();
+
+    const quote = try renderToString(&sh, "echo 'abc");
+    defer std.testing.allocator.free(quote);
+    try std.testing.expect(std.mem.indexOf(u8, quote, red ++ "'abc" ++ reset) != null);
+
+    const closed = try renderToString(&sh, "echo 'abc'");
+    defer std.testing.allocator.free(closed);
+    try std.testing.expect(std.mem.indexOf(u8, closed, yellow ++ "'abc'" ++ reset) != null);
+
+    const paren = try renderToString(&sh, "echo a )");
+    defer std.testing.allocator.free(paren);
+    try std.testing.expect(std.mem.indexOf(u8, paren, red ++ ")" ++ reset) != null);
+
+    const group = try renderToString(&sh, "(echo a)");
+    defer std.testing.allocator.free(group);
+    try std.testing.expect(std.mem.indexOf(u8, group, red) == null);
+
+    const case = try renderToString(&sh, "case x in a) echo;; esac");
+    defer std.testing.allocator.free(case);
+    try std.testing.expect(std.mem.indexOf(u8, case, red) == null);
+}
+
+test "theme variables override the built-in colours" {
+    var sh = try Shell.initBare(std.testing.allocator);
+    defer sh.deinit();
+    sh.config.theme.command.set("magenta");
+    sh.config.theme.comment.set("#010203");
+    sh.config.theme.param.set("cyan");
+
+    const out = try renderToString(&sh, "echo hi # note");
+    defer std.testing.allocator.free(out);
+    try std.testing.expect(std.mem.indexOf(u8, out, "\x1b[35mecho" ++ reset) != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "\x1b[36mhi" ++ reset) != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "\x1b[38;2;1;2;3m# note" ++ reset) != null);
 }

@@ -13,6 +13,7 @@ const sys = @import("sys.zig");
 const value = @import("value.zig");
 const jobs = @import("jobs.zig");
 const history = @import("history.zig");
+const theme_mod = @import("interactive/theme.zig");
 const fs = @import("fs.zig");
 const proc = @import("proc.zig");
 const command_cache = @import("command_cache.zig");
@@ -32,6 +33,8 @@ pub const Config = struct {
     /// else ranks matches by directory, previous command and status.
     suggest: history.Rank = .context,
     highlight: bool = true,
+    /// Editor colours from the `color_*` variables, parsed in `applyConfig`.
+    theme: theme_mod.Theme = .{},
     completion: bool = true,
     /// List the completions below the line as you type, as zsh-autocomplete
     /// does (`let autocomplete = false` turns it off).
@@ -1439,6 +1442,22 @@ pub const Shell = struct {
             self.config.suggest = if (recent) .recent else .context;
         }
         if (self.getVar("highlight")) |v| self.config.highlight = v.truthy();
+        inline for (.{
+            .{ "color_command", "command" },
+            .{ "color_error", "error" },
+            .{ "color_param", "param" },
+            .{ "color_quote", "quote" },
+            .{ "color_operator", "operator" },
+            .{ "color_comment", "comment" },
+            .{ "color_suggestion", "suggestion" },
+            .{ "color_path", "path" },
+        }) |pair| {
+            const slot = &@field(self.config.theme, pair[1]);
+            slot.len = 0;
+            if (self.getVar(pair[0])) |v| {
+                if (std.meta.activeTag(v) == .string) slot.set(v.string);
+            }
+        }
         if (self.getVar("completion")) |v| self.config.completion = v.truthy();
         if (self.getVar("autocomplete")) |v| self.config.autocomplete = v.truthy();
         if (self.getVar("node_bin")) |v| self.config.node_bin = v.truthy();

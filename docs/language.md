@@ -156,6 +156,22 @@ that is unambiguous: the rest of a file, directory, command or variable name,
 as fish shows it. Only names that the shell can find without running a
 program are suggested, and a completion function never runs for a hint.
 
+Highlighting follows fish. A command word is green when it resolves, cyan
+for builtins, functions and aliases, and red when it does not. An argument that
+names an existing file or directory (after `~` expansion, relative to the
+current directory) is underlined; words with glob characters, `$` or quotes
+are skipped, and a render makes at most 16 such checks. An unterminated quote
+and an unmatched `)` or `}` show in the error colour.
+
+The colours come from config variables: `color_command`, `color_error`,
+`color_param` (arguments), `color_quote`, `color_operator`, `color_comment`,
+`color_suggestion` (the autosuggestion) and `color_path` (extra attributes for
+existing paths, underline by default). A value is a space-separated list of
+`black red green yellow blue magenta cyan white`, their `bright-` variants,
+`bold`, `dim`, `italic`, `underline`, or `#rrggbb` for truecolor, for example
+`let color_command = "bold #5fd7ff"`. An unset or invalid value keeps the
+built-in colour.
+
 | Key | Action |
 | --- | --- |
 | Up / Down | Move up or down a screen row, keeping the column; browse history from the first or last row |
@@ -163,7 +179,8 @@ program are suggested, and a completion function never runs for a hint.
 | `Ctrl-R` | Search history (Esc or an arrow key keeps the match for editing) |
 | Tab | Complete commands, paths, and variables; open the completion menu |
 | Right | Accept suggestion or move right |
-| Alt-F / `Ctrl-Right` | Move a word right; at the end of the line, accept the next word of the suggestion |
+| Alt-F / `Ctrl-Right` / Alt-Right | Move a word right; at the end of the line, accept the next word of the suggestion |
+| Alt-B / `Ctrl-Left` / Alt-Left | Move a word left |
 | Home / End, `Ctrl-A` / `Ctrl-E` | Start / end of the current line; End and `Ctrl-E` at the end accept the suggestion |
 | `Ctrl-U` / `Ctrl-K` | Kill to the start / end of the current line |
 | Alt-Enter | Insert a new line without running the command |
