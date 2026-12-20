@@ -34,14 +34,20 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
   `color_path` take colour names, `bold`, `dim`, `underline` or `#rrggbb`.
 - Alt-Right (also `ESC ESC [ C`) accepts one word of the suggestion at the
   end of the line, and Alt-Left moves a word left.
-- `wsh config` lists every interactive setting with its value, default and
-  meaning, and `get`, `set`, `unset`, `path` and `edit` change the config
-  file without opening it. `set` checks the value's type and rewrites the
-  file atomically; a mistyped name suggests the closest setting. Text values
-  are written single-quoted, so one such as `$(cmd)` is stored literally and
-  never runs; a `prompt` still expands its variables when drawn. A config file
-  that cannot be read in full (a permission error, or over 16 MiB) is left
-  untouched and the command exits 1; a missing file counts as empty.
+- `wsh config` lists every interactive setting with its value, source, default
+  and meaning, and `get`, `set`, `unset`, `path` and `edit` manage them without
+  starting a shell. `set` and `unset` never edit your config: they write
+  `settings.wsh` next to it (sorted `let NAME = '...'` lines, regenerated
+  atomically), which loads after the config and so wins. `get` prints the
+  value and, on stderr, whether it is set by `wsh config`, on a config line,
+  computed in the config or the default; `unset` notes when your config also
+  sets the name. `set` checks the value's type and a mistyped name suggests
+  the closest setting. Text values are written single-quoted, so one such as
+  `$(cmd)` is stored literally and never runs; a `prompt` still expands its
+  variables when drawn. A file that cannot be read in full (a permission
+  error, or over 16 MiB) is left untouched and the command exits 1. An
+  unknown name in `settings.wsh` (from a newer wsh) skips only its own line
+  at startup and survives a rewrite; any other malformed line skips the file.
 - Autoloading runs only in interactive shells (opt in for scripts with
   `wsh_autoload=1`), and a pipeline stage sources its file in its own process.
   `funcsave` replaces a symlinked `NAME.wsh` rather than writing through it.
