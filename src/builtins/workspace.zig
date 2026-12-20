@@ -32,8 +32,8 @@ pub fn run(ctx: Ctx) u8 {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    // `zig build -l` runs here as it does for Tab, so both show the same
-    // steps; the project cache keeps it to one run per `build.zig`.
+    // Steps come from the same source as Tab (build.zig read as text, or
+    // `zig build -l` under `workspace_exec`), cached per `build.zig`.
     _ = workspace.zigSteps(ctx.sh) catch {};
     const project = workspace.current(ctx.sh) catch {
         ctx.err("wsh: workspace: out of memory\n");
