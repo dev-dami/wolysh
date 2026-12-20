@@ -347,6 +347,20 @@ class CommandStringTests(unittest.TestCase):
         self.check("sleep 0.1 & wait %1; echo $?; wait %1 2>/dev/null; echo $?")
         self.check("(exit 5) & sleep 0.1; x=$(echo y); wait $!; echo $? $x")
 
+    def test_wait_next_reports_only_the_job_it_returns(self):
+        snippet = "/bin/sh -c 'sleep 0.02; exit 5' & /bin/sh -c 'exit 7' & wait -n %1; echo $?; wait %2; echo $?; wait -n; echo $?"
+        self.check(snippet)
+        # The same snippet as a script file.
+        with tempfile.TemporaryDirectory() as workdir:
+            path = pathlib.Path(workdir) / "s.sh"
+            path.write_text(snippet + "\n")
+            out = []
+            for command in ([BASH, str(path)], [str(SHELL), "--no-config", str(path)]):
+                done = subprocess.run(command, env=ENV, capture_output=True, stdin=subprocess.DEVNULL, timeout=20, check=False)
+                out.append((done.returncode, done.stdout))
+        self.assertEqual(out[1], out[0])
+        self.assertEqual(out[0][1], b"5\n7\n127\n")
+
 
 class JobTableTests(unittest.TestCase):
     """The `jobs` listing, `jobs -l`, the `+` and `-` marks and fg/bg without
