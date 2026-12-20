@@ -9,6 +9,13 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ### Added
 
+- Confidence-aware completion while typing. `let autocomplete = "auto"` (the
+  new default) shows only the inline suggestion when one candidate
+  dominates, a compact list of up to `autocomplete_rows` rows (new, default
+  4, replacing the fixed 8) when a few candidates are plausible, and nothing
+  until Tab when there are many or the word is one character. `"always"`
+  lists whenever there are candidates, `"tab"` only on Tab; `true` and
+  `false` map to those two.
 - Fish-style highlighting feedback: an argument that names an existing file
   or directory is underlined (at most 16 checks per render), and an
   unterminated quote or an unmatched `)` or `}` shows in the error colour.
