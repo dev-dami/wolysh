@@ -1501,6 +1501,9 @@ pub const Shell = struct {
         }
 
         self.takeTerminal();
+        // Bash reaps every finished child while it waits for a foreground
+        // one, so a coprocess that exited meanwhile loses its variables here.
+        self.reapCoprocs();
         // Ctrl-C reached the job, not the shell; stop the command line too,
         // unless the user trapped SIGINT.
         if (self.interactive and last_signal == @intFromEnum(linux.SIG.INT) and self.getTrap(@intFromEnum(linux.SIG.INT)) == null) {
@@ -1691,6 +1694,12 @@ pub const Shell = struct {
             _ = self.unsetVar(entry.name);
             _ = self.unsetVar(pid_name);
         }
+    }
+
+    /// Reaps finished jobs when a coprocess is running, so an exited one
+    /// drops its variables. Callers pick the points where Bash reaps.
+    pub fn reapCoprocs(self: *Shell) void {
+        if (self.coproc_list.items.len != 0) self.reapJobs();
     }
 
     fn coprocAlive(self: *const Shell, pid: i32) bool {

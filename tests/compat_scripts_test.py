@@ -156,6 +156,22 @@ case(
     "coproc_variables_go_when_it_exits",
     'coproc FOO { echo hi; }; read -u ${FOO[0]} l; echo "$l"; wait $FOO_PID; echo "[${FOO[0]-gone}] [${FOO_PID-gone}]"',
 )
+# The coprocess exits during `read -t` on an idle FIFO (no fork, no loop), so
+# these pin down where Bash reaps it: not between the commands of one `;`
+# list, but at a new line, after a `for` body or a `while` test, or after a
+# foreground child.
+COPROC_EXITED = 'rm -f f; mkfifo f; exec 3<>f; coproc FOO { echo hi; }; read -t 0.3 -u 3 x;'
+case(
+    "coproc_variables_stay_until_a_reap_point",
+    COPROC_EXITED + ' read -u ${FOO[0]} l; echo "$l [${FOO_PID:+set}]"; wait $FOO_PID; echo "[${FOO_PID-gone}]"',
+)
+case("coproc_variables_go_at_a_new_line", COPROC_EXITED + '\necho "[${FOO_PID-gone}]"')
+case("coproc_variables_go_after_a_for_body", COPROC_EXITED + ' for i in 1 2; do echo "[${FOO_PID:+set}]"; done')
+case(
+    "coproc_variables_go_after_a_while_test",
+    COPROC_EXITED + ' i=0; while echo "c[${FOO_PID:+set}]"; ((i++ < 1)); do echo "[${FOO_PID:+set}]"; done',
+)
+case("coproc_variables_go_after_a_foreground_child", COPROC_EXITED + ' /bin/true; echo "[${FOO_PID-gone}]"')
 
 # --- more Bash variables -------------------------------------------------------
 case("bash_command", 'f() { echo "BC=[$BASH_COMMAND]"; }; f; trap \'echo "err: $BASH_COMMAND"\' ERR; false')

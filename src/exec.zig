@@ -111,13 +111,19 @@ pub const isComplete = completeness.isComplete;
 
 pub fn runStmts(sh: *Shell, stmts: []const ast.Stmt) u8 {
     var status: u8 = 0;
+    var previous_line: u32 = 0;
     for (stmts) |stmt| {
         if (sh.interrupted) return 130;
         sh.runPendingTraps();
-        if (sh.coproc_list.items.len != 0) {
-            sh.reapJobs();
-            sh.forgetFinishedCoprocs();
-        }
+        // A coprocess that has exited loses its variables only where Bash
+        // reaps jobs: at a new line, in loops (`runFor`, `runWhile`, ...) and
+        // after waiting for a foreground child (`Shell.waitJob`), never
+        // between the commands of one `;` list. So in
+        // `coproc FOO { echo hi; }; read -u ${FOO[0]} l` the `read` still
+        // sees `FOO` however quickly the coprocess exits, as in Bash.
+        const line = stmtLine(stmt);
+        if (line != 0 and previous_line != 0 and line != previous_line) sh.reapCoprocs();
+        if (line != 0) previous_line = line;
         // `set -n`: commands are read but not run (an interactive shell ignores it).
         if (sh.options.noexec and !sh.interactive) return status;
         status = runStmt(sh, stmt);
@@ -131,6 +137,18 @@ pub fn runStmts(sh: *Shell, stmts: []const ast.Stmt) u8 {
 /// `exit`, `return` or Ctrl-C: the enclosing lists and loops unwind.
 fn stopRequested(sh: *const Shell) bool {
     return sh.should_exit or sh.return_pending or sh.interrupted;
+}
+
+/// The source line a statement starts on, or 0 when the parser did not
+/// record one.
+fn stmtLine(stmt: ast.Stmt) u32 {
+    return switch (stmt) {
+        .pipeline => |chain| chain.line,
+        .var_decl => |decl| decl.line,
+        .env_assign => |assign| assign.line,
+        .fn_decl => |decl| decl.line,
+        else => 0,
+    };
 }
 
 fn setLine(sh: *Shell, line: u32) void {
@@ -421,6 +439,9 @@ fn runFor(sh: *Shell, loop: ast.For) u8 {
         sh.setVar(loop.name, .{ .string = item }) catch return 1;
         status = runStmts(sh, loop.body.stmts);
         sh.last_status = status;
+        // Bash reaps finished jobs after each pass through a `for` or
+        // `select` body, so an exited coprocess's variables go here.
+        sh.reapCoprocs();
         switch (afterBody(sh)) {
             .next => {},
             .stop, .leave => break,
@@ -441,6 +462,9 @@ fn runWhile(sh: *Shell, loop: ast.While) u8 {
             .failed => |code| return code,
             .passed => |passed| passed,
         };
+        // Bash reaps finished jobs after testing a `while` or `until`
+        // condition, so an exited coprocess's variables go before the body.
+        sh.reapCoprocs();
         if (afterBody(sh) != .next or passed == loop.until) break;
         status = runStmts(sh, loop.body.stmts);
         sh.last_status = status;
@@ -564,6 +588,9 @@ fn runSelect(sh: *Shell, loop: ast.For) u8 {
         sh.setVar(loop.name, .{ .string = picked }) catch return 1;
         status = runStmts(sh, loop.body.stmts);
         sh.last_status = status;
+        // Bash reaps finished jobs after each pass through a `for` or
+        // `select` body, so an exited coprocess's variables go here.
+        sh.reapCoprocs();
         switch (afterBody(sh)) {
             .next => {},
             .stop, .leave => break,
@@ -647,6 +674,8 @@ fn runArithFor(sh: *Shell, loop: ast.ArithFor) u8 {
             const n = arithmetic(sh, loop.cond) catch |err| return arithFailed(sh, "((", err);
             if (n == 0) break;
         }
+        // As in Bash, an arithmetic `for` reaps finished jobs after its test.
+        sh.reapCoprocs();
         status = runStmts(sh, loop.body.stmts);
         sh.last_status = status;
         switch (afterBody(sh)) {
