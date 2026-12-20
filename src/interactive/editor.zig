@@ -1292,6 +1292,8 @@ pub const Editor = struct {
         var nesting: Nesting = .{};
         const multiline = std.mem.indexOfScalar(u8, text, '\n') != null;
         const colour = decoration != .plain and self.sh.config.highlight;
+        // One stat budget for the whole frame, not for each line.
+        var path_checks: u8 = highlight.max_path_checks;
 
         while (true) : (line_index += 1) {
             const line_end = std.mem.indexOfScalarPos(u8, text, line_start, '\n') orelse text.len;
@@ -1303,7 +1305,7 @@ pub const Editor = struct {
 
             const shown = self.visible(line);
             if (colour) {
-                highlight.render(&self.frame.writer, self.sh, shown) catch {};
+                highlight.renderBudget(&self.frame.writer, self.sh, shown, &path_checks) catch {};
             } else {
                 self.frame.writer.writeAll(shown) catch {};
             }
