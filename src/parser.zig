@@ -1179,22 +1179,25 @@ pub const Parser = struct {
         self.setMode(.word);
         const line = lineOf(self.tok);
         var time: ast.TimeMode = .none;
-        if (isKeyword(self.tok, "time")) {
-            self.advance();
-            time = .default;
-            if (isKeyword(self.tok, "-p")) {
-                time = .posix;
-                self.advance();
-            }
-            if (isKeyword(self.tok, "--")) self.advance();
-            // A bare `time` reports on nothing, like bash.
-            if (self.atPipelineEnd()) return .{ .commands = &.{}, .line = line, .time = time };
-        }
-        // A leading standalone `!` negates the whole pipeline; `! !` cancels.
         var negate = false;
-        while (isKeyword(self.tok, "!")) {
-            negate = !negate;
-            self.advance();
+        // `time` and `!` may come in either order, as in Bash (`! time cmd`,
+        // `time ! cmd`). A leading standalone `!` negates the whole pipeline
+        // and `! !` cancels; a repeated `time` still reports once.
+        while (true) {
+            if (isKeyword(self.tok, "time")) {
+                self.advance();
+                if (time == .none) time = .default;
+                if (isKeyword(self.tok, "-p")) {
+                    time = .posix;
+                    self.advance();
+                }
+                if (isKeyword(self.tok, "--")) self.advance();
+                // A bare `time` reports on nothing, like bash.
+                if (self.atPipelineEnd()) return .{ .commands = &.{}, .line = line, .time = time, .negate = negate };
+            } else if (isKeyword(self.tok, "!")) {
+                negate = !negate;
+                self.advance();
+            } else break;
         }
         var cmds: std.ArrayList(ast.Command) = .empty;
         try cmds.append(self.arena, try self.parseCommand());
