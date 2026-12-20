@@ -105,6 +105,8 @@ var entry_ignored: u64 = 0;
 pub fn recordEntryDispositions() void {
     var sig: u32 = 1;
     while (sig <= 64) : (sig += 1) {
+        // The std wrapper asserts on these (they cannot have handlers).
+        if (sig == @intFromEnum(linux.SIG.KILL) or sig == @intFromEnum(linux.SIG.STOP)) continue;
         var current: linux.Sigaction = undefined;
         if (linux.errno(linux.sigaction(@enumFromInt(sig), null, &current)) != .SUCCESS) continue;
         const handler = current.handler.handler orelse continue;
@@ -150,6 +152,7 @@ pub fn restoreHandler(sig: linux.SIG) void {
 /// True when the shell started with `sig` at its default action, so catching
 /// it changes nothing but the chance to run cleanup first.
 pub fn startedDefault(sig: linux.SIG) bool {
+    if (isUncatchable(sig)) return true;
     // SIG_DFL is the null handler.
     if (original_actions[@intFromEnum(sig)]) |original| return original.handler.handler == null;
     var current: linux.Sigaction = undefined;
@@ -869,6 +872,14 @@ test "create a pipe and read from a child" {
 
     const st = waitPid(launched.pids[0], 0).?;
     try std.testing.expectEqual(@as(u8, 0), st.exitCode());
+}
+
+test "recording entry dispositions skips signals that cannot have handlers" {
+    // The std sigaction wrapper asserts on SIGKILL and SIGSTOP in Debug builds.
+    recordEntryDispositions();
+    try std.testing.expect(!ignoredOnEntry(@intFromEnum(linux.SIG.KILL)));
+    try std.testing.expect(!ignoredOnEntry(@intFromEnum(linux.SIG.STOP)));
+    try std.testing.expect(startedDefault(.KILL));
 }
 
 test "signal names round-trip" {
