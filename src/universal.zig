@@ -24,6 +24,7 @@ const Shell = @import("shell.zig").Shell;
 const fs = @import("fs.zig");
 const state = @import("agent/state.zig");
 const history = @import("history.zig");
+const timed_lock = @import("timed_lock.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -314,21 +315,13 @@ fn readFailure(err: ReadError) StoreError {
 var lock_fd: i32 = -1;
 var lock_depth: u32 = 0;
 
-/// Polling, not blocking, so a lock held by a stuck shell cannot hang this
-/// one: it gives up after `lock_wait_ms` of wall-clock time. The bound is
-/// measured on the clock, not counted in tries, and is long enough for
-/// another shell's burst of fsynced writes (each holds the lock) on a loaded
-/// machine; 2 s was not, and a shell lost the race to a burst of 50 writes.
-/// The short nap matters under contention: a holder that takes the lock again
-/// at once leaves only a brief gap, and a long nap would miss it every time.
+/// How long a writer waits for another shell's lock before giving up, so a
+/// stuck holder cannot hang this shell. The wait is in the kernel (see
+/// `timed_lock.zig`), so the waiter is woken on unlock instead of racing a
+/// shell that releases and re-takes the lock in a burst of writes. The bound
+/// is generous for the same reason: a burst of fsynced writes on a loaded
+/// machine holds the lock for a long time in total.
 const lock_wait_ms = 8000;
-const lock_nap_ns = 1_000_000;
-
-fn monotonicMs() u64 {
-    var ts: linux.timespec = undefined;
-    if (linux.errno(linux.clock_gettime(.MONOTONIC, &ts)) != .SUCCESS) return 0;
-    return @as(u64, @intCast(ts.sec)) * 1000 + @as(u64, @intCast(ts.nsec)) / 1_000_000;
-}
 
 /// Held while the store is read, changed and written back, so concurrent
 /// shells do not lose each other's changes.
@@ -362,7 +355,7 @@ pub fn lockFailure(arena: Allocator) []const u8 {
 }
 
 /// Takes an exclusive `flock` on a lock file beside the store. Never blocks
-/// for long: when another shell holds it, it polls for `lock_wait_ms`,
+/// for long: when another shell holds it, it waits in the kernel up to `lock_wait_ms`,
 /// then fails with `StoreBusy` so the caller reports an error and writes
 /// nothing. Any other failure (the lock file cannot be created, a permission
 /// or read-only error, `ENOLCK`) is not contention: it fails at once with
@@ -380,25 +373,21 @@ pub fn acquire(sh: *const Shell, arena: Allocator) error{ StoreBusy, LockUnavail
     const open_err = linux.errno(rc);
     if (open_err != .SUCCESS) return lockFailed("open the lock file", open_err);
     const fd: i32 = @intCast(rc);
-    // The try count only guards a clock that cannot be read.
-    const deadline = monotonicMs() + lock_wait_ms;
-    var tries: u32 = 0;
-    while (tries < lock_wait_ms and monotonicMs() <= deadline) : (tries += 1) {
-        const err = linux.errno(linux.flock(fd, posix.LOCK.EX | posix.LOCK.NB));
-        if (err == .SUCCESS) {
+    switch (timed_lock.lockExclusive(fd, lock_wait_ms)) {
+        .acquired => {
             lock_fd = fd;
             lock_depth = 1;
             return .{};
-        }
-        if (err != .AGAIN) {
+        },
+        .timeout => {
+            sys.closeFd(fd);
+            return error.StoreBusy;
+        },
+        .failed => |err| {
             sys.closeFd(fd);
             return lockFailed("lock the store", err);
-        }
-        const nap = linux.timespec{ .sec = 0, .nsec = lock_nap_ns };
-        _ = linux.nanosleep(&nap, null);
+        },
     }
-    sys.closeFd(fd);
-    return error.StoreBusy;
 }
 
 /// Sets a stored variable and the shell's copy. `exported` null keeps the

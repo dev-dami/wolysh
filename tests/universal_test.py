@@ -333,6 +333,28 @@ class ConcurrentWrites(UniversalCase):
         self.assertEqual(out, "rc=0\n", err)
         self.assertIn("\tX\t", self.store.read_text())
 
+    def test_concurrent_burst_writers_all_get_their_variables_in(self):
+        # Six shells each set 50 variables at once. A shell that releases and
+        # re-takes the lock in a burst must not starve the others: the
+        # waiters sleep in the kernel and are woken on unlock.
+        import time
+        shells, per = 6, 50
+        start = time.monotonic()
+        procs = []
+        for n in range(shells):
+            script = f'for i in $(seq 1 {per}); do universal S{n}_$i=v$i || echo FAIL $i; done'
+            procs.append(subprocess.Popen([str(SHELL), "--no-config", "-c", script], env=self.env(),
+                                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True))
+        results = [p.communicate(timeout=120) + (p.returncode,) for p in procs]
+        elapsed = time.monotonic() - start
+        for out, err, rc in results:
+            self.assertEqual((out, err, rc), ("", "", 0))
+        lines = [l.split("\t")[1] for l in self.store.read_text().splitlines() if l.count("\t") >= 2]
+        names = {l for l in lines if l.startswith("S")}
+        want = {f"S{n}_{i}" for n in range(shells) for i in range(1, per + 1)}
+        self.assertEqual(want - names, set())
+        self.assertLess(elapsed, 60)
+
     def test_a_failed_path_add_leaves_path_alone_and_a_retry_adds_it(self):
         import fcntl
         self.store.parent.mkdir(parents=True)

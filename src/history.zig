@@ -25,6 +25,7 @@ const linux = std.os.linux;
 const fs = @import("fs.zig");
 const sys = @import("sys.zig");
 const state = @import("agent/state.zig");
+const timed_lock = @import("timed_lock.zig");
 
 pub const header = "#wsh-history v3";
 const header_v2 = "#wsh-history v2";
@@ -1144,35 +1145,39 @@ fn rewriteLines(allocator: std.mem.Allocator, path: []const u8, lines: *const Li
 /// would litter the directory. Null when it cannot be locked; the caller
 /// goes on unlocked, as before.
 fn lockFor(allocator: std.mem.Allocator, path: []const u8) ?i32 {
-    return lockForMode(allocator, path, false);
+    return lockForMode(allocator, path);
 }
 
-/// `lockFor` that gives up after a few tries rather than waiting for a
-/// shell that holds the lock (a stopped one would freeze editing).
+/// `lockFor` that waits in the kernel for a short, bounded time and then
+/// gives up rather than wait for a shell that holds the lock (a stopped one
+/// would freeze editing). A kernel wait, unlike a few naps, is woken on
+/// unlock, so a shell writing in a burst cannot starve it.
 fn lockForNb(allocator: std.mem.Allocator, path: []const u8) ?i32 {
-    return lockForMode(allocator, path, true);
-}
-
-fn lockForMode(allocator: std.mem.Allocator, path: []const u8, nonblocking: bool) ?i32 {
     const dir = std.fs.path.dirname(path) orelse ".";
     const z = allocator.dupeZ(u8, dir) catch return null;
     defer allocator.free(z);
     const rc = linux.openat(linux.AT.FDCWD, z.ptr, .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .CLOEXEC = true }, 0);
     if (linux.errno(rc) != .SUCCESS) return null;
     const fd: i32 = @intCast(rc);
-    var tries: u8 = 0;
-    while (true) switch (linux.errno(linux.flock(fd, if (nonblocking) std.posix.LOCK.EX | std.posix.LOCK.NB else std.posix.LOCK.EX))) {
-        .SUCCESS => return fd,
-        .INTR => continue,
-        .AGAIN => {
-            tries += 1;
-            if (tries < 3) {
-                _ = linux.nanosleep(&.{ .sec = 0, .nsec = 2 * std.time.ns_per_ms }, null);
-                continue;
-            }
+    switch (timed_lock.lockExclusive(fd, 250)) {
+        .acquired => return fd,
+        else => {
             _ = linux.close(fd);
             return null;
         },
+    }
+}
+
+fn lockForMode(allocator: std.mem.Allocator, path: []const u8) ?i32 {
+    const dir = std.fs.path.dirname(path) orelse ".";
+    const z = allocator.dupeZ(u8, dir) catch return null;
+    defer allocator.free(z);
+    const rc = linux.openat(linux.AT.FDCWD, z.ptr, .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .CLOEXEC = true }, 0);
+    if (linux.errno(rc) != .SUCCESS) return null;
+    const fd: i32 = @intCast(rc);
+    while (true) switch (linux.errno(linux.flock(fd, std.posix.LOCK.EX))) {
+        .SUCCESS => return fd,
+        .INTR => continue,
         else => {
             _ = linux.close(fd);
             return null;
