@@ -427,13 +427,25 @@ fn packageForName(arena: std.mem.Allocator, sh: *Shell, name: []const u8) ?[]con
         if (fs.isExecutable(path)) break path;
     } else return null;
 
-    const output = runHandler(arena, sh, handler, name) orelse return null;
+    const output = runHandler(arena, sh, handler, name, handler_timeout_ms) orelse return null;
     return packageFrom(output);
 }
 
+/// The longest the handler may run, in milliseconds. Past it the child is
+/// killed and the hint is skipped, so a stalled package index cannot hold up
+/// the next prompt.
+const handler_timeout_ms: u32 = 300;
+
+fn monotonicMs() u64 {
+    var ts: linux.timespec = undefined;
+    if (linux.errno(linux.clock_gettime(.MONOTONIC, &ts)) != .SUCCESS) return 0;
+    return @as(u64, @intCast(ts.sec)) * 1000 + @as(u64, @intCast(ts.nsec)) / 1_000_000;
+}
+
 /// Runs the handler with `name` on its argument list, collecting its standard
-/// output. Bound so a slow index cannot hold up the prompt for long.
-fn runHandler(arena: std.mem.Allocator, sh: *Shell, handler: []const u8, name: []const u8) ?[]const u8 {
+/// output. The wait is bounded by `timeout_ms`: it polls the pipe, and on
+/// expiry kills the child, reaps it and returns null.
+fn runHandler(arena: std.mem.Allocator, sh: *Shell, handler: []const u8, name: []const u8, timeout_ms: u32) ?[]const u8 {
     const null_fd = sys.openRead("/dev/null") orelse return null;
     defer sys.closeFd(null_fd);
     var fds: [2]i32 = .{ -1, -1 };
@@ -459,14 +471,34 @@ fn runHandler(arena: std.mem.Allocator, sh: *Shell, handler: []const u8, name: [
     sys.closeFd(fds[1]);
 
     const max_output = 4096;
+    const deadline = monotonicMs() + timeout_ms;
     var out: std.ArrayList(u8) = .empty;
     var buf: [1024]u8 = undefined;
-    while (sys.readSome(fds[0], &buf)) |n| {
+    var timed_out = false;
+    while (true) {
+        const now = monotonicMs();
+        if (now >= deadline) {
+            timed_out = true;
+            break;
+        }
+        var poll_fds = [_]linux.pollfd{.{ .fd = fds[0], .events = linux.POLL.IN, .revents = 0 }};
+        const ready = linux.poll(&poll_fds, 1, @intCast(deadline - now));
+        if (linux.errno(ready) == .INTR) continue;
+        if (linux.errno(ready) != .SUCCESS) break;
+        if (ready == 0) {
+            timed_out = true;
+            break;
+        }
+        const n = sys.readSome(fds[0], &buf) orelse break;
         if (n == 0 or out.items.len + n > max_output) break;
         out.appendSlice(arena, buf[0..n]) catch break;
     }
     sys.closeFd(fds[0]);
+    // A handler that stalled, or that wrote too much and kept running, would
+    // block the wait below.
+    if (timed_out or out.items.len >= max_output) _ = linux.kill(launched.pids[0], .KILL);
     _ = proc.waitPid(launched.pids[0], 0);
+    if (timed_out) return null;
     return out.items;
 }
 
@@ -702,6 +734,24 @@ test "a name the inline correction covered is not suggested twice" {
 
     const hints = try fixture.collect(.{ .line = "echp hi", .status = 127, .cwd = fixture.root, .corrected = "echp" });
     try testing.expectEqual(@as(usize, 0), hints.len);
+}
+
+test "a handler that stalls is killed after the timeout" {
+    var fixture = try Fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena();
+
+    // `sleep 30` stands in for a command-not-found index that hangs.
+    const started = monotonicMs();
+    const output = runHandler(arena, &fixture.sh, "/bin/sleep", "30", 150);
+    const elapsed = monotonicMs() - started;
+    try testing.expect(output == null);
+    try testing.expect(elapsed >= 100);
+    try testing.expect(elapsed < 5000);
+
+    // A handler that answers in time is still read.
+    const quick = runHandler(arena, &fixture.sh, "/bin/echo", "apt install sl", 2000).?;
+    try testing.expectEqualStrings("apt install sl\n", quick);
 }
 
 test "the package lookup reads the name the handler prints" {
