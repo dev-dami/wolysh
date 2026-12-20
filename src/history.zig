@@ -184,6 +184,9 @@ pub const History = struct {
     prefix_fp: u32 = 0,
     /// Entries the last `suggest` looked at, so a test can bound the work.
     scan_count: usize = 0,
+    /// Bumped by every change to `entries` (add, remove, clear, load), so a
+    /// caller holding an index or a slice of an entry knows to drop it.
+    generation: u64 = 0,
 
     pub fn deinit(self: *History, allocator: std.mem.Allocator) void {
         for (self.entries.items) |entry| allocator.free(entry);
@@ -201,6 +204,7 @@ pub const History = struct {
         try self.meta.ensureUnusedCapacity(allocator, 1);
         try self.entries.append(allocator, entry);
         self.meta.appendAssumeCapacity(.{ .time = nowSeconds() });
+        self.generation +%= 1;
     }
 
     pub fn count(self: *const History) usize {
@@ -296,12 +300,14 @@ pub const History = struct {
     }
 
     pub fn remove(self: *History, allocator: std.mem.Allocator, index: usize) void {
+        self.generation +%= 1;
         allocator.free(self.entries.orderedRemove(index));
         if (index < self.meta.items.len) freeCwd(allocator, self.meta.orderedRemove(index));
         if (self.unsaved > index) self.unsaved -= 1;
     }
 
     pub fn clear(self: *History, allocator: std.mem.Allocator) void {
+        self.generation +%= 1;
         for (self.entries.items) |entry| allocator.free(entry);
         for (self.meta.items) |m| freeCwd(allocator, m);
         self.entries.clearRetainingCapacity();

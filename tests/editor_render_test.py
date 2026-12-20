@@ -518,6 +518,22 @@ class EditorRenderTests(unittest.TestCase):
         t.send(b"\x14")
         self.expect(t, ["$ echo " + "a" * 13, "hi", "$ echo " + "a" * 13, ""], (3, 0))
 
+    def test_a_bound_history_clear_drops_the_shown_suggestion(self):
+        t = self.term(history=["echo hello"], config="bind -x '\"\\C-t\": history -c'\n")
+        t.type("ec")
+        self.expect(t, ["$ echo hello"], (0, 4))
+        t.send(b"\x14")
+        cursor_line = lambda s: s.lines()[s.y]
+        self.assertTrue(t.wait(lambda s: cursor_line(s) == "$ ec" and s.x == 4, timeout=2.0),
+                        "\n" + t.screen.dump())
+        t.send(END)
+        self.assertTrue(t.wait(lambda s: cursor_line(s) == "$ ec" and s.x == 4, timeout=2.0),
+                        "\n" + t.screen.dump())
+        t.send(CTRL_U)
+        t.type("echo ok")
+        t.send(ENTER)
+        self.assertTrue(t.wait(lambda s: "ok" in s.lines(), timeout=2.0), "\n" + t.screen.dump())
+
     def resized(self, reflow, cols, new_cols, keys, expected, files=()):
         """Types `keys` on a `cols` wide screen below some earlier output,
         resizes it to `new_cols` and checks the frame reads `expected` once,
