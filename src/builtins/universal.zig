@@ -1,0 +1,328 @@
+//! `universal` (variables that persist and are shared between shells) and
+//! `path` (`add`, `remove` and `list` for PATH, persisting through the
+//! universal variable `wsh_user_paths`). The store is `src/universal.zig`.
+
+const std = @import("std");
+const builtins = @import("../builtins.zig");
+const options = @import("options.zig");
+const store = @import("../universal.zig");
+const fs = @import("../fs.zig");
+
+const Ctx = builtins.Ctx;
+const Allocator = std.mem.Allocator;
+
+const universal_usage = "wsh: universal: usage: universal [-x] NAME=VALUE | universal [-x] NAME VALUE | universal -e NAME... | universal\n";
+const path_usage = "wsh: path: usage: path add [-a|--append] [--session] DIR... | path remove DIR... | path list\n";
+
+/// `NAME='value'` with embedded single quotes as `'\''`.
+fn writeQuoted(arena: Allocator, out: *std.ArrayList(u8), text: []const u8) Allocator.Error!void {
+    try out.append(arena, '\'');
+    for (text) |c| {
+        if (c == '\'') {
+            try out.appendSlice(arena, "'\\''");
+        } else try out.append(arena, c);
+    }
+    try out.append(arena, '\'');
+}
+
+fn storeFailure(ctx: Ctx, name: []const u8, err: store.StoreError) u8 {
+    switch (err) {
+        error.ReadonlyVariable => ctx.errFmt("wsh: universal: {s}: readonly variable\n", .{name}),
+        error.CannotWrite => ctx.errFmt("wsh: universal: cannot write the store for {s}\n", .{name}),
+    }
+    return 1;
+}
+
+pub fn universal(ctx: Ctx) u8 {
+    var parser = options.Parser.init(ctx.argv, "xe");
+    var export_flag = false;
+    var erase = false;
+    while (true) switch (parser.next()) {
+        .option => |c| if (c == 'x') {
+            export_flag = true;
+        } else {
+            erase = true;
+        },
+        .end => break,
+        .invalid, .missing => {
+            ctx.err(universal_usage);
+            return 2;
+        },
+    };
+    const args = parser.rest();
+
+    if (erase) {
+        if (args.len == 0 or export_flag) {
+            ctx.err(universal_usage);
+            return 2;
+        }
+        var status: u8 = 0;
+        for (args) |name| {
+            if (!builtins.validName(name)) {
+                ctx.errFmt("wsh: universal: `{s}': not a valid identifier\n", .{name});
+                status = 1;
+                continue;
+            }
+            _ = store.erase(ctx.sh, name, true) catch |err| {
+                status = storeFailure(ctx, name, err);
+            };
+        }
+        return status;
+    }
+
+    if (args.len == 0) {
+        if (export_flag) {
+            ctx.err(universal_usage);
+            return 2;
+        }
+        return list(ctx);
+    }
+
+    var name: []const u8 = args[0];
+    var value: []const u8 = "";
+    if (std.mem.indexOfScalar(u8, args[0], '=')) |at| {
+        if (args.len != 1) {
+            ctx.err(universal_usage);
+            return 2;
+        }
+        name = args[0][0..at];
+        value = args[0][at + 1 ..];
+    } else if (args.len == 2) {
+        value = args[1];
+    } else if (args.len > 2) {
+        ctx.err(universal_usage);
+        return 2;
+    }
+    if (!builtins.validName(name)) {
+        ctx.errFmt("wsh: universal: `{s}': not a valid identifier\n", .{name});
+        return 1;
+    }
+    store.set(ctx.sh, name, value, if (export_flag) true else null, true) catch |err| return storeFailure(ctx, name, err);
+    return 0;
+}
+
+/// Every stored variable as a line that sets it again.
+fn list(ctx: Ctx) u8 {
+    var arena_state = std.heap.ArenaAllocator.init(ctx.sh.gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const entries = store.readEntries(ctx.sh, arena) catch return 1;
+    std.mem.sort(store.Entry, entries, {}, struct {
+        fn less(_: void, a: store.Entry, b: store.Entry) bool {
+            return std.mem.lessThan(u8, a.name, b.name);
+        }
+    }.less);
+    var out: std.ArrayList(u8) = .empty;
+    for (entries) |e| {
+        out.appendSlice(arena, if (e.exported) "universal -x " else "universal ") catch return 1;
+        out.appendSlice(arena, e.name) catch return 1;
+        out.append(arena, '=') catch return 1;
+        writeQuoted(arena, &out, e.value) catch return 1;
+        out.append(arena, '\n') catch return 1;
+    }
+    ctx.out(out.items);
+    return 0;
+}
+
+// --- path --------------------------------------------------------------------
+
+/// `dir` made absolute against the working directory, without a trailing
+/// slash. Null for a directory that cannot sit in a colon list.
+fn normalise(ctx: Ctx, arena: Allocator, dir: []const u8) ?[]const u8 {
+    if (dir.len == 0 or std.mem.indexOfScalar(u8, dir, ':') != null) return null;
+    var text = dir;
+    while (text.len > 1 and text[text.len - 1] == '/') text = text[0 .. text.len - 1];
+    if (text[0] == '/') return text;
+    if (std.mem.eql(u8, text, ".")) return ctx.sh.cwd;
+    const trimmed = if (std.mem.startsWith(u8, text, "./")) text[2..] else text;
+    return std.fmt.allocPrint(arena, "{s}/{s}", .{ if (std.mem.eql(u8, ctx.sh.cwd, "/")) "" else ctx.sh.cwd, trimmed }) catch null;
+}
+
+fn isDir(arena: Allocator, dir: []const u8) bool {
+    const z = arena.dupeZ(u8, dir) catch return false;
+    return fs.isDir(z);
+}
+
+fn inList(list_items: []const []const u8, item: []const u8) bool {
+    for (list_items) |x| if (std.mem.eql(u8, x, item)) return true;
+    return false;
+}
+
+/// The stored `wsh_user_paths`, as a list.
+fn storedPaths(ctx: Ctx, arena: Allocator) Allocator.Error![]const []const u8 {
+    for (try store.readEntries(ctx.sh, arena)) |e| {
+        if (std.mem.eql(u8, e.name, store.user_paths_name)) return store.splitList(arena, e.value);
+    }
+    return &.{};
+}
+
+fn saveStoredPaths(ctx: Ctx, arena: Allocator, dirs: []const []const u8) bool {
+    if (dirs.len == 0) {
+        _ = store.erase(ctx.sh, store.user_paths_name, false) catch return false;
+        return true;
+    }
+    const text = store.joinList(arena, dirs) catch return false;
+    store.set(ctx.sh, store.user_paths_name, text, false, false) catch return false;
+    return true;
+}
+
+pub fn path(ctx: Ctx) u8 {
+    const sub = ctx.arg(1) orelse {
+        ctx.err(path_usage);
+        return 2;
+    };
+    var arena_state = std.heap.ArenaAllocator.init(ctx.sh.gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    if (std.mem.eql(u8, sub, "add")) return pathAdd(ctx, arena);
+    if (std.mem.eql(u8, sub, "remove")) return pathRemove(ctx, arena);
+    if (std.mem.eql(u8, sub, "list") and ctx.argv.len == 2) return pathList(ctx, arena);
+    ctx.err(path_usage);
+    return 2;
+}
+
+fn pathAdd(ctx: Ctx, arena: Allocator) u8 {
+    var append = false;
+    var session = false;
+    var i: usize = 2;
+    while (i < ctx.argv.len) : (i += 1) {
+        const word = ctx.argv[i];
+        if (std.mem.eql(u8, word, "-a") or std.mem.eql(u8, word, "--append")) {
+            append = true;
+        } else if (std.mem.eql(u8, word, "--session")) {
+            session = true;
+        } else if (std.mem.eql(u8, word, "--")) {
+            i += 1;
+            break;
+        } else if (word.len > 1 and word[0] == '-') {
+            ctx.err(path_usage);
+            return 2;
+        } else break;
+    }
+    const dirs = ctx.argv[i..];
+    if (dirs.len == 0) {
+        ctx.err(path_usage);
+        return 2;
+    }
+
+    const current = store.splitList(arena, ctx.sh.pathEnv()) catch return 1;
+    var added: std.ArrayList([]const u8) = .empty;
+    var status: u8 = 0;
+    for (dirs) |raw| {
+        const dir = normalise(ctx, arena, raw) orelse {
+            ctx.errFmt("wsh: path: `{s}': not a usable directory name\n", .{raw});
+            status = 1;
+            continue;
+        };
+        if (inList(current, dir) or inList(added.items, dir)) continue;
+        if (!isDir(arena, dir)) ctx.errFmt("wsh: path: warning: {s}: no such directory\n", .{dir});
+        added.append(arena, dir) catch return 1;
+    }
+    if (added.items.len == 0) return status;
+
+    const merged = if (append) std.mem.concat(arena, []const u8, &.{ current, added.items }) else std.mem.concat(arena, []const u8, &.{ added.items, current });
+    const joined = store.joinList(arena, merged catch return 1) catch return 1;
+    ctx.sh.setEnv("PATH", joined) catch return 1;
+    if (session) return status;
+
+    const stored = storedPaths(ctx, arena) catch return 1;
+    var keep: std.ArrayList([]const u8) = .empty;
+    if (!append) keep.appendSlice(arena, added.items) catch return 1;
+    for (stored) |d| if (!inList(added.items, d)) keep.append(arena, d) catch return 1;
+    if (append) keep.appendSlice(arena, added.items) catch return 1;
+    if (!saveStoredPaths(ctx, arena, keep.items)) {
+        ctx.err("wsh: path: cannot save wsh_user_paths\n");
+        return 1;
+    }
+    return status;
+}
+
+fn pathRemove(ctx: Ctx, arena: Allocator) u8 {
+    var dirs = ctx.argv[2..];
+    if (dirs.len > 0 and std.mem.eql(u8, dirs[0], "--")) dirs = dirs[1..];
+    if (dirs.len == 0) {
+        ctx.err(path_usage);
+        return 2;
+    }
+    var current: std.ArrayList([]const u8) = .empty;
+    current.appendSlice(arena, store.splitList(arena, ctx.sh.pathEnv()) catch return 1) catch return 1;
+    var stored: std.ArrayList([]const u8) = .empty;
+    stored.appendSlice(arena, storedPaths(ctx, arena) catch return 1) catch return 1;
+    var stored_changed = false;
+    var status: u8 = 0;
+    for (dirs) |raw| {
+        const dir = normalise(ctx, arena, raw) orelse raw;
+        var found = false;
+        found = dropAll(&current, dir) or found;
+        found = dropAll(&current, raw) or found;
+        if (dropAll(&stored, dir) or dropAll(&stored, raw)) {
+            found = true;
+            stored_changed = true;
+        }
+        if (!found) {
+            ctx.errFmt("wsh: path: {s}: not in PATH\n", .{dir});
+            status = 1;
+        }
+    }
+    const joined = store.joinList(arena, current.items) catch return 1;
+    ctx.sh.setEnv("PATH", joined) catch return 1;
+    if (stored_changed and !saveStoredPaths(ctx, arena, stored.items)) {
+        ctx.err("wsh: path: cannot save wsh_user_paths\n");
+        return 1;
+    }
+    return status;
+}
+
+/// Removes every `item` from `list_items`; true when there was one.
+fn dropAll(list_items: *std.ArrayList([]const u8), item: []const u8) bool {
+    var found = false;
+    var w: usize = 0;
+    for (list_items.items) |x| {
+        if (std.mem.eql(u8, x, item)) {
+            found = true;
+            continue;
+        }
+        list_items.items[w] = x;
+        w += 1;
+    }
+    list_items.shrinkRetainingCapacity(w);
+    return found;
+}
+
+fn pathList(ctx: Ctx, arena: Allocator) u8 {
+    var out: std.ArrayList(u8) = .empty;
+    var seen: std.ArrayList([]const u8) = .empty;
+    var it = std.mem.splitScalar(u8, ctx.sh.pathEnv(), ':');
+    var n: usize = 0;
+    while (it.next()) |part| {
+        n += 1;
+        // An empty entry means the working directory, as in Bash.
+        const shown = if (part.len == 0) "." else part;
+        out.print(arena, "{d:>3}  {s}", .{ n, shown }) catch return 1;
+        if (!isDir(arena, shown)) out.appendSlice(arena, "  (missing)") catch return 1;
+        if (inList(seen.items, part)) out.appendSlice(arena, "  (duplicate)") catch return 1;
+        seen.append(arena, part) catch return 1;
+        out.append(arena, '\n') catch return 1;
+    }
+    ctx.out(out.items);
+    return 0;
+}
+
+test "path add prepends, appends and skips duplicates" {
+    var sh = try @import("../shell.zig").Shell.initBare(std.testing.allocator);
+    defer sh.deinit();
+    try sh.setEnv("PATH", "/usr/bin:/bin");
+    const none = [_][]const u8{ "path", "add", "--session", "/x", "/usr/bin", "/y" };
+    try std.testing.expectEqual(@as(u8, 0), path(Ctx{ .sh = &sh, .argv = &none, .stderr = -1 }));
+    try std.testing.expectEqualStrings("/x:/y:/usr/bin:/bin", sh.getEnv("PATH").?);
+    const app = [_][]const u8{ "path", "add", "--session", "-a", "/z", "/x" };
+    try std.testing.expectEqual(@as(u8, 0), path(Ctx{ .sh = &sh, .argv = &app, .stderr = -1 }));
+    try std.testing.expectEqualStrings("/x:/y:/usr/bin:/bin:/z", sh.getEnv("PATH").?);
+    const rm = [_][]const u8{ "path", "remove", "/y", "/z" };
+    try std.testing.expectEqual(@as(u8, 0), path(Ctx{ .sh = &sh, .argv = &rm, .stderr = -1 }));
+    try std.testing.expectEqualStrings("/x:/usr/bin:/bin", sh.getEnv("PATH").?);
+    const gone = [_][]const u8{ "path", "remove", "/nope" };
+    try std.testing.expectEqual(@as(u8, 1), path(Ctx{ .sh = &sh, .argv = &gone, .stderr = -1 }));
+    const bad = [_][]const u8{ "path", "frob" };
+    try std.testing.expectEqual(@as(u8, 2), path(Ctx{ .sh = &sh, .argv = &bad, .stderr = -1 }));
+}

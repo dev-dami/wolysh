@@ -13,6 +13,12 @@ if exists("/usr/local/bin") {
     env PATH += ":/usr/local/bin"
 }
 
+# Variables and PATH entries that should outlive this file's shell live in the
+# universal store (~/.config/wsh/universal), not here. Run them once:
+#     universal -x EDITOR=hx      # set, export and remember, in every terminal
+#     path add ~/.local/bin       # remembered in wsh_user_paths
+# They load before this file, so lines above can still override them.
+
 # --- prompt -----------------------------------------------------------------
 #
 # Leave `prompt` empty for the built-in prompt:

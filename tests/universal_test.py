@@ -1,0 +1,235 @@
+#!/usr/bin/env python3
+"""Universal variables (`universal`) and the `path` builtin: persistence in
+the store, loading by a fresh interactive shell, erase, export, PATH edits and
+the cross-session refresh before each prompt."""
+import os
+import pathlib
+import subprocess
+import sys
+import tempfile
+import unittest
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+SHELL = pathlib.Path(os.environ.get("WSH", ROOT / "zig-out/bin/wsh")).resolve()
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+from compat_session_test import Session  # noqa: E402
+
+BASE_PATH = "/usr/bin:/bin"
+
+
+class UniversalCase(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.home = pathlib.Path(self._tmp.name).resolve()
+        (self.home / "config").mkdir()
+        self.store = self.home / "config/wsh/universal"
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def env(self, **extra):
+        env = {k: v for k, v in os.environ.items() if not k.startswith(("XDG_", "WSH"))}
+        env.update(HOME=str(self.home), XDG_CONFIG_HOME=str(self.home / "config"), PATH=BASE_PATH)
+        env.update(extra)
+        return env
+
+    def wsh(self, script, interactive=False, **extra):
+        """Runs `script` in a fresh shell. `-i` makes it read the store as an
+        interactive shell does; plain `-c` leaves the store alone."""
+        args = [str(SHELL)] + (["-i"] if interactive else ["--no-config"]) + ["-c", script]
+        return subprocess.run(args, env=self.env(**extra), capture_output=True, text=True, timeout=20)
+
+    def fresh(self, script, **extra):
+        return self.wsh(script, interactive=True, **extra)
+
+
+class UniversalVariables(UniversalCase):
+    def test_set_is_seen_by_a_fresh_shell(self):
+        r = self.wsh("universal GREETING=hello; echo in-shell=$GREETING")
+        self.assertEqual((r.returncode, r.stdout), (0, "in-shell=hello\n"))
+        self.assertEqual(self.fresh('echo "$GREETING"').stdout, "hello\n")
+
+    def test_name_value_form_and_awkward_values(self):
+        self.wsh("universal A 'two words'; universal B=\"it's\"; universal C=$'l1\\nl2\\\\'")
+        r = self.fresh('echo "$A|$B"; printf "%s" "$C"')
+        self.assertEqual(r.stdout, "two words|it's\nl1\nl2\\")
+
+    def test_store_is_private_and_documented_format(self):
+        self.wsh("universal -x EXPORTED=1; universal PLAIN=2")
+        self.assertEqual(oct(self.store.stat().st_mode & 0o777), "0o600")
+        lines = self.store.read_text().splitlines()
+        self.assertTrue(lines[0].startswith("#"))
+        self.assertEqual(lines[1:], ["x\tEXPORTED\t1", "-\tPLAIN\t2"])
+        leftovers = [p.name for p in self.store.parent.iterdir() if p.name != "universal"]
+        self.assertEqual(leftovers, [])
+
+    def test_export_reaches_children_and_plain_does_not(self):
+        self.wsh("universal -x EXP=yes; universal PLAIN=no")
+        r = self.fresh("env | grep -E '^(EXP|PLAIN)='; echo PLAIN=$PLAIN")
+        self.assertEqual(r.stdout, "EXP=yes\nPLAIN=no\n")
+
+    def test_set_keeps_export_state_unless_changed(self):
+        self.wsh("universal -x V=1; universal V=2")
+        self.assertIn("x\tV\t2", self.store.read_text())
+
+    def test_erase_removes_from_shell_and_store(self):
+        self.wsh("universal -x GONE=1; universal KEEP=2")
+        r = self.wsh("universal -e GONE; echo [$GONE]; env | grep -c ^GONE=")
+        self.assertEqual(r.stdout, "[]\n0\n")
+        self.assertEqual(self.fresh('echo "[$GONE][$KEEP]"').stdout, "[][2]\n")
+        self.assertNotIn("GONE", self.store.read_text())
+
+    def test_list_prints_rerunnable_lines(self):
+        self.wsh("universal -x B=\"it's\"; universal A='x y'")
+        r = self.wsh("universal")
+        self.assertEqual(r.stdout, "universal A='x y'\nuniversal -x B='it'\\''s'\n")
+        replay = self.wsh(r.stdout + "universal")
+        self.assertEqual(replay.stdout, r.stdout)
+
+    def test_config_overrides_universal(self):
+        self.wsh("universal WHO=store")
+        (self.home / "config/wsh/config").write_text('let unused = 1\nWHO=config\n')
+        self.assertEqual(self.fresh('echo $WHO').stdout, "config\n")
+
+    def test_no_config_shell_does_not_load_the_store(self):
+        self.wsh("universal SKIPPED=1")
+        self.assertEqual(self.wsh('echo "[$SKIPPED]"').stdout, "[]\n")
+
+    def test_invalid_usage(self):
+        self.assertEqual(self.wsh("universal 1bad=x").returncode, 1)
+        self.assertEqual(self.wsh("universal -e").returncode, 2)
+        self.assertEqual(self.wsh("universal a b c").returncode, 2)
+        self.assertEqual(self.wsh("readonly R=1; universal R=2").returncode, 1)
+        self.assertFalse(self.store.exists())
+
+    def test_default_store_under_home(self):
+        env = self.env()
+        del env["XDG_CONFIG_HOME"]
+        subprocess.run([str(SHELL), "--no-config", "-c", "universal D=1"], env=env, timeout=20)
+        self.assertTrue((self.home / ".config/wsh/universal").exists())
+
+    def test_bash_set_is_unchanged(self):
+        r = self.wsh("set -U 2>&1; echo status=$?")
+        bash = subprocess.run(["bash", "-c", "set -U 2>&1; echo status=$?"], capture_output=True, text=True)
+        self.assertEqual(r.stdout.split("status=")[1], bash.stdout.split("status=")[1])
+        self.assertFalse(self.store.exists())
+
+
+class PathBuiltin(UniversalCase):
+    def setUp(self):
+        super().setUp()
+        self.a = self.home / "a"
+        self.b = self.home / "b"
+        self.a.mkdir()
+        self.b.mkdir()
+
+    def path_of(self, script):
+        return self.wsh(script + "; echo \"$PATH\"").stdout.strip().splitlines()[-1]
+
+    def test_prepend_dedupe_and_order(self):
+        got = self.path_of(f"path add --session {self.a} {self.b} /usr/bin")
+        self.assertEqual(got, f"{self.a}:{self.b}:{BASE_PATH}")
+        got = self.path_of(f"path add --session {self.a}; path add --session {self.a}")
+        self.assertEqual(got, f"{self.a}:{BASE_PATH}")
+
+    def test_append(self):
+        self.assertEqual(self.path_of(f"path add --session -a {self.a} {self.b}"), f"{BASE_PATH}:{self.a}:{self.b}")
+        self.assertEqual(self.path_of(f"path add --session --append {self.a}"), f"{BASE_PATH}:{self.a}")
+
+    def test_session_does_not_persist(self):
+        self.wsh(f"path add --session {self.a}")
+        self.assertFalse(self.store.exists())
+
+    def test_persists_as_wsh_user_paths_for_fresh_shells(self):
+        self.wsh(f"path add {self.a} {self.b}")
+        self.assertIn(f"-\twsh_user_paths\t{self.a}:{self.b}", self.store.read_text())
+        self.assertEqual(self.fresh('echo "$PATH"').stdout.strip(), f"{self.a}:{self.b}:{BASE_PATH}")
+        # A second add goes in front of what is stored.
+        c = self.home / "c"
+        c.mkdir()
+        self.wsh(f"path add {c}")
+        self.assertEqual(self.fresh('echo "$PATH"').stdout.strip(), f"{c}:{self.a}:{self.b}:{BASE_PATH}")
+
+    def test_warns_about_a_missing_dir_but_adds_it(self):
+        r = self.wsh(f"path add --session {self.home}/nope; echo \"$PATH\"")
+        self.assertIn("warning", r.stderr)
+        self.assertTrue(r.stdout.startswith(f"{self.home}/nope:"))
+        self.assertEqual(r.returncode, 0)
+
+    def test_relative_dirs_are_made_absolute(self):
+        got = self.path_of(f"cd {self.home}; path add --session a")
+        self.assertTrue(got.startswith(f"{self.a}:"))
+
+    def test_remove_from_path_and_store(self):
+        self.wsh(f"path add {self.a} {self.b}")
+        r = self.fresh(f"path remove {self.a}; echo \"$PATH\"")
+        self.assertEqual(r.stdout.strip(), f"{self.b}:{BASE_PATH}")
+        self.assertIn(f"wsh_user_paths\t{self.b}\n", self.store.read_text())
+        self.assertEqual(self.fresh('echo "$PATH"').stdout.strip(), f"{self.b}:{BASE_PATH}")
+        self.wsh(f"path remove {self.b}")
+        self.assertNotIn("wsh_user_paths", self.store.read_text())
+        self.assertEqual(self.fresh('echo "$PATH"').stdout.strip(), BASE_PATH)
+
+    def test_remove_unknown_dir_fails(self):
+        r = self.wsh("path remove /not/there")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("not in PATH", r.stderr)
+
+    def test_list_numbers_and_marks_problems(self):
+        r = self.wsh(f"export PATH={self.a}:{self.home}/gone:{self.a}; path list")
+        self.assertEqual(r.stdout.splitlines(), [
+            f"  1  {self.a}",
+            f"  2  {self.home}/gone  (missing)",
+            f"  3  {self.a}  (duplicate)",
+        ])
+
+    def test_usage_errors(self):
+        for script in ("path", "path add", "path remove", "path bogus", "path add --nope x"):
+            self.assertEqual(self.wsh(script).returncode, 2, script)
+
+
+class CrossSession(UniversalCase):
+    def start(self):
+        return Session(self.home, extra_env={"PATH": BASE_PATH})
+
+    def test_a_value_set_in_one_terminal_appears_in_another(self):
+        one, two = self.start(), self.start()
+        try:
+            self.assertIsNotNone(one.wait_prompt())
+            self.assertIsNotNone(two.wait_prompt())
+            self.assertEqual(two.run("universal SHARED=from-two"), (0, b""))
+            # The refresh happens before a prompt is drawn.
+            one.run("true")
+            self.assertEqual(one.run("echo [$SHARED]"), (0, b"[from-two]\n"))
+            self.assertEqual(two.run("universal -e SHARED"), (0, b""))
+            one.run("true")
+            self.assertEqual(one.run("echo [$SHARED]"), (0, b"[]\n"))
+        finally:
+            one.close()
+            two.close()
+
+    def test_path_add_in_one_terminal_reaches_another(self):
+        d = self.home / "bin-shared"
+        d.mkdir()
+        one, two = self.start(), self.start()
+        try:
+            self.assertIsNotNone(one.wait_prompt())
+            self.assertIsNotNone(two.wait_prompt())
+            two.run(f"path add {d}")
+            one.run("true")
+            status, out = one.run("echo $PATH")
+            self.assertTrue(out.decode().startswith(f"{d}:"), out)
+            two.run(f"path remove {d}")
+            one.run("true")
+            status, out = one.run("echo $PATH")
+            self.assertNotIn(str(d), out.decode())
+        finally:
+            one.close()
+            two.close()
+
+
+if __name__ == "__main__":
+    if not SHELL.exists():
+        print(f"error: {SHELL} does not exist - run `zig build -Doptimize=ReleaseFast` first")
+        sys.exit(2)
+    unittest.main(verbosity=2)
