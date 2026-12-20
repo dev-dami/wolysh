@@ -1229,6 +1229,14 @@ fn completeArgument(sh: *Shell, arena: Allocator, line: []const u8, cursor: usiz
     // live list, rather than files that do not belong there.
     if (!helpers_allowed and (eql(name, "git") or eql(name, "cargo") or eql(name, "zig") or eql(name, "systemctl"))) return true;
     if (try completeKnownCommand(sh, arena, ctx, name, previous, items, notes, kind)) |sort| return sort;
+    // `zig build` evaluates build.zig for anything it is asked, `--help`
+    // included, so with `workspace_exec` off its arguments are handled here
+    // (files only) and never reach the generic help discovery below.
+    if (zigBuildBlocked(sh, ctx)) {
+        kind.* = .paths;
+        try completePaths(sh, arena, ctx.raw, .all, items);
+        return true;
+    }
     // Without helpers (hints, the live list), only help output read
     // earlier counts: `cachedHelper` runs nothing then.
     const external = std.mem.indexOfScalar(u8, command, '/') == null and isExternal(sh, command);
@@ -1278,6 +1286,16 @@ fn completeArgument(sh: *Shell, arena: Allocator, line: []const u8, cursor: usiz
     kind.* = .paths;
     try completePaths(sh, arena, ctx.raw, .all, items);
     return true;
+}
+
+/// Whether the command being completed is `zig build` while running it is
+/// not allowed.
+fn zigBuildBlocked(sh: *Shell, ctx: Context) bool {
+    if (sh.config.workspace_exec) return false;
+    const command = ctx.words[ctx.command_index.?];
+    if (!eql(basename(command), "zig")) return false;
+    const sub = firstPositional(ctx) orelse return false;
+    return eql(sub, "build");
 }
 
 const HelpTarget = struct { key: []const u8, argv: []const []const u8 };
@@ -1883,6 +1901,9 @@ fn nowMs() i64 {
 /// stderr goes to /dev/null unless `merge_stderr` sends it to the output.
 fn runHelper(sh: *Shell, arena: Allocator, argv: []const []const u8, timeout_ms: i64, merge_stderr: bool) ?[]const u8 {
     if (!helpers_allowed) return null;
+    // The last line of defence for every path that reaches here: `zig build`
+    // runs the project's build.zig, whatever its arguments.
+    if (argv.len >= 2 and eql(basename(argv[0]), "zig") and eql(argv[1], "build") and !sh.config.workspace_exec) return null;
     const path = (proc.resolve(arena, argv[0], sh.pathEnv()) catch return null) orelse return null;
     const null_fd = sys.openRead("/dev/null") orelse return null;
     defer sys.closeFd(null_fd);
@@ -3640,4 +3661,16 @@ test "an exhausted live scan budget does not limit an explicit Tab" {
     // directory: an explicit Tab must read the whole directory to find it.
     const found = try complete(&sh, arena, try std.fmt.bufPrint(&buf, "cat {s}/19999", .{big.path}), (try std.fmt.bufPrint(&buf, "cat {s}/19999", .{big.path})).len);
     try testing.expectEqual(@as(usize, 1), found.items.len);
+}
+
+test "runHelper never runs zig build without workspace_exec" {
+    var sh = try Shell.initBare(testing.allocator);
+    defer sh.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    helpers_allowed = true;
+    sh.config.workspace_exec = false;
+    try testing.expect(runHelper(&sh, arena, &.{ "zig", "build", "--help" }, 1000, true) == null);
+    try testing.expect(runHelper(&sh, arena, &.{ "/usr/bin/zig", "build" }, 1000, true) == null);
 }
