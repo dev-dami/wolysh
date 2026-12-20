@@ -199,14 +199,18 @@ fn resultingMode(path: [:0]const u8, mode: linux.mode_t) linux.mode_t {
 /// the write, `fchmod`, `fsync` or `close` removes the temporary file and
 /// leaves `path` untouched.
 pub fn writeAtomicMode(arena: std.mem.Allocator, path: []const u8, bytes: []const u8, mode: linux.mode_t) bool {
-    const dir_end = std.mem.lastIndexOfScalar(u8, path, '/') orelse return false;
+    // A bare filename lives in the current directory, as `history -w backup`
+    // does in Bash.
+    const slash = std.mem.lastIndexOfScalar(u8, path, '/');
+    const dir: []const u8 = if (slash) |i| path[0..i] else ".";
+    const base: []const u8 = if (slash) |i| path[i + 1 ..] else path;
     const final = arena.dupeZ(u8, path) catch return false;
     const want = resultingMode(final, mode);
     var attempt: u8 = 0;
     while (attempt < 8) : (attempt += 1) {
         var rnd: [8]u8 = undefined;
         if (linux.errno(linux.getrandom(&rnd, rnd.len, 0)) != .SUCCESS) return false;
-        const tmp = std.fmt.allocPrintSentinel(arena, "{s}/.{s}.{x}", .{ path[0..dir_end], path[dir_end + 1 ..], std.mem.readInt(u64, &rnd, .little) }, 0) catch return false;
+        const tmp = std.fmt.allocPrintSentinel(arena, "{s}/.{s}.{x}", .{ dir, base, std.mem.readInt(u64, &rnd, .little) }, 0) catch return false;
         // Created private, then set to the wanted mode, so it is never wider
         // than that.
         const rc = linux.openat(linux.AT.FDCWD, tmp.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true, .NOFOLLOW = true, .CLOEXEC = true }, 0o600);
@@ -472,6 +476,16 @@ test "an existing file keeps its mode and a new one honours the umask" {
     _ = linux.chmod(fresh2.ptr, 0o600);
     try testing.expect(writeAtomicMode(arena, fresh2, "y", 0o644));
     try testing.expectEqual(@as(linux.mode_t, 0o600), modeOf(fresh2));
+}
+
+test "a bare filename is written in the current directory" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const name = "wsh-bare-name-test.tmp";
+    defer _ = linux.unlink(name);
+    try testing.expect(writeAtomic(arena, name, "bare\n"));
+    try testing.expectEqual(@as(u64, 5), fileSizeOr0(arena, name));
 }
 
 fn modeOf(path: [:0]const u8) linux.mode_t {
