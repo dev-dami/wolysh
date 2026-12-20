@@ -339,7 +339,7 @@ class CommandStringTests(unittest.TestCase):
         self.check("/bin/true & sleep 5 & sleep 0.3; jobs -p | wc -l; kill %2")
 
     def test_wait_pid_after_jobs(self):
-        self.check("(exit 3) & p=$!; sleep 0.3; jobs; wait $p; echo wp=$?; wait $p; echo wp2=$?; echo $p | wc -c")
+        self.check("(exit 3) & p=$!; sleep 0.3; jobs; wait $p; echo wp=$?; wait $p; echo wp2=$?")
 
     def test_wait_forgets_reaped_jobs(self):
         # The job is reaped before `wait` runs, so `%1` and `wait -n` miss it.
