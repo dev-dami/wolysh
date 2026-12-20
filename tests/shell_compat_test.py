@@ -185,10 +185,15 @@ class ShellCompatibilityTests(unittest.TestCase):
         self.assertEqual(result.stdout, b"5\n7\n127\n")
 
     def test_wait_next_returns_the_first_completed_job(self):
-        result = run_shell(
-            "/bin/sh -c 'sleep 0.03; exit 5' & /bin/sh -c 'exit 7' & "
-            "wait -n; echo $?; wait %1; echo $?"
-        )
+        # The first job cannot finish until the release file exists, so the
+        # second job is the only one `wait -n` can report, whatever the load.
+        with tempfile.TemporaryDirectory(prefix="wsh-wait-") as temp_dir:
+            release = pathlib.Path(temp_dir) / "release"
+            result = run_shell(
+                f"/bin/sh -c 'while [ ! -e {release} ]; do sleep 0.01; done; exit 5' & "
+                "/bin/sh -c 'exit 7' & "
+                f"wait -n; echo $?; : > {release}; wait %1; echo $?"
+            )
         self.assert_success(result)
         self.assertEqual(result.stdout, b"7\n5\n")
 
