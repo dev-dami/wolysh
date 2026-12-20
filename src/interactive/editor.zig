@@ -31,6 +31,7 @@ const vi = @import("vi.zig");
 const bindings = @import("bindings.zig");
 const abbr = @import("abbr.zig");
 const pager = @import("pager.zig");
+const globhint = @import("globhint.zig");
 
 const Shell = shellmod.Shell;
 pub const IsComplete = *const fn ([]const u8) bool;
@@ -59,6 +60,8 @@ pub const Key = union(enum) {
     paste_start,
     /// Shift-Tab (`CSI Z`).
     back_tab,
+    /// Ctrl-Shift-Z, as a terminal with extended keys reports it.
+    redo,
     resize,
     unknown,
 };
@@ -403,6 +406,13 @@ pub const Editor = struct {
     last_arg_start: usize = 0,
     last_arg_end: usize = 0,
     undo_stack: std.ArrayList(Snapshot) = .empty,
+    /// States an undo stepped back from, for redo. Any other edit clears it.
+    redo_stack: std.ArrayList(Snapshot) = .empty,
+    /// The line Ctrl-C last abandoned (never in history). It survives the
+    /// next prompts until a command runs; Up on an empty line offers it
+    /// first, once.
+    cancelled: std.ArrayList(u8) = .empty,
+    recall_used: bool = false,
     /// The buffer as it was before the current key, for undo.
     before: std.ArrayList(u8) = .empty,
     ctrl_x: bool = false,
@@ -428,6 +438,11 @@ pub const Editor = struct {
     hint_line: std.ArrayList(u8) = .empty,
     hint_text: std.ArrayList(u8) = .empty,
     hint_known: bool = false,
+    /// The glob preview for the word it was worked out for, so a redraw of
+    /// the same word lists no directory again.
+    glob_word: std.ArrayList(u8) = .empty,
+    glob_text: std.ArrayList(u8) = .empty,
+    glob_known: bool = false,
 
     const Snapshot = struct { text: []u8, cursor: usize };
 
@@ -452,6 +467,10 @@ pub const Editor = struct {
         self.kill_ring.deinit(gpa);
         self.clearUndo();
         self.undo_stack.deinit(gpa);
+        self.redo_stack.deinit(gpa);
+        self.cancelled.deinit(gpa);
+        self.glob_word.deinit(gpa);
+        self.glob_text.deinit(gpa);
         self.before.deinit(gpa);
         self.hint_line.deinit(gpa);
         self.hint_text.deinit(gpa);
@@ -480,6 +499,8 @@ pub const Editor = struct {
         self.clearUndo();
         self.vi.reset();
         self.hint_known = false;
+        self.glob_known = false;
+        self.recall_used = false;
     }
 
     /// Reads one line, with editing when stdin is a terminal. Returns null at
@@ -571,6 +592,8 @@ pub const Editor = struct {
                             continue;
                         }
                     }
+                    // Running a command lets the abandoned line go.
+                    if (self.buf.items.len > 0) self.cancelled.clearRetainingCapacity();
                     return self.buf.items;
                 },
                 .cancel => return self.buf.items,
@@ -755,6 +778,8 @@ pub const Editor = struct {
                 'd', 'D' => self.killWordForward(),
                 0x7f, 0x08 => self.killWordBackward(),
                 'y', 'Y' => self.yankPop(),
+                '/' => self.redo(),
+                'r', 'R' => self.recallCancelled(),
                 '.', '_' => self.yankLastArg(),
                 'u', 'U' => self.changeWordCase(.upper),
                 'l', 'L' => self.changeWordCase(.lower),
@@ -777,6 +802,7 @@ pub const Editor = struct {
             .up => self.moveVertical(-1),
             .down => self.moveVertical(1),
             .paste_start => self.readPaste(),
+            .redo => self.redo(),
             .page_up, .page_down, .back_tab, .resize, .unknown => {},
         }
         return .handled;
@@ -815,6 +841,8 @@ pub const Editor = struct {
             .kill_word => self.killWordForward(),
             .next_history => self.historyNext(),
             .previous_history => self.historyPrev(),
+            .recall_cancelled => self.recallCancelled(),
+            .redo => self.redo(),
             .reverse_search_history => self.reverseSearch(),
             .self_insert => switch (key) {
                 .byte => |b| if (b >= 0x20 and b != 0x7f) {
@@ -952,6 +980,10 @@ pub const Editor = struct {
             self.hints = true;
         }
         self.write("^C\r\n");
+        if (self.buf.items.len > 0) {
+            self.cancelled.clearRetainingCapacity();
+            self.cancelled.appendSlice(self.sh.gpa, self.buf.items) catch {};
+        }
         self.buf.clearRetainingCapacity();
         self.cursor = 0;
         self.command_frame_active = false;
@@ -1147,7 +1179,8 @@ pub const Editor = struct {
                     if (self.currentCachedCorrection()) |name| {
                         break :blk std.fmt.bufPrint(&correction_text, "  => {s}", .{name}) catch null;
                     }
-                    break :blk self.currentSuggestion();
+                    // A suggestion wins over the glob preview.
+                    break :blk self.currentSuggestion() orelse self.globPreview();
                 } else null;
                 if (suggestion) |hint_text| {
                     pos = layout(pos, hint_text, width, .buffer);
@@ -1391,6 +1424,9 @@ pub const Editor = struct {
             'H' => .home,
             'F' => .end,
             'Z' => .back_tab,
+            // Ctrl-Shift-Z with extended keys: the key's code point (either
+            // case) and the Shift+Ctrl modifier.
+            'u' => if (std.mem.eql(u8, params, "90;6") or std.mem.eql(u8, params, "122;6")) .redo else .unknown,
             '~' => blk: {
                 const number = std.fmt.parseInt(u32, params, 10) catch 0;
                 break :blk switch (number) {
@@ -1778,6 +1814,12 @@ pub const Editor = struct {
     fn clearUndo(self: *Editor) void {
         for (self.undo_stack.items) |snapshot| self.sh.gpa.free(snapshot.text);
         self.undo_stack.clearRetainingCapacity();
+        self.clearRedo();
+    }
+
+    fn clearRedo(self: *Editor) void {
+        for (self.redo_stack.items) |snapshot| self.sh.gpa.free(snapshot.text);
+        self.redo_stack.clearRetainingCapacity();
     }
 
     /// Records the line as it was before this key when the key changed it.
@@ -1785,6 +1827,8 @@ pub const Editor = struct {
     fn recordUndo(self: *Editor, before_cursor: usize) void {
         if (self.this_command == .undo) return;
         if (std.mem.eql(u8, self.before.items, self.buf.items)) return;
+        // A new edit forks the history: what undo stepped back from is gone.
+        self.clearRedo();
         if (self.this_command == .insert and self.last == .insert and self.undo_stack.items.len > 0) return;
         const gpa = self.sh.gpa;
         const text = gpa.dupe(u8, self.before.items) catch return;
@@ -1796,8 +1840,40 @@ pub const Editor = struct {
         self.this_command = .undo;
         const snapshot = self.undo_stack.pop() orelse return;
         defer self.sh.gpa.free(snapshot.text);
+        self.pushSnapshot(&self.redo_stack);
         self.setLine(snapshot.text);
         self.cursor = @min(snapshot.cursor, self.buf.items.len);
+    }
+
+    /// Steps forward again after an undo. It counts as an undo-family key,
+    /// so it is not itself recorded as an edit.
+    pub fn redo(self: *Editor) void {
+        self.this_command = .undo;
+        const snapshot = self.redo_stack.pop() orelse return;
+        defer self.sh.gpa.free(snapshot.text);
+        self.pushSnapshot(&self.undo_stack);
+        self.setLine(snapshot.text);
+        self.cursor = @min(snapshot.cursor, self.buf.items.len);
+    }
+
+    /// Puts the line as it stands, with the cursor, on `stack`.
+    fn pushSnapshot(self: *Editor, stack: *std.ArrayList(Snapshot)) void {
+        const gpa = self.sh.gpa;
+        const text = gpa.dupe(u8, self.buf.items) catch return;
+        if (stack.items.len == undo_max) gpa.free(stack.orderedRemove(0).text);
+        stack.append(gpa, .{ .text = text, .cursor = self.cursor }) catch gpa.free(text);
+    }
+
+    // --- cancelled line -----------------------------------------------------
+
+    /// The line Ctrl-C abandoned, when the line is empty and it was not
+    /// brought back already this prompt. It replaces the line (an edit, so
+    /// undo takes it away).
+    pub fn recallCancelled(self: *Editor) void {
+        if (self.cancelled.items.len == 0 or self.recall_used) return;
+        if (self.buf.items.len != 0 or self.hist_index != null) return;
+        self.recall_used = true;
+        self.setLine(self.cancelled.items);
     }
 
     // --- external editor ----------------------------------------------------
@@ -1857,6 +1933,11 @@ pub const Editor = struct {
     // --- history ------------------------------------------------------------
 
     pub fn historyPrev(self: *Editor) void {
+        // First Up on an empty line: the line Ctrl-C threw away, then history.
+        if (self.buf.items.len == 0 and self.hist_index == null and self.cancelled.items.len > 0 and !self.recall_used) {
+            self.recallCancelled();
+            return;
+        }
         const count = self.sh.hist.count();
         if (count == 0) return;
         if (self.hist_index == null) {
@@ -1926,6 +2007,33 @@ pub const Editor = struct {
         self.hint_text.appendSlice(gpa, hint) catch return null;
         self.hint_known = true;
         return if (hint.len > 0) self.hint_text.items else null;
+    }
+
+    /// How many paths the glob word under the cursor matches, as the dim
+    /// hint after the line. Worked out once per word, so redraws are free.
+    fn globPreview(self: *Editor) ?[]const u8 {
+        if (!self.sh.config.autosuggest) return null;
+        const line = self.buf.items;
+        const word = globhint.wordAt(line, self.cursor) orelse return null;
+        // The key is the line up to the word's end: where the word sits in
+        // the command decides whether it is previewed at all.
+        const text = line[0..word.end];
+        if (self.glob_known and std.mem.eql(u8, self.glob_word.items, text)) {
+            return if (self.glob_text.items.len > 0) self.glob_text.items else null;
+        }
+        const gpa = self.sh.gpa;
+        self.glob_known = false;
+        self.glob_word.clearRetainingCapacity();
+        self.glob_text.clearRetainingCapacity();
+        self.glob_word.appendSlice(gpa, text) catch return null;
+        var arena_state = std.heap.ArenaAllocator.init(gpa);
+        defer arena_state.deinit();
+        var buf: [64]u8 = undefined;
+        if (globhint.hint(arena_state.allocator(), &buf, line, self.cursor)) |shown| {
+            self.glob_text.appendSlice(gpa, shown) catch return null;
+        }
+        self.glob_known = true;
+        return if (self.glob_text.items.len > 0) self.glob_text.items else null;
     }
 
     fn acceptSuggestionOrMoveRight(self: *Editor) void {
@@ -2635,6 +2743,9 @@ test "the completion menu replaces the word as the selection moves" {
 test "Enter keeps the menu selection and other keys close the menu" {
     var sh = try Shell.initBare(testing.allocator);
     defer sh.deinit();
+    // The menus here are built by hand; live completion would list the
+    // working directory's files and make the test depend on them.
+    sh.config.autocomplete = false;
     var ed = Editor.init(&sh, -1, -1);
     defer ed.deinit();
 
@@ -2663,6 +2774,75 @@ test "Enter keeps the menu selection and other keys close the menu" {
     try testing.expectEqualStrings("cat apple q1", ed.buf.items);
     _ = ed.handleKey(.{ .byte = 7 });
     try testing.expectEqualStrings("cat apple xz", ed.buf.items);
+}
+
+test "redo steps forward again and any new edit clears it" {
+    var sh = try Shell.initBare(testing.allocator);
+    defer sh.deinit();
+    sh.config.autocomplete = false;
+    var ed = Editor.init(&sh, -1, -1);
+    defer ed.deinit();
+
+    typeText(&ed, "abc");
+    _ = ed.handleKey(.{ .byte = 1 });
+    typeText(&ed, "X");
+    try testing.expectEqualStrings("Xabc", ed.buf.items);
+    _ = ed.handleKey(.{ .byte = 31 });
+    try testing.expectEqualStrings("abc", ed.buf.items);
+    _ = ed.handleKey(.{ .byte = 31 });
+    try testing.expectEqualStrings("", ed.buf.items);
+    _ = ed.handleKey(.{ .alt = '/' });
+    try testing.expectEqualStrings("abc", ed.buf.items);
+    _ = ed.handleKey(.redo);
+    try testing.expectEqualStrings("Xabc", ed.buf.items);
+    // Nothing more to redo.
+    _ = ed.handleKey(.{ .alt = '/' });
+    try testing.expectEqualStrings("Xabc", ed.buf.items);
+
+    // Undo, then type: the undone text cannot come back.
+    _ = ed.handleKey(.{ .byte = 31 });
+    typeText(&ed, "x");
+    try testing.expectEqualStrings("xabc", ed.buf.items);
+    try testing.expectEqual(@as(usize, 0), ed.redo_stack.items.len);
+    _ = ed.handleKey(.{ .alt = '/' });
+    try testing.expectEqualStrings("xabc", ed.buf.items);
+
+    // Redo is a bindable function.
+    try testing.expect(bindings.functionByName("redo").? == .redo);
+    try testing.expect(bindings.functionByName("recall-cancelled").? == .recall_cancelled);
+}
+
+test "Ctrl-C keeps the line, Up on an empty line offers it first" {
+    var sh = try Shell.initBare(testing.allocator);
+    defer sh.deinit();
+    sh.config.autocomplete = false;
+    var ed = Editor.init(&sh, -1, -1);
+    defer ed.deinit();
+
+    typeText(&ed, "git commit -m");
+    try testing.expectEqual(Outcome.cancel, ed.handleKey(.{ .byte = 3 }));
+    try testing.expectEqualStrings("", ed.buf.items);
+    try testing.expectEqualStrings("git commit -m", ed.cancelled.items);
+
+    // The next prompt starts empty (what `edit` does between lines).
+    ed.resetLine();
+    _ = ed.handleKey(.up);
+    try testing.expectEqualStrings("git commit -m", ed.buf.items);
+    // Up again goes to history (empty here, so the line stays).
+    _ = ed.handleKey(.up);
+    try testing.expectEqualStrings("git commit -m", ed.buf.items);
+    try testing.expectEqualStrings("git commit -m", ed.cancelled.items);
+
+    // An empty Ctrl-C does not lose it, the Alt-R key brings it back, and
+    // undo takes it away again.
+    ed.resetLine();
+    try testing.expectEqual(Outcome.cancel, ed.handleKey(.{ .byte = 3 }));
+    try testing.expectEqualStrings("git commit -m", ed.cancelled.items);
+    ed.resetLine();
+    _ = ed.handleKey(.{ .alt = 'r' });
+    try testing.expectEqualStrings("git commit -m", ed.buf.items);
+    _ = ed.handleKey(.{ .byte = 31 });
+    try testing.expectEqualStrings("", ed.buf.items);
 }
 
 test "layout wraps the way the terminal does" {

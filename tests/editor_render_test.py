@@ -571,6 +571,55 @@ class EditorRenderTests(unittest.TestCase):
                                      if new_cols == 20 else rows + ["apple  apricot  avocado"], files)
                     self.assertEqual("\n".join(t.screen.lines()).count("avocado"), 1, t.screen.dump())
 
+    def screen_text(self, t):
+        return "\n".join(t.screen.lines())
+
+    def test_redo_follows_undo_and_a_new_edit_clears_it(self):
+        t = self.term(cols=40)
+        t.type("echo one")
+        t.send(b"\x1f")  # Ctrl-_ undoes the typed run
+        self.expect(t, ["$"])
+        t.send(b"\x1b/")  # Alt-/ redoes it
+        self.expect(t, ["$ echo one"])
+        t.send(b"\x1f")
+        t.send(b"\x1b[90;6u")  # Ctrl-Shift-Z
+        self.expect(t, ["$ echo one"])
+        t.send(b"\x1f")
+        t.type("x")
+        t.send(b"\x1b/")
+        self.expect(t, ["$ x"])
+
+    def test_ctrl_c_then_up_recalls_the_cancelled_line(self):
+        t = self.term(cols=40, history=["echo old"])
+        t.type("echo cancelled")
+        t.send(b"\x03")
+        t.wait(lambda s: s.lines()[s.y].startswith("$") and s.y > 0)
+        t.send(UP)
+        t.wait(lambda s: "$ echo cancelled" in s.lines()[s.y])
+        t.send(UP)
+        t.wait(lambda s: "$ echo old" in s.lines()[s.y])
+
+    def test_glob_hint_counts_matches_and_a_suggestion_wins(self):
+        t = self.term(cols=40, files=["a1.txt", "a2.txt", "a3.txt"])
+        t.type("ls a*.txt")
+        self.assertTrue(t.wait(lambda s: "3 files" in s.lines()[s.y]), t.screen.dump())
+        t.send(b"\x15")
+        t.type("ls b*")
+        self.assertTrue(t.wait(lambda s: "no match" in s.lines()[s.y]), t.screen.dump())
+        t.send(b"\x15")
+        t.type("a*")
+        self.assertNotIn("\u2192", t.screen.lines()[t.screen.y])
+
+    def test_enter_on_an_open_quote_continues_the_command(self):
+        t = self.term(cols=40)
+        t.type('echo "abc')
+        t.send(b"\r")
+        t.wait(lambda s: s.y == 1)
+        t.type('def"')
+        t.send(b"\r")
+        self.assertTrue(t.wait(lambda s: "abc" in self.screen_text(t) and "def" in self.screen_text(t)), t.screen.dump())
+        t.close()
+
 
 if __name__ == "__main__":
     unittest.main()

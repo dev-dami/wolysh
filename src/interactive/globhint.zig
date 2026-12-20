@@ -1,0 +1,267 @@
+//! The glob preview the line editor shows right of the line: how many paths
+//! the word under the cursor would expand to (`→ 12 files`, `→ no match`).
+//!
+//! The editor redraws on every key, so everything here is bounded: counting
+//! stops at `count_limit` (shown as `1000+`), patterns with `**` are not
+//! previewed (a recursive walk can be unbounded) and neither are patterns
+//! under a network file system, where a listing can block the prompt. Only a
+//! word in argument position is previewed; as the first word of a command,
+//! `*` is not a glob the user is about to run.
+
+const std = @import("std");
+const linux = std.os.linux;
+const glob = @import("../glob.zig");
+const fs = @import("../fs.zig");
+
+/// Counting stops after this many matches.
+pub const count_limit = 1000;
+
+pub const Word = struct { start: usize, end: usize };
+
+fn isBlank(c: u8) bool {
+    return c == ' ' or c == '\t';
+}
+
+/// The shell word around `cursor` (quotes and backslashes kept), or null when
+/// the cursor is not on one.
+pub fn wordAt(line: []const u8, cursor: usize) ?Word {
+    var start: usize = 0;
+    var i: usize = 0;
+    var quote: u8 = 0;
+    var in_word = false;
+    while (i < line.len) {
+        const c = line[i];
+        if (quote == 0 and (isBlank(c) or c == '\n')) {
+            if (in_word and cursor >= start and cursor <= i) return .{ .start = start, .end = i };
+            in_word = false;
+            i += 1;
+            continue;
+        }
+        if (!in_word) {
+            in_word = true;
+            start = i;
+        }
+        if (c == '\\' and quote != '\'') {
+            i += 2;
+            continue;
+        }
+        if (quote != 0) {
+            if (c == quote) quote = 0;
+        } else if (c == '\'' or c == '"') {
+            quote = c;
+        }
+        i += 1;
+    }
+    if (in_word and cursor >= start) return .{ .start = start, .end = line.len };
+    return null;
+}
+
+/// True when the word starting at `start` is an argument, not the first word
+/// of a command.
+pub fn isArgument(line: []const u8, start: usize) bool {
+    var i = start;
+    while (i > 0 and isBlank(line[i - 1])) i -= 1;
+    if (i == 0) return false;
+    return switch (line[i - 1]) {
+        '|', ';', '&', '(', '{', '\n', '`' => false,
+        else => true,
+    };
+}
+
+/// Turns the word into a glob pattern: quotes are removed and the
+/// metacharacters they protected are backslash-escaped, as the expander
+/// does. Null when the word needs more than a glob (variables, command
+/// substitution, braces, `~`, `**`) or has no unquoted metacharacter.
+pub fn patternOf(arena: std.mem.Allocator, word: []const u8) ?[]const u8 {
+    if (word.len == 0 or word[0] == '~') return null;
+    var out: std.ArrayList(u8) = .empty;
+    var quote: u8 = 0;
+    var i: usize = 0;
+    while (i < word.len) : (i += 1) {
+        const c = word[i];
+        if (quote == '\'') {
+            if (c == '\'') {
+                quote = 0;
+            } else {
+                escapeInto(arena, &out, c) orelse return null;
+            }
+            continue;
+        }
+        if (c == '$' or c == '`') return null;
+        if (quote == '"') {
+            if (c == '"') {
+                quote = 0;
+            } else if (c == '\\' and i + 1 < word.len) {
+                i += 1;
+                escapeInto(arena, &out, word[i]) orelse return null;
+            } else {
+                escapeInto(arena, &out, c) orelse return null;
+            }
+            continue;
+        }
+        switch (c) {
+            '\'', '"' => quote = c,
+            '\\' => {
+                if (i + 1 >= word.len) return null;
+                i += 1;
+                escapeInto(arena, &out, word[i]) orelse return null;
+            },
+            '{', '}', '<', '>' => return null,
+            else => out.append(arena, c) catch return null,
+        }
+    }
+    if (quote != 0) return null;
+    const pattern = out.items;
+    if (std.mem.indexOf(u8, pattern, "**") != null) return null;
+    if (!glob.hasMeta(pattern)) return null;
+    return pattern;
+}
+
+fn escapeInto(arena: std.mem.Allocator, out: *std.ArrayList(u8), c: u8) ?void {
+    if (std.mem.indexOfScalar(u8, "*?[]\\!+@()", c) != null) out.append(arena, '\\') catch return null;
+    out.append(arena, c) catch return null;
+}
+
+/// The file systems whose listings may block: NFS, SMB, CIFS, 9P, AFS,
+/// Ceph, FUSE (sshfs and friends) and Lustre.
+fn isNetworkType(f_type: u64) bool {
+    return switch (f_type) {
+        0x6969, 0x517B, 0xFF534D42, 0xFE534D42, 0x01021997, 0x5346414F, 0x00C36400, 0x65735546, 0x0BD00BD0 => true,
+        else => false,
+    };
+}
+
+/// True when the directory the pattern starts walking from is on a network
+/// file system.
+pub fn onNetwork(arena: std.mem.Allocator, pattern: []const u8) bool {
+    var end: usize = 0;
+    var i: usize = 0;
+    while (i < pattern.len) : (i += 1) {
+        switch (pattern[i]) {
+            '*', '?', '[', '\\', '+', '@', '!' => break,
+            '/' => end = i,
+            else => {},
+        }
+    }
+    const base: []const u8 = if (pattern.len > 0 and pattern[0] == '/') pattern[0..@max(end, 1)] else if (end > 0) pattern[0..end] else ".";
+    const z = arena.dupeZ(u8, base) catch return true;
+    var buf: [15]u64 = undefined;
+    const rc = linux.syscall2(.statfs, @intFromPtr(z.ptr), @intFromPtr(&buf));
+    if (linux.errno(rc) != .SUCCESS) return false;
+    return isNetworkType(buf[0]);
+}
+
+/// How many paths `pattern` matches, capped at `count_limit + 1`.
+pub fn count(arena: std.mem.Allocator, pattern: []const u8) usize {
+    var out: std.ArrayList([]const u8) = .empty;
+    _ = glob.globWith(arena, pattern, &out, .{ .globstar = false, .limit = count_limit + 1 }) catch return 0;
+    return out.items.len;
+}
+
+/// The hint text for the word under `cursor`, written into `buf`, or null
+/// when there is nothing to preview.
+pub fn hint(arena: std.mem.Allocator, buf: []u8, line: []const u8, cursor: usize) ?[]const u8 {
+    const word = wordAt(line, cursor) orelse return null;
+    if (!isArgument(line, word.start)) return null;
+    const pattern = patternOf(arena, line[word.start..word.end]) orelse return null;
+    if (onNetwork(arena, pattern)) return null;
+    const n = count(arena, pattern);
+    if (n == 0) return std.fmt.bufPrint(buf, "  → no match", .{}) catch null;
+    if (n > count_limit) return std.fmt.bufPrint(buf, "  → {d}+ files", .{count_limit}) catch null;
+    return std.fmt.bufPrint(buf, "  → {d} {s}", .{ n, if (n == 1) "file" else "files" }) catch null;
+}
+
+const testing = std.testing;
+
+test "the word under the cursor" {
+    const w = wordAt("ls *.zig -l", 4).?;
+    try testing.expectEqualStrings("*.zig", "ls *.zig -l"[w.start..w.end]);
+    try testing.expect(wordAt("ls  ", 3) == null);
+    const q = wordAt("echo \"a b\"* x", 11).?;
+    try testing.expectEqualStrings("\"a b\"*", "echo \"a b\"* x"[q.start..q.end]);
+}
+
+test "only arguments are previewed" {
+    try testing.expect(!isArgument("*.zig", 0));
+    try testing.expect(isArgument("ls *.zig", 3));
+    try testing.expect(!isArgument("ls | *.zig", 5));
+    try testing.expect(!isArgument("true && *.zig", 8));
+}
+
+test "patterns come from unquoted metacharacters only" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try testing.expectEqualStrings("*.zig", patternOf(arena, "*.zig").?);
+    try testing.expectEqualStrings("a b*", patternOf(arena, "\"a b\"*").?);
+    try testing.expectEqualStrings("a\\*b*", patternOf(arena, "\"a*b\"*").?);
+    try testing.expect(patternOf(arena, "'*.zig'") == null);
+    try testing.expect(patternOf(arena, "\"*\"") == null);
+    try testing.expect(patternOf(arena, "plain") == null);
+    try testing.expect(patternOf(arena, "$HOME/*") == null);
+    try testing.expect(patternOf(arena, "src/**/*.zig") == null);
+    try testing.expect(patternOf(arena, "[ab") == null);
+    try testing.expect(patternOf(arena, "[ab]x") != null);
+}
+
+/// A scratch directory with `files` empty files named `<stem><n>.txt`.
+fn fixture(buf: []u8, files: usize, stem: []const u8) ![:0]const u8 {
+    const dir = try std.fmt.bufPrintZ(buf, "/tmp/wsh-globhint-test-{d}", .{linux.getpid()});
+    _ = linux.mkdir(dir.ptr, 0o700);
+    var i: usize = 0;
+    while (i < files) : (i += 1) {
+        var name: [160]u8 = undefined;
+        const file = try std.fmt.bufPrintZ(&name, "{s}/{s}{d}.txt", .{ dir, stem, i });
+        try testing.expect(fs.writeFile(file, ""));
+    }
+    return dir;
+}
+
+fn cleanup(dir: [:0]const u8, files: usize, stem: []const u8) void {
+    var i: usize = 0;
+    while (i < files) : (i += 1) {
+        var name: [160]u8 = undefined;
+        const file = std.fmt.bufPrintZ(&name, "{s}/{s}{d}.txt", .{ dir, stem, i }) catch continue;
+        _ = fs.removeFile(file);
+    }
+    _ = linux.rmdir(dir.ptr);
+}
+
+test "counting matches and the hint text" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var dir_buf: [128]u8 = undefined;
+    const dir = try fixture(&dir_buf, 5, "f");
+    defer cleanup(dir, 5, "f");
+
+    const all = try std.fmt.allocPrint(arena, "{s}/f*.txt", .{dir});
+    try testing.expectEqual(@as(usize, 5), count(arena, all));
+    const none = try std.fmt.allocPrint(arena, "{s}/g*", .{dir});
+    try testing.expectEqual(@as(usize, 0), count(arena, none));
+    var buf: [64]u8 = undefined;
+    const line = try std.fmt.allocPrint(arena, "ls {s}/f*.txt", .{dir});
+    try testing.expectEqualStrings("  → 5 files", hint(arena, &buf, line, line.len).?);
+    const one = try std.fmt.allocPrint(arena, "ls {s}/f[0-0]*", .{dir});
+    try testing.expectEqualStrings("  → 1 file", hint(arena, &buf, one, one.len).?);
+    const miss = try std.fmt.allocPrint(arena, "ls {s}/g*", .{dir});
+    try testing.expectEqualStrings("  → no match", hint(arena, &buf, miss, miss.len).?);
+    try testing.expect(hint(arena, &buf, "ls plain", 8) == null);
+    try testing.expect(hint(arena, &buf, "ls *", 0) == null);
+}
+
+test "the count stops at the cap" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var dir_buf: [128]u8 = undefined;
+    const total = count_limit + 20;
+    const dir = try fixture(&dir_buf, total, "c");
+    defer cleanup(dir, total, "c");
+
+    const pattern = try std.fmt.allocPrint(arena, "{s}/c*", .{dir});
+    try testing.expectEqual(@as(usize, count_limit + 1), count(arena, pattern));
+    var buf: [64]u8 = undefined;
+    const line = try std.fmt.allocPrint(arena, "ls {s}/c*", .{dir});
+    try testing.expectEqualStrings("  → 1000+ files", hint(arena, &buf, line, line.len).?);
+}

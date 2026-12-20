@@ -16,6 +16,11 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
   until Tab when there are many or the word is one character. `"always"`
   lists whenever there are candidates, `"tab"` only on Tab; `true` and
   `false` map to those two.
+- Line editor: redo (`redo`, Alt-/ and Ctrl-Shift-Z; Ctrl-R in vi normal mode),
+  recalling a line `Ctrl-C` cancelled (`recall-cancelled`, Alt-R, or Up on an
+  empty line) and a dim glob preview (`→ 12 files`) after an argument with
+  `*`, `?` or `[...]`. Enter on an incomplete command already continued on the
+  next line; that is now covered by a terminal test.
 - Fish-style highlighting feedback: an argument that names an existing file
   or directory is underlined (at most 16 checks per render), and an
   unterminated quote or an unmatched `)` or `}` shows in the error colour.
