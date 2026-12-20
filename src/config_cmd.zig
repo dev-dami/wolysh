@@ -15,6 +15,7 @@ const sys = @import("sys.zig");
 const history = @import("history.zig");
 const state = @import("agent/state.zig");
 const settings = @import("settings.zig");
+const timed_lock = @import("timed_lock.zig");
 
 const Allocator = std.mem.Allocator;
 const Envp = [*:null]const ?[*:0]const u8;
@@ -197,14 +198,13 @@ fn readWhole(arena: Allocator, path: []const u8) Allocator.Error!?[]const u8 {
 
 /// Holds an exclusive `flock` on `settings.wsh.lock` beside the file for a
 /// whole read-modify-write, so two shells changing different settings cannot
-/// drop each other's change. Like universal.lock it polls without blocking, so
-/// a stuck holder cannot hang `wsh config`; after the retries it fails and the
-/// caller writes nothing.
+/// drop each other's change. Like universal.lock it waits in the kernel for a
+/// bounded time, so a stuck holder cannot hang `wsh config` and a busy one
+/// cannot starve it; on timeout it fails and the caller writes nothing.
 const Lock = struct {
     fd: i32,
 
-    const tries = 2000;
-    const nap_ns = 1_000_000;
+    const wait_ms = 8000;
 
     fn acquire(arena: Allocator, settings_path: []const u8) Allocator.Error!?Lock {
         const lock_path = try std.fmt.allocPrintSentinel(arena, "{s}.lock", .{settings_path}, 0);
@@ -227,17 +227,16 @@ const Lock = struct {
             _ = fail(try std.fmt.allocPrint(arena, "{s} is not a regular file; nothing was changed", .{lock_path}));
             return null;
         }
-        var n: u32 = 0;
-        while (n < tries) : (n += 1) {
-            const err = linux.errno(linux.flock(fd, std.posix.LOCK.EX | std.posix.LOCK.NB));
-            if (err == .SUCCESS) return .{ .fd = fd };
-            if (err != .AGAIN) {
+        // `wsh config` runs as its own process with the default SIGINT
+        // action, so Ctrl-C ends it without help from the wait.
+        switch (timed_lock.lockExclusive(fd, wait_ms, null)) {
+            .acquired => return .{ .fd = fd },
+            .timeout, .interrupted => {},
+            .failed => |err| {
                 sys.closeFd(fd);
                 _ = fail(try std.fmt.allocPrint(arena, "cannot lock {s} ({s}); nothing was changed", .{ lock_path, @tagName(err) }));
                 return null;
-            }
-            const nap = linux.timespec{ .sec = 0, .nsec = nap_ns };
-            _ = linux.nanosleep(&nap, null);
+            },
         }
         sys.closeFd(fd);
         _ = fail(try std.fmt.allocPrint(arena, "{s} is held by another wsh; try again (nothing was changed)", .{lock_path}));

@@ -1,0 +1,386 @@
+//! A bounded blocking `flock`: the caller sleeps until the lock is free, and
+//! gives up after a deadline or when the user interrupts.
+//!
+//! Polling `flock(LOCK_NB)` with naps lets a shell that writes in a burst
+//! release and re-take the lock inside the poller's nap, so the poller wins
+//! only by chance. A blocking `flock` is queued with the kernel, which wakes
+//! the waiter on unlock. A blocking call has no timeout of its own, and
+//! interrupting it with a timer signal would take SIGALRM away from the
+//! user's `trap ... ALRM` and any timer inherited across `exec`.
+//!
+//! So the blocking call is made by a helper process instead. An `flock` lock
+//! belongs to the open file description, which a child created without
+//! `CLONE_FILES` shares through its copy of the descriptor: when the helper's
+//! blocking `flock` returns, the lock is the caller's. The shell waits for
+//! the helper with `ppoll` on its pidfd, which takes a timeout and returns
+//! early on any signal, so Ctrl-C is seen at once. On timeout or interrupt
+//! the helper is killed, and an `flock(LOCK_NB)` on the caller's descriptor
+//! then tells whether it got the lock first.
+//!
+//! The shell's own signal state is never changed: SIGALRM, interval timers
+//! and traps behave exactly as they would with no lock contention. The
+//! helper shares memory (`CLONE_VM`, so nothing is copied), has every signal
+//! blocked (so no shell handler ever runs in it), sends no SIGCHLD
+//! (`exit_signal` 0, so the job reaper's `waitpid(-1)` never sees it), closes
+//! every other descriptor (so it cannot hold a pipe open), and dies with the
+//! shell (`PR_SET_PDEATHSIG`).
+
+const std = @import("std");
+const linux = std.os.linux;
+const posix = std.posix;
+
+pub const Result = union(enum) {
+    acquired,
+    /// The deadline passed with the lock still held by someone else.
+    timeout,
+    /// `interrupted` said to stop (Ctrl-C) before the lock was free.
+    interrupted,
+    /// `flock` failed for another reason (`ENOLCK`, `EBADF`, ...).
+    failed: linux.E,
+};
+
+/// Returns true when the wait should stop, such as a pending SIGINT. Called
+/// after each signal that wakes the wait.
+pub const StopCheck = *const fn () bool;
+
+/// `wait4` flag for a child whose exit signal is not SIGCHLD.
+const WCLONE: u32 = 0x80000000;
+
+/// The helper's stack. The shell is single-threaded and reaps the helper
+/// before `lockExclusive` returns, so one stack is enough.
+var helper_stack: [16 * 1024]u8 align(16) = undefined;
+
+const HelperArg = struct {
+    fd: i32,
+    parent: linux.pid_t,
+};
+
+/// Runs in the helper. Only raw syscalls: it shares the shell's memory and
+/// thread pointer, so it must not touch anything the shell might be using.
+fn helper(arg_addr: usize) callconv(.c) u8 {
+    const arg: *const HelperArg = @ptrFromInt(arg_addr);
+    const fd = arg.fd;
+    _ = linux.prctl(@intFromEnum(linux.PR.SET_PDEATHSIG), @intFromEnum(linux.SIG.KILL), 0, 0, 0);
+    // The shell died before the line above: nothing is waiting for the lock.
+    if (linux.getppid() != arg.parent) return 1;
+    if (fd > 0) _ = linux.close_range(0, fd - 1, .{ .UNSHARE = false, .CLOEXEC = false });
+    _ = linux.close_range(fd + 1, std.math.maxInt(i32), .{ .UNSHARE = false, .CLOEXEC = false });
+    while (true) switch (linux.errno(linux.flock(fd, posix.LOCK.EX))) {
+        .SUCCESS => return 0,
+        .INTR => continue,
+        else => |e| return @intCast(@intFromEnum(e)),
+    };
+}
+
+pub fn monotonicNs() u64 {
+    var ts: linux.timespec = undefined;
+    if (linux.errno(linux.clock_gettime(.MONOTONIC, &ts)) != .SUCCESS) return 0;
+    return @as(u64, @intCast(ts.sec)) * std.time.ns_per_s + @as(u64, @intCast(ts.nsec));
+}
+
+fn tryLock(fd: i32) ?Result {
+    return switch (linux.errno(linux.flock(fd, posix.LOCK.EX | posix.LOCK.NB))) {
+        .SUCCESS => .acquired,
+        .AGAIN => null,
+        else => |e| .{ .failed = e },
+    };
+}
+
+fn stopRequested(stop: ?StopCheck) bool {
+    return if (stop) |check| check() else false;
+}
+
+/// Takes an exclusive `flock` on `fd`, waiting at most `wait_ms`. A free
+/// lock returns at once without starting anything. `stop`, when given, is
+/// asked after every signal that arrives during the wait; when it returns
+/// true the wait ends with `.interrupted` and the lock is not taken.
+pub fn lockExclusive(fd: i32, wait_ms: u64, stop: ?StopCheck) Result {
+    if (tryLock(fd)) |r| return r;
+    const deadline = monotonicNs() + wait_ms * std.time.ns_per_ms;
+    return waitWithHelper(fd, deadline, stop) orelse pollUntil(fd, deadline, stop);
+}
+
+/// Fallback when no helper can be started (an old kernel without
+/// `CLONE_PIDFD`, a process limit): poll with short naps.
+fn pollUntil(fd: i32, deadline: u64, stop: ?StopCheck) Result {
+    while (true) {
+        if (tryLock(fd)) |r| return r;
+        if (stopRequested(stop)) return .interrupted;
+        const now = monotonicNs();
+        if (now >= deadline) return .timeout;
+        const nap = @min(deadline - now, std.time.ns_per_ms);
+        _ = linux.nanosleep(&.{ .sec = 0, .nsec = @intCast(nap) }, null);
+    }
+}
+
+/// Null when the helper could not be started.
+fn waitWithHelper(fd: i32, deadline: u64, stop: ?StopCheck) ?Result {
+    const arg: HelperArg = .{ .fd = fd, .parent = linux.getpid() };
+    var pidfd: i32 = -1;
+    // Block every signal around the clone so the helper starts with all of
+    // them blocked and no shell handler can run in it; the shell's own mask
+    // is back right after, so a signal that came meanwhile is only delayed.
+    const all = linux.sigfillset();
+    var old_mask: linux.sigset_t = undefined;
+    _ = linux.sigprocmask(linux.SIG.SETMASK, &all, &old_mask);
+    const stack_top = @intFromPtr(&helper_stack) + helper_stack.len;
+    const rc = linux.clone(helper, stack_top, linux.CLONE.VM | linux.CLONE.PIDFD, @intFromPtr(&arg), &pidfd, 0, null);
+    _ = linux.sigprocmask(linux.SIG.SETMASK, &old_mask, null);
+    if (linux.errno(rc) != .SUCCESS) return null;
+    const pid: linux.pid_t = @intCast(rc);
+    defer _ = linux.close(pidfd);
+
+    var exited = false;
+    var stopped = false;
+    while (true) {
+        const now = monotonicNs();
+        if (now >= deadline) break;
+        const left = deadline - now;
+        var ts: linux.timespec = .{ .sec = @intCast(left / std.time.ns_per_s), .nsec = @intCast(left % std.time.ns_per_s) };
+        var fds = [_]linux.pollfd{.{ .fd = pidfd, .events = linux.POLL.IN, .revents = 0 }};
+        const prc = linux.ppoll(&fds, 1, &ts, null);
+        switch (linux.errno(prc)) {
+            .SUCCESS => if (prc > 0) {
+                exited = true;
+                break;
+            },
+            .INTR => if (stopRequested(stop)) {
+                stopped = true;
+                break;
+            },
+            else => break,
+        }
+    }
+    if (!exited) _ = linux.kill(pid, .KILL);
+    var status: u32 = 0;
+    while (true) switch (linux.errno(linux.wait4(pid, &status, WCLONE, null))) {
+        .INTR => continue,
+        else => break,
+    };
+    // The helper may have taken the lock just before it was killed; it is
+    // ours either way, through the shared open file description.
+    if (linux.W.IFEXITED(status) and linux.W.EXITSTATUS(status) != 0) {
+        return .{ .failed = @enumFromInt(linux.W.EXITSTATUS(status)) };
+    }
+    const held = tryLock(fd);
+    if (stopped) {
+        if (held != null and held.? == .acquired) _ = linux.flock(fd, posix.LOCK.UN);
+        return .interrupted;
+    }
+    return held orelse .timeout;
+}
+
+// --- tests -------------------------------------------------------------------
+
+const testing = std.testing;
+
+fn openLockFile(name: [:0]const u8) i32 {
+    const rc = linux.openat(linux.AT.FDCWD, name.ptr, .{ .ACCMODE = .RDWR, .CREAT = true, .CLOEXEC = true }, 0o600);
+    std.debug.assert(linux.errno(rc) == .SUCCESS);
+    return @intCast(rc);
+}
+
+/// Kernel `struct itimerval`: microseconds, unlike the `itimerspec` std
+/// declares for `setitimer`.
+const Itimerval = extern struct {
+    interval_sec: i64 = 0,
+    interval_usec: i64 = 0,
+    value_sec: i64 = 0,
+    value_usec: i64 = 0,
+};
+
+fn setitimer(new: *const Itimerval, old: ?*Itimerval) bool {
+    return linux.errno(linux.syscall3(.setitimer, 0, @intFromPtr(new), @intFromPtr(old))) == .SUCCESS;
+}
+
+var alarms_seen: std.atomic.Value(u32) = std.atomic.Value(u32).init(0);
+
+fn countAlarm(_: linux.SIG) callconv(.c) void {
+    _ = alarms_seen.fetchAdd(1, .monotonic);
+}
+
+fn installAlarmCounter(saved: *linux.Sigaction) void {
+    var act = std.mem.zeroes(linux.Sigaction);
+    act.handler = .{ .handler = countAlarm };
+    _ = linux.sigaction(.ALRM, &act, saved);
+}
+
+fn tmpPath(buf: []u8, tag: []const u8) [:0]const u8 {
+    return std.fmt.bufPrintZ(buf, "/tmp/wsh-timedlock-{d}-{s}", .{ linux.getpid(), tag }) catch unreachable;
+}
+
+test "a lock held elsewhere times out without touching the SIGALRM action" {
+    var buf: [64]u8 = undefined;
+    const path = tmpPath(&buf, "a");
+    defer _ = linux.unlink(path.ptr);
+    const holder = openLockFile(path);
+    defer _ = linux.close(holder);
+    try testing.expectEqual(Result.acquired, lockExclusive(holder, 100, null));
+    const waiter = openLockFile(path);
+    defer _ = linux.close(waiter);
+
+    var user = std.mem.zeroes(linux.Sigaction);
+    user.handler = .{ .handler = linux.SIG.IGN };
+    var saved: linux.Sigaction = undefined;
+    _ = linux.sigaction(.ALRM, &user, &saved);
+    defer _ = linux.sigaction(.ALRM, &saved, null);
+
+    const t0 = monotonicNs();
+    try testing.expectEqual(Result.timeout, lockExclusive(waiter, 200, null));
+    const took_ms = (monotonicNs() - t0) / std.time.ns_per_ms;
+    try testing.expect(took_ms >= 190 and took_ms < 1000);
+
+    var now: linux.Sigaction = undefined;
+    _ = linux.sigaction(.ALRM, null, &now);
+    try testing.expect(now.handler.handler == linux.SIG.IGN);
+    var timer: Itimerval = .{};
+    try testing.expect(setitimer(&.{}, &timer));
+    try testing.expect(timer.value_sec == 0 and timer.value_usec == 0);
+    // The waiter does not hold the lock after a timeout.
+    try testing.expectEqual(linux.E.AGAIN, linux.errno(linux.flock(waiter, posix.LOCK.EX | posix.LOCK.NB)));
+}
+
+test "a lock released while waiting is acquired promptly" {
+    var buf: [64]u8 = undefined;
+    const path = tmpPath(&buf, "b");
+    defer _ = linux.unlink(path.ptr);
+    const holder = openLockFile(path);
+    try testing.expectEqual(Result.acquired, lockExclusive(holder, 100, null));
+    const waiter = openLockFile(path);
+    defer _ = linux.close(waiter);
+    defer _ = linux.close(holder);
+
+    const rc = linux.fork();
+    if (rc == 0) {
+        // Child: release after a moment. It shares the open file description
+        // with `holder`, so closing is not enough; unlock explicitly.
+        _ = linux.nanosleep(&.{ .sec = 0, .nsec = 150 * std.time.ns_per_ms }, null);
+        _ = linux.flock(holder, posix.LOCK.UN);
+        linux.exit(0);
+    }
+    const t0 = monotonicNs();
+    try testing.expectEqual(Result.acquired, lockExclusive(waiter, 5000, null));
+    const took_ms = (monotonicNs() - t0) / std.time.ns_per_ms;
+    try testing.expect(took_ms >= 100 and took_ms < 1000);
+    // The lock is the waiter's own: another description cannot take it.
+    const third = openLockFile(path);
+    defer _ = linux.close(third);
+    try testing.expectEqual(linux.E.AGAIN, linux.errno(linux.flock(third, posix.LOCK.EX | posix.LOCK.NB)));
+    var status: u32 = 0;
+    _ = linux.waitpid(@intCast(rc), &status, 0);
+}
+
+test "a user's interval timer fires on time during the wait and keeps its schedule (I1)" {
+    var buf: [64]u8 = undefined;
+    const path = tmpPath(&buf, "c");
+    defer _ = linux.unlink(path.ptr);
+    const holder = openLockFile(path);
+    defer _ = linux.close(holder);
+    try testing.expectEqual(Result.acquired, lockExclusive(holder, 100, null));
+    const waiter = openLockFile(path);
+    defer _ = linux.close(waiter);
+
+    var saved: linux.Sigaction = undefined;
+    installAlarmCounter(&saved);
+    defer _ = linux.sigaction(.ALRM, &saved, null);
+    alarms_seen.store(0, .monotonic);
+
+    // One alarm due inside the wait, then a 60 s timer that must keep counting.
+    try testing.expect(setitimer(&.{ .value_usec = 50_000 }, null));
+    try testing.expectEqual(Result.timeout, lockExclusive(waiter, 200, null));
+    try testing.expectEqual(@as(u32, 1), alarms_seen.load(.monotonic));
+
+    try testing.expect(setitimer(&.{ .value_sec = 60 }, null));
+    try testing.expectEqual(Result.timeout, lockExclusive(waiter, 100, null));
+    var timer: Itimerval = .{};
+    try testing.expect(setitimer(&.{}, &timer));
+    try testing.expect(timer.value_sec >= 58 and timer.value_sec <= 60);
+    try testing.expectEqual(@as(u32, 1), alarms_seen.load(.monotonic));
+}
+
+test "a SIGALRM sent during the wait reaches the user's handler (I2)" {
+    var buf: [64]u8 = undefined;
+    const path = tmpPath(&buf, "d");
+    defer _ = linux.unlink(path.ptr);
+    const holder = openLockFile(path);
+    defer _ = linux.close(holder);
+    try testing.expectEqual(Result.acquired, lockExclusive(holder, 100, null));
+    const waiter = openLockFile(path);
+    defer _ = linux.close(waiter);
+
+    var saved: linux.Sigaction = undefined;
+    installAlarmCounter(&saved);
+    defer _ = linux.sigaction(.ALRM, &saved, null);
+    alarms_seen.store(0, .monotonic);
+
+    const me = linux.getpid();
+    const rc = linux.fork();
+    if (rc == 0) {
+        _ = linux.nanosleep(&.{ .sec = 0, .nsec = 50 * std.time.ns_per_ms }, null);
+        _ = linux.kill(me, .ALRM);
+        linux.exit(0);
+    }
+    try testing.expectEqual(Result.timeout, lockExclusive(waiter, 200, null));
+    var status: u32 = 0;
+    _ = linux.waitpid(@intCast(rc), &status, 0);
+    try testing.expectEqual(@as(u32, 1), alarms_seen.load(.monotonic));
+}
+
+var stop_now: std.atomic.Value(bool) = std.atomic.Value(bool).init(false);
+
+fn onTestInterrupt(_: linux.SIG) callconv(.c) void {
+    stop_now.store(true, .monotonic);
+}
+
+fn testStop() bool {
+    return stop_now.load(.monotonic);
+}
+
+test "an interrupt ends the wait at once, without the lock" {
+    var buf: [64]u8 = undefined;
+    const path = tmpPath(&buf, "e");
+    defer _ = linux.unlink(path.ptr);
+    const holder = openLockFile(path);
+    defer _ = linux.close(holder);
+    try testing.expectEqual(Result.acquired, lockExclusive(holder, 100, null));
+    const waiter = openLockFile(path);
+    defer _ = linux.close(waiter);
+
+    // SIGUSR1 stands in for Ctrl-C, so the test runner's SIGINT is untouched.
+    var act = std.mem.zeroes(linux.Sigaction);
+    act.handler = .{ .handler = onTestInterrupt };
+    var saved: linux.Sigaction = undefined;
+    _ = linux.sigaction(.USR1, &act, &saved);
+    defer _ = linux.sigaction(.USR1, &saved, null);
+    stop_now.store(false, .monotonic);
+
+    const me = linux.getpid();
+    const rc = linux.fork();
+    if (rc == 0) {
+        _ = linux.nanosleep(&.{ .sec = 0, .nsec = 100 * std.time.ns_per_ms }, null);
+        _ = linux.kill(me, .USR1);
+        linux.exit(0);
+    }
+    const t0 = monotonicNs();
+    try testing.expectEqual(Result.interrupted, lockExclusive(waiter, 5000, testStop));
+    const took_ms = (monotonicNs() - t0) / std.time.ns_per_ms;
+    var status: u32 = 0;
+    _ = linux.waitpid(@intCast(rc), &status, 0);
+    try testing.expect(took_ms < 1000);
+    try testing.expectEqual(linux.E.AGAIN, linux.errno(linux.flock(waiter, posix.LOCK.EX | posix.LOCK.NB)));
+}
+
+test "a short wait stays short (I3)" {
+    var buf: [64]u8 = undefined;
+    const path = tmpPath(&buf, "f");
+    defer _ = linux.unlink(path.ptr);
+    const holder = openLockFile(path);
+    defer _ = linux.close(holder);
+    try testing.expectEqual(Result.acquired, lockExclusive(holder, 100, null));
+    const waiter = openLockFile(path);
+    defer _ = linux.close(waiter);
+    const t0 = monotonicNs();
+    try testing.expectEqual(Result.timeout, lockExclusive(waiter, 5, null));
+    const took_ms = (monotonicNs() - t0) / std.time.ns_per_ms;
+    try testing.expect(took_ms < 50);
+}

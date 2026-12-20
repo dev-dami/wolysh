@@ -37,6 +37,7 @@ const fs = @import("fs.zig");
 const sys = @import("sys.zig");
 const state = @import("agent/state.zig");
 const gitbranch = @import("gitbranch.zig");
+const timed_lock = @import("timed_lock.zig");
 
 pub const header = "#wsh-history v3";
 const header_v4 = "#wsh-history v4";
@@ -650,7 +651,7 @@ pub const History = struct {
         // between is not lost to the replace. Feedback is optional: when the
         // lock is not free the sidecar is read as it is and never rewritten,
         // so a shell holding the lock (a stopped one, say) never stalls startup.
-        const lock = lockForNb(allocator, path);
+        const lock = lockForNb(allocator, path, feedback_load_wait_ms);
         defer unlock(lock);
         const data = (try readTail(allocator, path, feedback_read_max)) orelse return;
         defer allocator.free(data);
@@ -676,7 +677,7 @@ pub const History = struct {
         // The note is optional: wait only briefly for the lock. Without it the
         // note stays in memory only, so an append never races a compaction
         // another shell is renaming into place.
-        const lock = lockForNb(lock_alloc.allocator(), self.feedback_path) orelse return;
+        const lock = lockForNb(lock_alloc.allocator(), self.feedback_path, feedback_note_wait_ms) orelse return;
         defer unlock(lock);
         const fd = openHistory(z, .{ .ACCMODE = .WRONLY, .CREAT = true, .APPEND = true, .CLOEXEC = true }) orelse return;
         defer _ = linux.close(fd);
@@ -1243,35 +1244,47 @@ fn rewriteLines(allocator: std.mem.Allocator, path: []const u8, lines: *const Li
 /// would litter the directory. Null when it cannot be locked; the caller
 /// goes on unlocked, as before.
 fn lockFor(allocator: std.mem.Allocator, path: []const u8) ?i32 {
-    return lockForMode(allocator, path, false);
+    return lockForMode(allocator, path);
 }
 
-/// `lockFor` that gives up after a few tries rather than waiting for a
-/// shell that holds the lock (a stopped one would freeze editing).
-fn lockForNb(allocator: std.mem.Allocator, path: []const u8) ?i32 {
-    return lockForMode(allocator, path, true);
-}
+/// How long the feedback writers wait for the directory lock. A note is
+/// written while a suggestion is accepted, on the keystroke path, so it
+/// waits only a few milliseconds and is otherwise kept in memory; the
+/// startup load can afford longer, and without the lock it only skips the
+/// sidecar's rewrite.
+const feedback_note_wait_ms = 4;
+const feedback_load_wait_ms = 250;
 
-fn lockForMode(allocator: std.mem.Allocator, path: []const u8, nonblocking: bool) ?i32 {
+/// `lockFor` that waits for at most `wait_ms` and then gives up rather than
+/// wait for a shell that holds the lock (a stopped one would freeze
+/// editing). The wait is woken on unlock (see `timed_lock.zig`), so a shell
+/// writing in a burst cannot starve it.
+fn lockForNb(allocator: std.mem.Allocator, path: []const u8, wait_ms: u64) ?i32 {
     const dir = std.fs.path.dirname(path) orelse ".";
     const z = allocator.dupeZ(u8, dir) catch return null;
     defer allocator.free(z);
     const rc = linux.openat(linux.AT.FDCWD, z.ptr, .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .CLOEXEC = true }, 0);
     if (linux.errno(rc) != .SUCCESS) return null;
     const fd: i32 = @intCast(rc);
-    var tries: u8 = 0;
-    while (true) switch (linux.errno(linux.flock(fd, if (nonblocking) std.posix.LOCK.EX | std.posix.LOCK.NB else std.posix.LOCK.EX))) {
-        .SUCCESS => return fd,
-        .INTR => continue,
-        .AGAIN => {
-            tries += 1;
-            if (tries < 3) {
-                _ = linux.nanosleep(&.{ .sec = 0, .nsec = 2 * std.time.ns_per_ms }, null);
-                continue;
-            }
+    switch (timed_lock.lockExclusive(fd, wait_ms, null)) {
+        .acquired => return fd,
+        else => {
             _ = linux.close(fd);
             return null;
         },
+    }
+}
+
+fn lockForMode(allocator: std.mem.Allocator, path: []const u8) ?i32 {
+    const dir = std.fs.path.dirname(path) orelse ".";
+    const z = allocator.dupeZ(u8, dir) catch return null;
+    defer allocator.free(z);
+    const rc = linux.openat(linux.AT.FDCWD, z.ptr, .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .CLOEXEC = true }, 0);
+    if (linux.errno(rc) != .SUCCESS) return null;
+    const fd: i32 = @intCast(rc);
+    while (true) switch (linux.errno(linux.flock(fd, std.posix.LOCK.EX))) {
+        .SUCCESS => return fd,
+        .INTR => continue,
         else => {
             _ = linux.close(fd);
             return null;
@@ -2066,7 +2079,9 @@ test "a note made while another shell holds the lock neither waits nor compacts"
     const held = lockFor(a, path).?;
     const before = testMillis();
     h.noteAccepted(tidy);
-    try std.testing.expect(testMillis() - before < 1000);
+    // Accepting a suggestion is a keystroke: a few milliseconds at most, not
+    // the longer wait the startup load may take.
+    try std.testing.expect(testMillis() - before < feedback_load_wait_ms / 2);
     // Without the lock the file is not replaced: still past the threshold.
     const unlocked = (try readFile(a, path)).?;
     defer a.free(unlocked);

@@ -27,6 +27,9 @@ fn writeQuoted(arena: Allocator, out: *std.ArrayList(u8), text: []const u8) Allo
 
 fn storeFailure(ctx: Ctx, name: []const u8, err: store.StoreError) u8 {
     switch (err) {
+        // Ctrl-C during the lock wait: quiet, with the status of an
+        // interrupted command.
+        error.Interrupted => return 130,
         error.LockUnavailable => {
             var arena_state = std.heap.ArenaAllocator.init(ctx.sh.gpa);
             defer arena_state.deinit();
@@ -181,6 +184,7 @@ fn lockStore(ctx: Ctx, arena: Allocator) ?store.Lock {
         switch (err) {
             error.StoreBusy => ctx.err("wsh: path: the store is locked by another shell; nothing changed\n"),
             error.LockUnavailable => ctx.errFmt("wsh: path: {s}; nothing changed\n", .{store.lockFailure(arena)}),
+            error.Interrupted => {},
         }
         return null;
     };

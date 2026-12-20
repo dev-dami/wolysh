@@ -261,6 +261,12 @@ fn interactiveDisposition(sig: linux.SIG) ?linux.Sigaction.handler_fn {
     };
 }
 
+/// True once Ctrl-C (or SIGHUP) reached the interactive shell and the command
+/// line has not been reset yet.
+pub fn interruptRaised() bool {
+    return if (interrupt_flag) |flag| flag.* else false;
+}
+
 /// True once SIGHUP reached the interactive shell; the REPL then hangs up.
 pub fn hangupPending() bool {
     return hangup_received.load(.monotonic);

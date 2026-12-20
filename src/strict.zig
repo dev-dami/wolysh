@@ -111,6 +111,15 @@ pub fn interruptPending() bool {
     return shellmod.signalPending(@intFromEnum(linux.SIG.INT));
 }
 
+/// Whether a builtin that waits (for a lock, say) should give up now: Ctrl-C
+/// or a hangup reached the interactive shell, or a trapped SIGINT or SIGHUP
+/// is waiting to run. An untrapped SIGINT in a script ends the shell itself.
+pub fn interruptRequested() bool {
+    return proc.interruptRaised() or
+        shellmod.signalPending(@intFromEnum(linux.SIG.INT)) or
+        shellmod.signalPending(@intFromEnum(linux.SIG.HUP));
+}
+
 /// After a foreground job: as in bash, a Ctrl-C that arrived while the job
 /// ran and that the job dealt with itself (it did not die of SIGINT) does not
 /// end the shell.
