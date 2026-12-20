@@ -43,6 +43,16 @@ const usage =
     \\
 ;
 
+/// The words `wsh config` takes after it. `main.zig` reads this list to tell
+/// `wsh config list` from a script named `config` run with `list`, so a word
+/// added here keeps reaching the command beside such a script.
+pub const subcommands = [_][]const u8{ "list", "get", "set", "unset", "path", "edit", "-h", "--help", "help" };
+
+pub fn isSubcommand(word: []const u8) bool {
+    for (subcommands) |sub| if (eql(word, sub)) return true;
+    return false;
+}
+
 pub fn main(gpa: Allocator, args: []const [:0]const u8, envp: Envp) u8 {
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();

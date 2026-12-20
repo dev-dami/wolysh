@@ -61,6 +61,12 @@ const help_text =
     \\`wsh session --help` list the subcommands. Run a script named `run`
     \\or `session` as `wsh ./run`.
     \\
+    \\`wsh config` manages the interactive settings. A script named `config`
+    \\in the current directory is run as one by `wsh config` and by
+    \\`wsh config ARG...`; a word the command takes (`list`, `get`, `set`,
+    \\`unset`, `path`, `edit`, `help`, `-h`, `--help`) always reaches the
+    \\command, and `wsh ./config` always runs the script.
+    \\
     \\Short options combine (`-lc`, `-ec`), `+` clears a flag, and `--` or `-`
     \\ends the options.
     \\
@@ -98,7 +104,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     if (argv.len >= 2 and eql(argv[1], "update")) {
         return update.main(gpa, argv[2..], init.environ.block.slice.ptr);
     }
-    if (argv.len >= 2 and eql(argv[1], "config")) {
+    if (argv.len >= 2 and eql(argv[1], "config") and isConfigCommand(argv)) {
         return config_cmd.main(gpa, argv[2..], init.environ.block.slice.ptr);
     }
 
@@ -236,6 +242,17 @@ const ParsedArgs = struct {
 
 fn eql(a: []const u8, b: []const u8) bool {
     return std.mem.eql(u8, a, b);
+}
+
+/// Whether `wsh config ...` is the subcommand rather than a script named
+/// `config`. Bash runs any script file given by name, so `wsh config arg1`
+/// runs `./config` with `arg1` when that file is there; a word `config`
+/// accepts always means the subcommand, and with nothing after it the script
+/// is meant only when it exists. One `statx`, and no memory: `config` is a
+/// literal, so it is already null-terminated.
+fn isConfigCommand(argv: []const [:0]const u8) bool {
+    if (argv.len > 2 and config_cmd.isSubcommand(argv[2])) return true;
+    return fs.kind("config") != .file;
 }
 
 /// Options are read up to the first operand, `--` or `-`, as bash does. With
