@@ -44,9 +44,14 @@ pub fn takeResize() bool {
 }
 
 var child_changed = std.atomic.Value(bool).init(false);
+/// A `trap ... CHLD` handler that was installed before the editor's, and the
+/// disposition it had, so it can be put back.
+var chained_child: ?linux.Sigaction = null;
 
-fn onChild(_: linux.SIG) callconv(.c) void {
+fn onChild(sig: linux.SIG) callconv(.c) void {
     child_changed.store(true, .monotonic);
+    // The user's trap still records its signal for the shell to run later.
+    if (chained_child) |previous| previous.handler.handler.?(sig);
 }
 
 fn childHandler() ?linux.Sigaction.handler_fn {
@@ -56,22 +61,34 @@ fn childHandler() ?linux.Sigaction.handler_fn {
 }
 
 /// `set -b`: catches SIGCHLD while the editor waits for a key, so a job that
-/// ends interrupts the wait and is reported at once, as Bash does. Only the
-/// default disposition is replaced: a `trap ... CHLD` handler already ends
-/// the wait, and stays the one that runs. Disabling puts the default back
-/// only if this handler is still the one installed.
+/// ends interrupts the wait and is reported at once, as Bash does. A
+/// `trap ... CHLD` handler stays installed behind the editor's, which calls
+/// it, so a signal that lands while the prompt is drawn still sets the wake
+/// flag. Disabling puts the previous disposition back, only if this handler
+/// is still the one installed.
 pub fn watchChildren(enable: bool) void {
     const handler = childHandler();
     if (enable) {
-        if (handler != linux.SIG.DFL) return;
+        if (handler == onChild or handler == linux.SIG.IGN) return;
         var act = std.mem.zeroes(linux.Sigaction);
+        if (handler != linux.SIG.DFL) {
+            var previous: linux.Sigaction = undefined;
+            if (linux.errno(linux.sigaction(.CHLD, null, &previous)) != .SUCCESS) return;
+            chained_child = previous;
+            act.flags = previous.flags;
+        }
         act.handler = .{ .handler = onChild };
-        act.flags = linux.SA.RESTART;
+        act.flags |= linux.SA.RESTART;
         _ = linux.sigaction(.CHLD, &act, null);
         return;
     }
     child_changed.store(false, .monotonic);
+    defer chained_child = null;
     if (handler != onChild) return;
+    if (chained_child) |previous| {
+        _ = linux.sigaction(.CHLD, &previous, null);
+        return;
+    }
     var act = std.mem.zeroes(linux.Sigaction);
     act.handler = .{ .handler = linux.SIG.DFL };
     _ = linux.sigaction(.CHLD, &act, null);
