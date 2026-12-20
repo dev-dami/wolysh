@@ -137,6 +137,12 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ### Fixed
 
+- With `extglob` off the glob preview counted `+(a)`, `@(a|b)` and `!(a)` as
+  globs and showed `→ no match` for them, though the expander leaves such a
+  word as typed and there is nothing to expand. Those words now get no
+  preview, and every extglob operator is highlighted the way the shell runs
+  it: the group stays part of its word, so neither paren is an operator. `?(a)`
+  and `*(a)` keep a live `?`/`*` and still preview as the glob they are.
 - `fg` on a stopped `parallel` job often returned 147 at once and left the
   job stopped. Each worker, which has no job control, treated the Ctrl-Z of
   its own child as a job stop and sent `SIGSTOP` to the whole group, so the

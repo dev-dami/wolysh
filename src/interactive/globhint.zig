@@ -197,6 +197,10 @@ pub fn hint(arena: std.mem.Allocator, buf: []u8, line: []const u8, cursor: usize
     const word = wordAt(line, cursor) orelse return null;
     if (!isArgument(line, word.start)) return null;
     const pattern = patternOf(arena, line[word.start..word.end]) orelse return null;
+    // With extglob off `+(a)`, `@(a|b)` and `!(a)` lose their only
+    // metacharacter, so the expander leaves the word as typed and there is
+    // nothing to count. `?(a)` and `*(a)` keep a live `?`/`*`.
+    if (!glob.hasMetaOpts(pattern, opts.extglob)) return null;
     if (onNetwork(arena, pattern)) return null;
     var budget = newBudget();
     const n = countBounded(arena, pattern, &budget, opts);
@@ -305,10 +309,26 @@ test "the preview follows dotglob, nocaseglob and extglob" {
     const upper = try std.fmt.allocPrint(arena, "{s}/.h*.TXT", .{dir});
     try testing.expectEqual(@as(usize, 0), count(arena, upper, .{}));
     try testing.expectEqual(@as(usize, 3), count(arena, upper, .{ .nocaseglob = true }));
-    // `@(...)` is an operator only under extglob.
-    const ext = try std.fmt.allocPrint(arena, "{s}/.h@(0|1).txt", .{dir});
-    try testing.expectEqual(@as(usize, 2), count(arena, ext, .{}));
-    try testing.expectEqual(@as(usize, 0), count(arena, ext, .{ .extglob = false }));
+    // Every operator groups under extglob and is literal without it, as the
+    // expander leaves the word alone. `+(`, `@(` and `!(` then hold no
+    // metacharacter at all, so the word is not a glob and gets no preview;
+    // `?(` and `*(` keep a live `?`/`*` and show the glob that matches nothing.
+    const ops = [_]u8{ '?', '*', '+', '@', '!' };
+    for (ops) |op| {
+        const pat = try std.fmt.allocPrint(arena, "{s}/.h{c}(0|1).txt", .{ dir, op });
+        try testing.expectEqual(@as(usize, 0), count(arena, pat, .{ .extglob = false }));
+        const line = try std.fmt.allocPrint(arena, "ls {s}", .{pat});
+        var buf: [64]u8 = undefined;
+        const off = hint(arena, &buf, line, line.len, .{ .extglob = false });
+        if (op == '?' or op == '*') {
+            try testing.expectEqualStrings("  → no match", off.?);
+        } else {
+            try testing.expect(off == null);
+        }
+        // Under extglob the group repeats: `?(0|1)`, `*(0|1)`, `+(0|1)` and
+        // `@(0|1)` reach the two names, and `!(0|1)` keeps the third.
+        try testing.expectEqual(if (op == '!') @as(usize, 1) else @as(usize, 2), count(arena, pat, .{}));
+    }
 }
 
 test "the count stops at the cap" {
