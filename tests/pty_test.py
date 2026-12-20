@@ -858,15 +858,50 @@ def main():
     # under the notice) and while a foreground command runs
     prompt_mark = b"\xe2\x9d\xaf"
     b = Session()
+
+    def gate(name):
+        """A fifo a `cat` job blocks on until `release` closes it, so a job
+        ends when the test says, not after a delay."""
+        path = os.path.join(b.data_home.name, name)
+        os.mkfifo(path)
+        return path
+
+    def release(path, timeout=TIMEOUT):
+        """Ends the `cat` reading `path`; waits (bounded) until it has opened it."""
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            try:
+                os.close(os.open(path, os.O_WRONLY | os.O_NONBLOCK))
+                return True
+            except OSError:
+                time.sleep(0.02)
+        return False
+
+    def wait_zombie(pid, timeout=TIMEOUT):
+        """Waits until child `pid` has ended and is not yet reaped."""
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            try:
+                with open(f"/proc/{pid}/stat") as f:
+                    if f.read().rsplit(")", 1)[1].split()[0] == "Z":
+                        return True
+            except OSError:
+                return False
+            time.sleep(0.02)
+        return False
+
     b.read_until(prompt_mark)
     b.send("set -b\r")
     b.read_until_count(prompt_mark, 2)
     b.clear()
-    b.send("sleep 0.3 &\r")
+    g1 = gate("g1")
+    b.send(f"cat {g1} &\r")
     b.read_until(b"[1] ")
     b.read_until(prompt_mark)
     b.send("echo kept-line")
-    done_bg = rb"\[1\]\+ {2}Done {20}sleep 0\.3"
+    b.drain(0.3)
+    release(g1)
+    done_bg = rb"\[1\]\+ {2}Done {20}cat "
     shown = b.read_until(done_bg, timeout=3, regex=True)
     b.drain(0.5)
     tail = b.buf[re.search(done_bg, b.buf).end():] if shown else b""
@@ -882,20 +917,29 @@ def main():
     check("the line typed before the notice still runs", b.read_until(b"kept-line\r\n"))
     b.read_until(prompt_mark)
     b.clear()
-    started = time.time()
-    b.send("sleep 0.2 & sleep 2; echo fg-$((6*7))\r")
-    shown = b.read_until(rb"\[1\]\+ {2}Done {20}sleep 0\.2", timeout=3, regex=True)
+    # The foreground command stays blocked until the notice has arrived, so
+    # "fg-42" appearing first would mean the notice waited for it.
+    g2, g3 = gate("g2"), gate("g3")
+    b.send(f"cat {g2} & echo fg-start; cat {g3}; echo fg-$((6*7))\r")
+    b.read_until(b"fg-start")
+    release(g2)
+    shown = b.read_until(rb"\[1\]\+ {2}Done {20}cat ", timeout=TIMEOUT, regex=True)
     check("set -b reports a finished job while a foreground command runs",
-          shown and b"fg-42" not in b.buf and time.time() - started < 1.8, repr(b.buf[-300:]))
+          shown and b"fg-42" not in b.buf, repr(b.buf[-300:]))
+    release(g3)
     b.read_until(b"fg-42")
     b.read_until(prompt_mark)
     b.send("set +b\r")
     b.read_until(prompt_mark)
     b.clear()
-    b.send("sleep 0.2 &\r")
+    g4 = gate("g4")
+    b.send(f"cat {g4} &\r")
     b.read_until(prompt_mark)
-    b.drain(1.0)
-    check("set +b waits for the next prompt again", b"Done" not in b.buf, repr(b.buf[-300:]))
+    pid = int(re.search(rb"\[1\] (\d+)", b.buf).group(1))
+    release(g4)
+    ended = wait_zombie(pid)
+    b.drain(0.5)
+    check("set +b waits for the next prompt again", ended and b"Done" not in b.buf, repr(b.buf[-300:]))
     b.send("\r")
     check("set +b reports the job at the next prompt", b.read_until(rb"\[1\]\+ {2}Done", regex=True))
     b.drain(0.5)
@@ -903,15 +947,25 @@ def main():
     b.send("set -b; n=0; trap 'n=$((n+1))' CHLD\r")
     b.read_until(prompt_mark)
     b.clear()
-    b.send("sleep 0.2 & sleep 0.3 &\r")
-    b.read_until(rb"\[2\]\+ {2}Done", timeout=3, regex=True)
+    g5, g6 = gate("g5"), gate("g6")
+    b.send(f"cat {g5} & cat {g6} &\r")
+    b.read_until(prompt_mark)
+    release(g5)
+    b.read_until(rb"\[1\]- {2}Done", timeout=TIMEOUT, regex=True)
+    release(g6)
+    b.read_until(rb"\[2\]\+ {2}Done", timeout=TIMEOUT, regex=True)
     b.drain(0.5)
     b.clear()
     b.send("echo n=$n\r")
     check("a CHLD trap still runs once per child with set -b", b.read_until(b"n=2"), repr(b.buf[-200:]))
     b.read_until(prompt_mark)
     b.clear()
-    b.send("sleep 0.2 & sleep 0.5; echo m=$n\r")
+    g7, g8 = gate("g7"), gate("g8")
+    b.send(f"cat {g7} & echo fg2-start; cat {g8}; echo m=$n\r")
+    b.read_until(b"fg2-start")
+    release(g7)
+    b.read_until(rb"Done {20}cat ", timeout=TIMEOUT, regex=True)
+    release(g8)
     check("a CHLD trap counts a job reported during a foreground wait", b.read_until(b"m=4"), repr(b.buf[-200:]))
     b.close()
 
