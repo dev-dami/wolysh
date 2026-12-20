@@ -8,3 +8,4 @@ wsh-small
 .DS_Store
 .zig-cache-*/
 zig-cache-*
+__pycache__/
