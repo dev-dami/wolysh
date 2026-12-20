@@ -78,6 +78,12 @@ fn childExecute(ctx_ptr: *anyopaque) noreturn {
 }
 
 pub fn runChain(sh: *Shell, chain: ast.Pipeline, runtime: Runtime) u8 {
+    // `a && b &` runs the whole list in the background, as Bash does, and
+    // a backgrounded list is never exec'd in place.
+    if (chain.links.len != 0 and chain.links[chain.links.len - 1].pipeline.background) {
+        sh.exec_candidate = false;
+        return startBackgroundChain(sh, chain, runtime);
+    }
     // Of an `&&`/`||` list that ends `-c`, Bash execs only the last command.
     const exec_last = sh.exec_candidate;
     if (chain.links.len != 0) sh.exec_candidate = false;
@@ -108,9 +114,29 @@ fn runLink(sh: *Shell, link: ast.Pipeline, more_follow: bool, runtime: Runtime) 
         sh.condition_depth -= 1;
     };
     const start = if (link.time != .none) timing.Snapshot.take() else null;
-    const status = runPipeline(sh, link.commands, link.background, runtime);
+    const status = runPipeline(sh, link, runtime);
     if (start) |snapshot| timing.report(sh, snapshot, link.time == .posix);
     return if (link.negate) invert(status) else status;
+}
+
+/// `a && b || c &`: the whole list runs in one forked subshell that is the
+/// job, and the job's text is the list.
+fn startBackgroundChain(sh: *Shell, chain: ast.Pipeline, runtime: Runtime) u8 {
+    const arena = sh.scratch();
+    const links = arena.dupe(ast.ChainLink, chain.links) catch return runtime.expression_error(sh, error.OutOfMemory);
+    links[links.len - 1].pipeline.background = false;
+    var whole = chain;
+    whole.links = links;
+    const stmts = arena.alloc(ast.Stmt, 1) catch return runtime.expression_error(sh, error.OutOfMemory);
+    stmts[0] = .{ .pipeline = whole };
+    const text = cmdtext.chainText(arena, whole) catch "pipeline";
+    const none: ast.Command = .{ .words = &.{}, .redirects = &.{} };
+    const scope = assign.enter(sh, arena, none) catch |err| return runtime.expression_error(sh, err);
+    defer scope.restore();
+    const stage = subshell.makeStage(sh, arena, stmts, &.{}, scope, runtime.run_statements) catch |err| {
+        return runtime.expression_error(sh, err);
+    };
+    return startBackground(sh, arena, &.{stage}, text, runtime.expression_error);
 }
 
 /// A simple command, `(( ))` or `[[ ]]`: what the DEBUG trap runs before.
@@ -146,11 +172,14 @@ const Outcome = struct {
     /// The command ran as a `{ ...; }` group, loop, `if` or `case` in this
     /// shell (an alias with operators does too).
     grouped: bool = false,
+    /// The pipeline's `!` and `time`, for the text of a job it becomes.
+    header: cmdtext.Header = .{},
 };
 
-fn runPipeline(sh: *Shell, commands: []const ast.Command, background: bool, runtime: Runtime) u8 {
-    var outcome: Outcome = .{};
-    const status = runStages(sh, commands, background, runtime, &outcome);
+fn runPipeline(sh: *Shell, link: ast.Pipeline, runtime: Runtime) u8 {
+    const background = link.background;
+    var outcome: Outcome = .{ .header = .{ .negate = link.negate, .time = link.time } };
+    const status = runStages(sh, link.commands, background, runtime, &outcome);
     // A group's or loop's own status is not a command failure: the commands
     // inside it were checked as they ran.
     if (background or outcome.grouped) return status;
@@ -244,7 +273,7 @@ fn runStages(
 
     const mark = command.suppressAliases(alias_names.items) catch return aliasTooDeep(sh);
     defer command.restoreAliases(mark);
-    const text = pipelineText(arena, commands) catch "pipeline";
+    const text = pipelineText(arena, commands, outcome.header) catch "pipeline";
     if (lastpipe) {
         tail_owned = false;
         return runLastInShell(sh, arena, stages.items, commands[commands.len - 1], text, tail_pipe, &opened, runtime, outcome);
@@ -532,14 +561,14 @@ fn runSingle(
         const stage = subshell.makeStage(sh, arena, statements, prepared.redirects, scope, runtime.run_statements) catch |err| {
             return runtime.expression_error(sh, err);
         };
-        const text = pipelineText(arena, &.{cmd}) catch "subshell";
+        const text = pipelineText(arena, &.{cmd}, outcome.header) catch "subshell";
         if (background) return startBackground(sh, arena, &.{stage}, text, runtime.expression_error);
         return runForeground(sh, arena, &.{stage}, text, runtime.expression_error);
     }
 
     const call_argv = argv.toOwnedSlice(arena) catch return 1;
     const name = call_argv[0];
-    const text = pipelineText(arena, &.{cmd}) catch name;
+    const text = pipelineText(arena, &.{cmd}, outcome.header) catch name;
     strict.traceCommand(sh, call_argv);
     // `name &` runs in a forked child, which sources the file itself (see
     // makeStage), so the file cannot change this shell.

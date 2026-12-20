@@ -519,9 +519,42 @@ class JobTableTests(unittest.TestCase):
             "while true; do if true; then sleep 1; fi; done",
             "( for i in a; do while true; do sleep 1; done; done )",
             "f() { sleep 1; }; f | cat",
+            "! ( sleep 1 )",
+            "! { sleep 1; }",
+            "! sleep 1 | cat",
+            "( sleep 1 ) && ( sleep 2 )",
+            "[[ -n x ]] && sleep 1",
+            "sleep 1 && sleep 2 || sleep 3 | cat",
+            "! sleep 1 && ! sleep 2",
+            "sleep 1 &>/dev/null",
+            "sleep 1 &>>/dev/null",
+            "sleep 1 >&/dev/null",
+            "sleep 1 <&-",
+            "{ f() { sleep 1; sleep 2 & sleep 3 | cat; }; sleep 3; }",
+            "( function g { sleep 1; }; sleep 2 )",
+            "{ f() ( sleep 1 ) >/dev/null; sleep 3; }",
+            "{ f() { g() { sleep 1; }; sleep 2; }; sleep 3; }",
+            "sleep 1 <<E @\nx\nE\n",
+            "sleep 1 <<-E @\n\tx\nE\n",
+            "sleep 1 <<'E' @\n$x\nE\n",
+            "sleep 1 <<E >/dev/null @\nx\nE\n",
+            "sleep 1 <<A <<B @\na\nA\nb\nB\n",
+            "{ sleep 1 <<E\nx\nE\nsleep 2; }",
+            "{ if true; then sleep 1 <<E\nx\nE\nfi; }",
+            "{ [[  -n x  ]]; sleep 1; }",
+            "{ [[ -n x &&\n   -z \"a   b\" ]]; sleep 1; }",
+            "{ [[ x =~ (a|  b) ]]; sleep 1; }",
+            "{ ((i=1+2)); sleep 1; }",
+            "{ (( i = 1 +   2 )); sleep 1; }",
         ]
         for form in forms:
-            self.check(form + " & sleep 0.1; jobs; kill %1")
+            # `@` marks where `&` goes when the form continues on later lines.
+            if "@" in form:
+                head, _, body = form.partition("\n")
+                self.check(head.replace("@", "&") + "\n" + body + "sleep 0.1; jobs; kill %1")
+            else:
+                self.check(form + " & sleep 0.1; jobs; kill %1")
+
     def test_a_job_killed_by_a_signal_is_reported_as_bash_reports_it(self):
         for sig in ("-9", "-1", "-15", "-SEGV"):
             start = f"sleep 5 & kill {sig} $!; sleep 0.1; "

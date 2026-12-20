@@ -1393,9 +1393,10 @@ pub const Parser = struct {
                     try redirects.append(self.arena, .{
                         .kind = if (append) .out_append else .out,
                         .target = self.tok.text,
+                        .both = true,
                     });
                     // `&>file` is exactly `>file 2>&1`.
-                    try redirects.append(self.arena, .{ .kind = .err_dup, .target = "1" });
+                    try redirects.append(self.arena, .{ .kind = .err_dup, .target = "1", .implied = true });
                     self.advance();
                     last_word = null;
                 },
