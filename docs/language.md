@@ -196,7 +196,8 @@ Highlighting follows fish. A command word is green when it resolves, cyan
 for builtins, functions and aliases, and red when it does not. An argument that
 names an existing file or directory (after `~` expansion, relative to the
 current directory) is underlined; words with glob characters, `$` or quotes
-are skipped, and a render makes at most 16 such checks. An unterminated quote
+are skipped, and a frame makes at most 16 such checks, however many lines it
+has. An unterminated quote
 and an unmatched `)` or `}` show in the error colour.
 
 The colours come from config variables: `color_command`, `color_error`,
@@ -235,7 +236,10 @@ While a word under the cursor has an unquoted `*`, `?` or `[...]` and is an
 argument, a dim hint after the line shows how many paths it matches
 (`→ 12 files`, `→ no match`, `→ 1000+ files`). It is worked out once per word,
 stops counting at 1000, and is skipped for `**` patterns and for directories on
-network file systems. A history suggestion takes the place of the hint, and Tab
+network file systems. The walk is also capped in the entries it reads and the
+directories it opens, so a huge directory cannot stall the editor; when the cap
+is hit with matches already found, the hint reads `→ many`, and with none found
+it says nothing. A history suggestion takes the place of the hint, and Tab
 completes the word as before.
 
 Enter on an unfinished command (an open quote, `if` or `{`, a trailing `|`,
@@ -264,8 +268,11 @@ variables, options and subcommands read earlier):
 | --- | --- | --- |
 | High | One candidate, or one dominates: your history already completes it, or every candidate shares four or more characters beyond what you typed | Only the dim inline suggestion (`git ch` shows `eckout main`), no list |
 | Medium | Up to twice `autocomplete_rows` candidates (default 4, so 8) | A compact list, best first, in at most `autocomplete_rows` rows |
-| Low | More candidates than that, or a one-character word | Nothing until Tab, which opens the full menu |
+| Low | More candidates than that, or a one-character word | Nothing until Tab, which opens the full menu, and no inline completion either; a history suggestion still shows inline |
 | None | No candidates | Nothing, and no "no matches" message |
+
+Each edit works out one prediction (the history suggestion, the candidates and
+the tier), and the inline suggestion and the list both read it.
 
 The list does not flicker. Once it shows for a word it stays until the count
 passes three times `autocomplete_rows` or you move to another word.
@@ -370,14 +377,17 @@ anything: they only say what you could type.
 | Exit 127, with no inline correction | `did you mean <command>?` |
 | Exit 126, or a command word naming a file without an executable bit | `./x is not executable — chmod +x ./x` |
 | A failed `cd` or `pushd` | `no directory srcc — did you mean src?`, the closest existing sibling directory |
-| A failure while a port in the arguments or in `$PORT` is listening | `port 3000 is used by node (pid 2841) — ports 3000 for details` |
+| A failure on a line that names a port, while that port is listening | `port 3000 is used by node (pid 2841) — ports 3000 for details`; a port with two owners names both (`node (pid 2841), nginx (pid 77)`), and more are left to `ports` |
 | `git ...` with exit 128 where the directory has no `.git` above it | `not a git repository — git init starts one` |
 
 The rows are in the order the rules are considered, and nothing is printed
 when none applies. A name the shell already corrected inline is not repeated, and
 the package lookup only runs when there is nothing to suggest. The port rule
 reads the arguments themselves (`PORT=3000`, `-p 3000`, `--port 3000`,
-`--port=3000` and `:3000` anywhere) and the shell's `$PORT`; `ports` shows
+`--port=3000` and `:3000` anywhere). A port is only reported when the failed
+line names it: an exported `PORT` with no mention on the line is not evidence.
+The not-installed lookup asks the `command-not-found` handler for at most
+300 ms, so a stalled handler cannot hold up the next prompt. `ports` shows
 the full table. `let recovery_hints = false` turns hints off.
 
 `ports [PORT...]` lists the TCP sockets in LISTEN state, from `/proc`, as
@@ -402,9 +412,11 @@ configuration can override either alias.
 `abbr -a NAME EXPANSION...` (or `abbr NAME EXPANSION...`) defines a
 fish-style abbreviation. Unlike an alias, the editor replaces it as you type:
 Space or Enter after `NAME` in command position (the first word of a line, or
-the first after `|`, `&&`, `||` or `;`) swaps in the expansion, so you see the
+the first after `|`, `&&`, `||` or `;`, and still the command after leading
+redirections such as `2>/dev/null gs`) swaps in the expansion, so you see the
 full text before it runs and history records it. Quoted or escaped words never
-expand. Space puts the cursor after the expansion and a space; undo
+expand, and neither does the word after a redirection operator (`> gs` names a
+file). Space puts the cursor after the expansion and a space; undo
 (Ctrl-_) brings back the abbreviation as you typed it. `abbr`, `abbr -l` and
 `abbr --show` list definitions as re-runnable `abbr -a` lines, `abbr -e NAME`
 erases one, and `abbr -q NAME` exits 0 if it exists. The highlighter shows an
@@ -425,7 +437,7 @@ The shell reads the project around the current directory once and remembers
 it, so completion can offer what that project actually contains:
 
 ```text
-zig build <Tab>                 the steps `zig build -l` lists, described
+zig build <Tab>                 the steps `build.zig` declares, described
 docker compose up <Tab>         the services of the compose file
 docker-compose logs <Tab>       the same, for the hyphenated command
 cargo run -p <Tab>              the `[workspace] members` of Cargo.toml
@@ -437,8 +449,13 @@ marker — `package.json`, `Cargo.toml`, `build.zig`, `compose.yaml` (or
 `compose.yml`, `docker-compose.yml`), `Makefile`, `pyproject.toml`,
 `requirements.txt`, `.venv`, `venv` or `.git` — and stays cached until a
 marker's mtime changes. `zig build -l` is the one answer that costs a
-process, so it runs on the first completion that needs it and never on the
-prompt path. A Node project's `package.json` scripts, a Makefile's targets
+process and would run the project's code, so completion does not run it:
+the steps are read from `build.zig` as text, picking out its
+`b.step("name", "description")` calls, and cached until the file changes.
+Steps a build script adds by other means do not show. `let workspace_exec =
+true` lets completion run `zig build -l` instead, on the first completion
+that needs it and never on the prompt path; leave it off for projects you do
+not trust. A Node project's `package.json` scripts, a Makefile's targets
 and a compose file's services come from reading the file, not from running
 it.
 
@@ -464,7 +481,10 @@ Python virtualenvs work as they do in a shell that has run
 `source .venv/bin/activate`, without running it: an interactive shell that
 sets `let python_venv = true` puts the nearest `.venv/bin` or `venv/bin` at
 or above the current directory first on `PATH`, sets `VIRTUAL_ENV`, and puts
-back what was there before when you leave. It is off by default, and scripts
+back what was there before when you leave. Only what the shell added is
+undone: a `.venv/bin` that was already on `PATH`, or an inherited
+`VIRTUAL_ENV`, stays, and turning `python_venv` off inside the project undoes
+the activation too. It is off by default, and scripts
 resolve commands as Bash does, so a script never sees it.
 
 ## Node projects and tools written for Bash

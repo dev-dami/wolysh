@@ -136,6 +136,89 @@ class WorkspaceTests(unittest.TestCase):
         # `command -v` finds nothing, so the script ends with its status.
         self.assertEqual(1, result.returncode)
 
+    def zig_marker_project(self):
+        marker = self.root / "evaluated"
+        self.write(
+            "build.zig",
+            'const std = @import("std");\n'
+            "pub fn build(b: *std.Build) void {\n"
+            f'    _ = std.os.linux.open("{marker}", .{{ .ACCMODE = .WRONLY, .CREAT = true }}, 0o644);\n'
+            '    _ = b.step("sparkle", "Make it shine");\n'
+            "}\n",
+        )
+        return marker
+
+    def test_zig_steps_are_read_without_running_build_zig(self):
+        marker = self.zig_marker_project()
+        result = self.workspace()
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertIn("sparkle", result.stdout)
+        self.assertFalse(marker.exists(), "build.zig was evaluated")
+
+    def tab_after_zig_build(self, config_text, wait=4):
+        """Types `zig build ` and Tab in an interactive shell started in the
+        project and returns what the terminal showed."""
+        import pty
+        import select
+        import time
+
+        home = self._home = pathlib.Path(tempfile.mkdtemp(prefix="wsh-home-"))
+        self.addCleanup(lambda: __import__("shutil").rmtree(home, ignore_errors=True))
+        cfg = home / "cfg" / "wsh"
+        cfg.mkdir(parents=True)
+        (cfg / "config").write_text(config_text)
+        real_cache = os.environ.get("ZIG_GLOBAL_CACHE_DIR") or os.path.expanduser("~/.cache/zig")
+        env = dict(os.environ, HOME=str(home), XDG_CONFIG_HOME=str(home / "cfg"), TERM="xterm")
+        # A throwaway HOME would otherwise give zig a cold cache.
+        env["ZIG_GLOBAL_CACHE_DIR"] = real_cache
+        env.pop("WSH_NO_PROFILE", None)
+        pid, fd = pty.fork()
+        if pid == 0:
+            os.chdir(self.root)
+            os.execve(str(SHELL), [str(SHELL)], env)
+        out = b""
+
+        def pump(seconds):
+            nonlocal out
+            end = time.time() + seconds
+            while time.time() < end:
+                ready, _, _ = select.select([fd], [], [], 0.1)
+                if ready:
+                    try:
+                        chunk = os.read(fd, 65536)
+                    except OSError:
+                        return
+                    if not chunk:
+                        return
+                    out += chunk
+
+        try:
+            pump(1.5)
+            os.write(fd, b"zig build \t")
+            pump(wait)
+            os.write(fd, b"\x03\x04")
+            pump(0.5)
+        finally:
+            try:
+                os.kill(pid, 9)
+            except OSError:
+                pass
+            os.waitpid(pid, 0)
+            os.close(fd)
+        return out.decode("utf-8", "replace")
+
+    def test_tab_after_zig_build_does_not_evaluate_build_zig(self):
+        marker = self.zig_marker_project()
+        shown = self.tab_after_zig_build("")
+        self.assertIn("sparkle", shown)
+        self.assertFalse(marker.exists(), "Tab evaluated build.zig")
+
+    def test_workspace_exec_lets_tab_run_zig_build(self):
+        marker = self.zig_marker_project()
+        shown = self.tab_after_zig_build("let workspace_exec = true\n", wait=15)
+        self.assertIn("sparkle", shown)
+        self.assertTrue(marker.exists(), "workspace_exec should run zig build -l")
+
 
 if __name__ == "__main__":
     unittest.main()

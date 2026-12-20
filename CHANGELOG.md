@@ -90,8 +90,38 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
   `$XDG_DATA_HOME/wsh/history.feedback`, an append-only sidecar compacted when
   the shell starts.
 
+### Fixed
+
+- Abbreviations no longer expand a word that follows a redirection operator
+  (`> gs` names a file), and a command after leading redirections
+  (`2>/dev/null gs`) is still in command position.
+- A port-conflict hint needs the failed line to name the port; an exported
+  `PORT` with a listener is no longer taken as evidence. A port with several
+  listeners names up to two owners instead of one arbitrary one.
+- The command-not-found helper is given 300 ms, so a stalled handler cannot
+  block the next prompt.
+- Python virtualenv activation undoes only what it added: an inherited
+  `.venv/bin` on `PATH` stays, and turning `python_venv` off inside a project
+  undoes the activation.
+- The editor keeps the colour that was active when it redraws part of a
+  changed line.
+- The glob preview is bounded in the entries it reads and the directories it
+  opens, and skips network file systems at every level; a cut-off walk shows
+  `→ many`.
+- The 16-check path-highlight budget is spent once per frame, not once per
+  line of a multi-line command.
+- Completion no longer runs project code: `zig build` steps are read from
+  `build.zig` as text. `let workspace_exec = true` (new, default `false`)
+  restores running `zig build -l`.
+- Low confidence shows no inline completion extension, and one edit ranks
+  history and builds candidates once, for both the inline suggestion and the
+  list.
+
 ### Changed
 
+- `zig build <Tab>` and `workspace` list steps from the `b.step(...)` calls in
+  `build.zig` instead of the output of `zig build -l`; steps declared by other
+  means appear only with `workspace_exec`.
 - History suggestions are ranked by frecency and context instead of a fixed
   order of tiers. Among prefix matches wsh scores recency (halving every week),
   frequency, the current directory, the same project, the command entered just

@@ -23,6 +23,22 @@ pub const MatchOptions = struct {
     extglob: bool = true,
 };
 
+/// A traversal bound for callers that must stay cheap (the line editor's
+/// preview): entries read, directories opened, and directories to skip.
+/// Counters are filled in as the walk runs, so tests can read them.
+pub const Budget = struct {
+    max_entries: usize,
+    max_dirs: usize,
+    /// Called with each directory before it is listed; true skips it (a
+    /// network file system, where a listing can block).
+    skip_dir: ?*const fn (dir: [:0]const u8) bool = null,
+    entries: usize = 0,
+    dirs: usize = 0,
+    /// The walk stopped early or skipped a directory, so the matches found
+    /// are a lower bound.
+    truncated: bool = false,
+};
+
 /// Filename-generation switches, mirroring the `shopt` glob options.
 pub const Options = struct {
     dotglob: bool = false,
@@ -32,6 +48,8 @@ pub const Options = struct {
     /// Stop collecting once this many matches are found; 0 means no limit.
     /// The line editor's preview uses it to count without listing a tree.
     limit: usize = 0,
+    /// Bounds the walk itself, not just the matches (see `Budget`).
+    budget: ?*Budget = null,
 
     fn matching(self: Options) MatchOptions {
         return .{ .nocase = self.nocase, .extglob = self.extglob };
@@ -379,9 +397,27 @@ fn emit(ctx: *Ctx, full: []const u8, kind: fs.Kind) WalkError!void {
     try ctx.out.append(ctx.arena, try std.fmt.allocPrint(ctx.arena, "{s}/", .{full}));
 }
 
+/// Charges one directory against the budget; false when it may not be read.
+fn enterDir(ctx: *Ctx, base: []const u8) WalkError!bool {
+    const b = ctx.opts.budget orelse return true;
+    if (b.dirs >= b.max_dirs or b.entries >= b.max_entries) {
+        b.truncated = true;
+        return false;
+    }
+    b.dirs += 1;
+    if (b.skip_dir) |skip| {
+        if (skip(try ctx.arena.dupeZ(u8, if (base.len == 0) "." else base))) {
+            b.truncated = true;
+            return false;
+        }
+    }
+    return true;
+}
+
 fn walk(ctx: *Ctx, base: []const u8, segs: []const []const u8, si: usize) WalkError!void {
     const seg = segs[si];
     const last = si + 1 == segs.len;
+    if (ctx.opts.budget != null and !try enterDir(ctx, base)) return;
 
     if (ctx.opts.globstar and std.mem.eql(u8, seg, "**")) return walkGlobstar(ctx, base, segs, si);
 
@@ -394,6 +430,31 @@ fn walk(ctx: *Ctx, base: []const u8, segs: []const []const u8, si: usize) WalkEr
             if (fs.exists(z)) try emit(ctx, full, .unknown);
         } else if (fs.isDir(z)) {
             try walk(ctx, full, segs, si + 1);
+        }
+        return;
+    }
+
+    if (ctx.opts.budget) |b| {
+        // Bounded walk: entries are matched as they are read, so a huge
+        // directory is neither copied nor read past the budget.
+        const dir_z = try ctx.arena.dupeZ(u8, if (base.len == 0) "." else base);
+        var dir = fs.openDir(dir_z) orelse return;
+        defer dir.close();
+        while (dir.next()) |entry| {
+            if (ctx.full()) return;
+            if (b.entries >= b.max_entries) {
+                b.truncated = true;
+                return;
+            }
+            b.entries += 1;
+            if (!hiddenAllowed(ctx, seg, entry.name)) continue;
+            if (!matchFrom(seg, 0, entry.name, 0, ctx.opts.matching())) continue;
+            const full = try joinPath(ctx.arena, base, entry.name);
+            if (last) {
+                try emit(ctx, full, entry.kind);
+            } else if (try isDirFollow(ctx.arena, full, entry.kind)) {
+                try walk(ctx, full, segs, si + 1);
+            }
         }
         return;
     }

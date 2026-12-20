@@ -37,8 +37,6 @@ pub const Context = struct {
     /// Listening sockets, as `ports` reads them. Empty when the line names no
     /// port, which is also when the REPL skips reading `/proc`.
     listening: []const ports.Listener = &.{},
-    /// `$PORT`, which server frameworks read instead of a flag.
-    port_env: []const u8 = "",
     /// The name the executor's own correction already suggested, so a hint
     /// never repeats it.
     corrected: []const u8 = "",
@@ -57,13 +55,11 @@ pub fn report(sh: *Shell, fd: sys.fd_t, line: []const u8, status: u8) void {
 
     // The socket table is read only when the line could name a port at all.
     const named = portCandidates(arena, line) catch &.{};
-    const port_env = sh.getEnv("PORT") orelse "";
     const behaviour = Context{
         .line = line,
         .status = status,
         .cwd = sh.cwd,
-        .listening = if (named.len == 0 and port_env.len == 0) &.{} else ports.listeners(arena) catch &.{},
-        .port_env = port_env,
+        .listening = if (named.len == 0) &.{} else ports.listeners(arena) catch &.{},
         .corrected = corrected,
     };
     const hints = collect(sh, arena, behaviour) catch return;
@@ -152,36 +148,51 @@ fn directoryHint(arena: std.mem.Allocator, ctx: Context) !?Hint {
     return try std.fmt.allocPrint(arena, "no directory {s} — did you mean {s}{s}?", .{ operand, operand[0 .. operand.len - base.len], match });
 }
 
-/// The command failed while a port it named is held by a listening socket.
+/// The command failed while a port its own line named is held by a listening
+/// socket. Only ports written in the command's argv or in an inline `PORT=`
+/// assignment count: an exported `PORT` the command may never have read is not
+/// evidence, so it is not consulted.
 fn portHint(arena: std.mem.Allocator, ctx: Context) !?Hint {
     if (ctx.status == 0) return null;
     const named = try portCandidates(arena, ctx.line);
-    var index: usize = 0;
-    while (index < named.len) : (index += 1) {
-        if (holder(ctx.listening, named[index])) |listener| {
-            return try heldPortText(arena, named[index], listener);
-        }
-    }
-    // `PORT=3000` in the environment reaches the command without being on the
-    // line, which is how most servers pick their port.
-    if (std.fmt.parseInt(u16, ctx.port_env, 10) catch null) |port| {
-        if (holder(ctx.listening, port)) |listener| return try heldPortText(arena, port, listener);
+    for (named) |port| {
+        if (try heldPortText(arena, ctx.listening, port)) |text| return text;
     }
     return null;
 }
 
-fn holder(listening: []const ports.Listener, port: u16) ?ports.Listener {
+/// How many owners of one port a hint names before it says "and N more".
+const max_owners = 2;
+
+/// The hint for `port`, or null when nothing listens on it. Every owner is
+/// listed (up to `max_owners`, with the address each is bound to), because
+/// picking one of several would blame a process without evidence.
+fn heldPortText(arena: std.mem.Allocator, listening: []const ports.Listener, port: u16) !?Hint {
+    var owners: std.ArrayList(u8) = .empty;
+    var count: usize = 0;
+    var single: ?ports.Listener = null;
     for (listening) |listener| {
-        if (listener.port == port) return listener;
+        if (listener.port != port) continue;
+        count += 1;
+        if (count == 1) single = listener;
+        if (count > max_owners) continue;
+        if (count > 1) try owners.appendSlice(arena, " and ");
+        if (listener.pid != 0 and listener.comm.len != 0) {
+            try owners.print(arena, "{s} (pid {d})", .{ listener.comm, listener.pid });
+        } else {
+            try owners.appendSlice(arena, "an unknown process");
+        }
+        if (listener.addr.len != 0) try owners.print(arena, " on {s}", .{listener.addr});
     }
-    return null;
-}
-
-fn heldPortText(arena: std.mem.Allocator, port: u16, listener: ports.Listener) !Hint {
-    if (listener.pid != 0 and listener.comm.len != 0) {
-        return std.fmt.allocPrint(arena, "port {d} is used by {s} (pid {d}) — ports {d} for details", .{ port, listener.comm, listener.pid, port });
+    const first = single orelse return null;
+    if (count == 1) {
+        if (first.pid != 0 and first.comm.len != 0) {
+            return try std.fmt.allocPrint(arena, "port {d} is used by {s} (pid {d}) — ports {d} for details", .{ port, first.comm, first.pid, port });
+        }
+        return try std.fmt.allocPrint(arena, "port {d} is already in use — ports {d} for details", .{ port, port });
     }
-    return std.fmt.allocPrint(arena, "port {d} is already in use — ports {d} for details", .{ port, port });
+    if (count > max_owners) try owners.print(arena, " and {d} more", .{count - max_owners});
+    return try std.fmt.allocPrint(arena, "port {d} is used by {s} — ports {d} for details", .{ port, owners.items, port });
 }
 
 /// `git` in a directory that has no repository above it, where git itself
@@ -416,13 +427,25 @@ fn packageForName(arena: std.mem.Allocator, sh: *Shell, name: []const u8) ?[]con
         if (fs.isExecutable(path)) break path;
     } else return null;
 
-    const output = runHandler(arena, sh, handler, name) orelse return null;
+    const output = runHandler(arena, sh, handler, name, handler_timeout_ms) orelse return null;
     return packageFrom(output);
 }
 
+/// The longest the handler may run, in milliseconds. Past it the child is
+/// killed and the hint is skipped, so a stalled package index cannot hold up
+/// the next prompt.
+const handler_timeout_ms: u32 = 300;
+
+fn monotonicMs() u64 {
+    var ts: linux.timespec = undefined;
+    if (linux.errno(linux.clock_gettime(.MONOTONIC, &ts)) != .SUCCESS) return 0;
+    return @as(u64, @intCast(ts.sec)) * 1000 + @as(u64, @intCast(ts.nsec)) / 1_000_000;
+}
+
 /// Runs the handler with `name` on its argument list, collecting its standard
-/// output. Bound so a slow index cannot hold up the prompt for long.
-fn runHandler(arena: std.mem.Allocator, sh: *Shell, handler: []const u8, name: []const u8) ?[]const u8 {
+/// output. The wait is bounded by `timeout_ms`: it polls the pipe, and on
+/// expiry kills the child, reaps it and returns null.
+fn runHandler(arena: std.mem.Allocator, sh: *Shell, handler: []const u8, name: []const u8, timeout_ms: u32) ?[]const u8 {
     const null_fd = sys.openRead("/dev/null") orelse return null;
     defer sys.closeFd(null_fd);
     var fds: [2]i32 = .{ -1, -1 };
@@ -448,14 +471,34 @@ fn runHandler(arena: std.mem.Allocator, sh: *Shell, handler: []const u8, name: [
     sys.closeFd(fds[1]);
 
     const max_output = 4096;
+    const deadline = monotonicMs() + timeout_ms;
     var out: std.ArrayList(u8) = .empty;
     var buf: [1024]u8 = undefined;
-    while (sys.readSome(fds[0], &buf)) |n| {
+    var timed_out = false;
+    while (true) {
+        const now = monotonicMs();
+        if (now >= deadline) {
+            timed_out = true;
+            break;
+        }
+        var poll_fds = [_]linux.pollfd{.{ .fd = fds[0], .events = linux.POLL.IN, .revents = 0 }};
+        const ready = linux.poll(&poll_fds, 1, @intCast(deadline - now));
+        if (linux.errno(ready) == .INTR) continue;
+        if (linux.errno(ready) != .SUCCESS) break;
+        if (ready == 0) {
+            timed_out = true;
+            break;
+        }
+        const n = sys.readSome(fds[0], &buf) orelse break;
         if (n == 0 or out.items.len + n > max_output) break;
         out.appendSlice(arena, buf[0..n]) catch break;
     }
     sys.closeFd(fds[0]);
+    // A handler that stalled, or that wrote too much and kept running, would
+    // block the wait below.
+    if (timed_out or out.items.len >= max_output) _ = linux.kill(launched.pids[0], .KILL);
     _ = proc.waitPid(launched.pids[0], 0);
+    if (timed_out) return null;
     return out.items;
 }
 
@@ -610,31 +653,57 @@ test "a busy port names the process holding it" {
     try testing.expectEqualStrings("port 3000 is used by node (pid 2841) — ports 3000 for details", hints[0]);
 }
 
-test "a port from the environment counts, and an unknown holder still says so" {
+test "an exported PORT the line never names is not evidence" {
     var fixture = try Fixture.init();
     defer fixture.deinit();
-    const listening = [_]ports.Listener{
-        .{ .port = 3000, .pid = 0, .comm = "" },
-        .{ .port = 5173, .pid = 42, .comm = "vite" },
-    };
+    const listening = [_]ports.Listener{.{ .port = 3000, .pid = 42, .comm = "vite" }};
 
-    const unnamed = try fixture.collect(.{
+    // `PORT=3000` may be exported in the shell, but `false` never read it.
+    const inherited = try fixture.collect(.{
         .line = "npm start",
         .status = 1,
         .cwd = fixture.root,
         .listening = &listening,
-        .port_env = "3000",
+    });
+    try testing.expectEqual(@as(usize, 0), inherited.len);
+
+    // An inline assignment on the line is the command's own evidence.
+    const inline_port = try fixture.collect(.{
+        .line = "PORT=3000 npm start",
+        .status = 1,
+        .cwd = fixture.root,
+        .listening = &listening,
+    });
+    try testing.expectEqualStrings("port 3000 is used by vite (pid 42) — ports 3000 for details", inline_port[0]);
+
+    // An unknown holder still says the port is in use.
+    const unknown = [_]ports.Listener{.{ .port = 3000 }};
+    const unnamed = try fixture.collect(.{
+        .line = "PORT=3000 npm start",
+        .status = 1,
+        .cwd = fixture.root,
+        .listening = &unknown,
     });
     try testing.expectEqualStrings("port 3000 is already in use — ports 3000 for details", unnamed[0]);
+}
 
-    const named = try fixture.collect(.{
-        .line = "npm start",
-        .status = 1,
-        .cwd = fixture.root,
-        .listening = &listening,
-        .port_env = "5173",
-    });
-    try testing.expectEqualStrings("port 5173 is used by vite (pid 42) — ports 5173 for details", named[0]);
+test "several listeners on one port are all named, up to two" {
+    var fixture = try Fixture.init();
+    defer fixture.deinit();
+    const two = [_]ports.Listener{
+        .{ .port = 3000, .pid = 1, .comm = "node", .addr = "127.0.0.1" },
+        .{ .port = 3000, .pid = 2, .comm = "python3", .addr = "::1" },
+    };
+    const hints = try fixture.collect(.{ .line = "serve --port 3000", .status = 1, .cwd = fixture.root, .listening = &two });
+    try testing.expectEqualStrings("port 3000 is used by node (pid 1) on 127.0.0.1 and python3 (pid 2) on ::1 — ports 3000 for details", hints[0]);
+
+    const three = [_]ports.Listener{
+        two[0],
+        two[1],
+        .{ .port = 3000, .pid = 3, .comm = "nginx", .addr = "*" },
+    };
+    const many = try fixture.collect(.{ .line = "serve --port 3000", .status = 1, .cwd = fixture.root, .listening = &three });
+    try testing.expectEqualStrings("port 3000 is used by node (pid 1) on 127.0.0.1 and python3 (pid 2) on ::1 and 1 more — ports 3000 for details", many[0]);
 }
 
 test "a free port is never mentioned" {
@@ -665,6 +734,24 @@ test "a name the inline correction covered is not suggested twice" {
 
     const hints = try fixture.collect(.{ .line = "echp hi", .status = 127, .cwd = fixture.root, .corrected = "echp" });
     try testing.expectEqual(@as(usize, 0), hints.len);
+}
+
+test "a handler that stalls is killed after the timeout" {
+    var fixture = try Fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena();
+
+    // `sleep 30` stands in for a command-not-found index that hangs.
+    const started = monotonicMs();
+    const output = runHandler(arena, &fixture.sh, "/bin/sleep", "30", 150);
+    const elapsed = monotonicMs() - started;
+    try testing.expect(output == null);
+    try testing.expect(elapsed >= 100);
+    try testing.expect(elapsed < 5000);
+
+    // A handler that answers in time is still read.
+    const quick = runHandler(arena, &fixture.sh, "/bin/echo", "apt install sl", 2000).?;
+    try testing.expectEqualStrings("apt install sl\n", quick);
 }
 
 test "the package lookup reads the name the handler prints" {

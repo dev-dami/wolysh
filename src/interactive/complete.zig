@@ -442,8 +442,13 @@ pub fn suggest(sh: *Shell, arena: Allocator, line: []const u8) !?[]const u8 {
     if (line.len == 0 or isBlankByte(line[line.len - 1]) or line[line.len - 1] == '\n') return null;
     helpers_allowed = false;
     defer helpers_allowed = true;
-    const result = (try completePass(sh, arena, line, line.len)).result;
-    if (result.items.len == 0) return null;
+    return hintOf((try completePass(sh, arena, line, line.len)).result, line);
+}
+
+/// What the candidates in `result` share beyond the word typed at the end of
+/// `line`, without the trailing space, or null when nothing is unambiguous.
+pub fn hintOf(result: Result, line: []const u8) ?[]const u8 {
+    if (result.items.len == 0 or result.start > line.len) return null;
     const typed = line[result.start..];
     const len = commonPrefix(result.items);
     const first = result.items[0];

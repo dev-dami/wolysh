@@ -60,13 +60,15 @@ fn keywordKind(word: []const u8) ?KeywordKind {
 }
 
 /// Most `stat` calls one render makes for path feedback.
-const max_path_checks = 16;
+pub const max_path_checks = 16;
 
 /// Per-render state: the theme, the stat budget and bracket depth.
 const Ctx = struct {
     sh: *Shell,
     theme: *const theme_mod.Theme,
-    checks_left: u8 = max_path_checks,
+    /// Shared across the lines of one frame, so a long multi-line command
+    /// costs the same 16 `stat` calls as a short one.
+    checks_left: *u8,
 
     fn op(self: *const Ctx) []const u8 {
         return self.theme.operator.orElse(magenta);
@@ -103,9 +105,16 @@ fn writeGap(out: *std.Io.Writer, ctx: *const Ctx, gap: []const u8) !void {
 
 /// Appends `src` with ANSI colours to `out`.
 pub fn render(out: *std.Io.Writer, sh: *Shell, src: []const u8) !void {
+    var budget: u8 = max_path_checks;
+    return renderBudget(out, sh, src, &budget);
+}
+
+/// `render` for one line of a frame: `checks_left` is the frame's remaining
+/// `stat` budget for path feedback, spent across all of its lines.
+pub fn renderBudget(out: *std.Io.Writer, sh: *Shell, src: []const u8, checks_left: *u8) !void {
     if (!colorEnabled(sh)) return out.writeAll(src);
 
-    var ctx: Ctx = .{ .sh = sh, .theme = &sh.config.theme };
+    var ctx: Ctx = .{ .sh = sh, .theme = &sh.config.theme, .checks_left = checks_left };
     var lx = lexer.Lexer.init(src);
     var prev_end: usize = 0;
     var expect_command = true;
@@ -265,7 +274,7 @@ fn isPlainName(word: []const u8) bool {
 /// it. Words with globs, `$`, quotes or escapes are skipped, and each call
 /// spends one of the render's stat checks.
 fn namesExistingPath(ctx: *Ctx, word: []const u8) bool {
-    if (word.len == 0 or ctx.checks_left == 0) return false;
+    if (word.len == 0 or ctx.checks_left.* == 0) return false;
     for (word) |c| {
         switch (c) {
             '*', '?', '[', ']', '$', '\'', '"', '\\', '`', '(', ')', '{', '}', '<', '>' => return false,
@@ -288,7 +297,7 @@ fn namesExistingPath(ctx: *Ctx, word: []const u8) bool {
         n = word.len;
     }
     buf[n] = 0;
-    ctx.checks_left -= 1;
+    ctx.checks_left.* -= 1;
     return @import("../fs.zig").exists(buf[0..n :0]);
 }
 
@@ -480,4 +489,20 @@ test "theme variables override the built-in colours" {
     try std.testing.expect(std.mem.indexOf(u8, out, "\x1b[35mecho" ++ reset) != null);
     try std.testing.expect(std.mem.indexOf(u8, out, "\x1b[36mhi" ++ reset) != null);
     try std.testing.expect(std.mem.indexOf(u8, out, "\x1b[38;2;1;2;3m# note" ++ reset) != null);
+}
+
+test "the path-check budget is shared by the lines of one frame" {
+    var sh = try Shell.initBare(std.testing.allocator);
+    defer sh.deinit();
+    var budget: u8 = 3;
+    var count: usize = 0;
+    // Three lines of two existing paths each: only three checks in all.
+    for (0..3) |_| {
+        var allocating: std.Io.Writer.Allocating = .init(std.testing.allocator);
+        defer allocating.deinit();
+        try renderBudget(&allocating.writer, &sh, "echo /etc /usr", &budget);
+        count += std.mem.count(u8, allocating.writer.buffered(), "\x1b[4m");
+    }
+    try std.testing.expectEqual(@as(usize, 3), count);
+    try std.testing.expectEqual(@as(u8, 0), budget);
 }

@@ -151,11 +151,36 @@ pub fn onNetwork(arena: std.mem.Allocator, pattern: []const u8) bool {
     return isNetworkType(buf[0]);
 }
 
+/// Most directory entries one preview reads, and most directories it opens.
+/// The cap is on the walk, not on the matches: `*.unlikely` in a directory
+/// of a million files matches nothing and would still read them all.
+pub const max_entries = 5000;
+pub const max_dirs = 64;
+
+fn skipNetworkDir(dir: [:0]const u8) bool {
+    var buf: [15]u64 = undefined;
+    const rc = linux.syscall2(.statfs, @intFromPtr(dir.ptr), @intFromPtr(&buf));
+    if (linux.errno(rc) != .SUCCESS) return false;
+    return isNetworkType(buf[0]);
+}
+
+/// How many paths `pattern` matches, capped at `count_limit + 1` and bounded
+/// by `budget` (a fresh `glob.Budget` made with `newBudget`); every directory
+/// is checked for a network file system before it is read.
+pub fn countBounded(arena: std.mem.Allocator, pattern: []const u8, budget: *glob.Budget) usize {
+    var out: std.ArrayList([]const u8) = .empty;
+    _ = glob.globWith(arena, pattern, &out, .{ .globstar = false, .limit = count_limit + 1, .budget = budget }) catch return 0;
+    return out.items.len;
+}
+
+pub fn newBudget() glob.Budget {
+    return .{ .max_entries = max_entries, .max_dirs = max_dirs, .skip_dir = skipNetworkDir };
+}
+
 /// How many paths `pattern` matches, capped at `count_limit + 1`.
 pub fn count(arena: std.mem.Allocator, pattern: []const u8) usize {
-    var out: std.ArrayList([]const u8) = .empty;
-    _ = glob.globWith(arena, pattern, &out, .{ .globstar = false, .limit = count_limit + 1 }) catch return 0;
-    return out.items.len;
+    var budget = newBudget();
+    return countBounded(arena, pattern, &budget);
 }
 
 /// The hint text for the word under `cursor`, written into `buf`, or null
@@ -165,7 +190,13 @@ pub fn hint(arena: std.mem.Allocator, buf: []u8, line: []const u8, cursor: usize
     if (!isArgument(line, word.start)) return null;
     const pattern = patternOf(arena, line[word.start..word.end]) orelse return null;
     if (onNetwork(arena, pattern)) return null;
-    const n = count(arena, pattern);
+    var budget = newBudget();
+    const n = countBounded(arena, pattern, &budget);
+    // A walk cut short only knows a lower bound: say so, or say nothing.
+    if (budget.truncated) {
+        if (n == 0) return null;
+        return std.fmt.bufPrint(buf, "  → many", .{}) catch null;
+    }
     if (n == 0) return std.fmt.bufPrint(buf, "  → no match", .{}) catch null;
     if (n > count_limit) return std.fmt.bufPrint(buf, "  → {d}+ files", .{count_limit}) catch null;
     return std.fmt.bufPrint(buf, "  → {d} {s}", .{ n, if (n == 1) "file" else "files" }) catch null;
@@ -264,4 +295,79 @@ test "the count stops at the cap" {
     var buf: [64]u8 = undefined;
     const line = try std.fmt.allocPrint(arena, "ls {s}/c*", .{dir});
     try testing.expectEqualStrings("  → 1000+ files", hint(arena, &buf, line, line.len).?);
+}
+
+test "the walk is bounded, not only the matches" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var dir_buf: [128]u8 = undefined;
+    const total = 20_000;
+    const dir = try fixture(&dir_buf, total, "u");
+    defer cleanup(dir, total, "u");
+
+    // Nothing matches, so only the traversal cap stops the walk.
+    const pattern = try std.fmt.allocPrint(arena, "{s}/*.unlikely", .{dir});
+    var budget = newBudget();
+    try testing.expectEqual(@as(usize, 0), countBounded(arena, pattern, &budget));
+    try testing.expect(budget.truncated);
+    try testing.expect(budget.entries <= max_entries);
+    // The literal path components each count as a directory too.
+    try testing.expect(budget.dirs <= 8);
+    // Cut short with nothing found: no hint at all, not "no match".
+    var buf: [64]u8 = undefined;
+    const line = try std.fmt.allocPrint(arena, "ls {s}/*.unlikely", .{dir});
+    try testing.expect(hint(arena, &buf, line, line.len) == null);
+    // Matches found before the cap are reported as many.
+    const some = try std.fmt.allocPrint(arena, "ls {s}/u1*", .{dir});
+    try testing.expect(hint(arena, &buf, some, some.len) != null);
+}
+
+fn skipAll(_: [:0]const u8) bool {
+    return true;
+}
+
+test "a directory the skip hook refuses is not listed" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var dir_buf: [128]u8 = undefined;
+    const dir = try fixture(&dir_buf, 3, "s");
+    defer cleanup(dir, 3, "s");
+
+    const pattern = try std.fmt.allocPrint(arena, "{s}/s*", .{dir});
+    var budget: glob.Budget = .{ .max_entries = max_entries, .max_dirs = max_dirs, .skip_dir = skipAll };
+    try testing.expectEqual(@as(usize, 0), countBounded(arena, pattern, &budget));
+    try testing.expectEqual(@as(usize, 0), budget.entries);
+    try testing.expect(budget.truncated);
+}
+
+test "a pattern fanning out over directories stops at the directory cap" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var root_buf: [128]u8 = undefined;
+    const root = try std.fmt.bufPrintZ(&root_buf, "/tmp/wsh-globhint-fan-{d}", .{linux.getpid()});
+    _ = linux.mkdir(root.ptr, 0o700);
+    defer _ = linux.rmdir(root.ptr);
+    const subdirs = max_dirs + 20;
+    var i: usize = 0;
+    while (i < subdirs) : (i += 1) {
+        var name: [160]u8 = undefined;
+        _ = linux.mkdir((try std.fmt.bufPrintZ(&name, "{s}/d{d}", .{ root, i })).ptr, 0o700);
+    }
+    defer {
+        var j: usize = 0;
+        while (j < subdirs) : (j += 1) {
+            var name: [160]u8 = undefined;
+            const path = std.fmt.bufPrintZ(&name, "{s}/d{d}", .{ root, j }) catch continue;
+            _ = linux.rmdir(path.ptr);
+        }
+    }
+
+    const pattern = try std.fmt.allocPrint(arena, "{s}/*/*.x", .{root});
+    var budget = newBudget();
+    _ = countBounded(arena, pattern, &budget);
+    try testing.expect(budget.truncated);
+    try testing.expect(budget.dirs <= max_dirs);
 }

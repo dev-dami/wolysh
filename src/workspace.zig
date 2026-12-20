@@ -321,7 +321,16 @@ pub fn switchVenv(sh: *Shell) void {
         switch_enabled = sh.config.python_venv;
         checked_cwd.clearRetainingCapacity();
     }
-    if (!sh.interactive or !sh.config.python_venv) return;
+    if (!sh.interactive) return;
+    if (!sh.config.python_venv) {
+        // Turning the setting off inside a project takes its activation back.
+        if (active_bin.items.len > 0) {
+            var arena_state = std.heap.ArenaAllocator.init(sh.gpa);
+            defer arena_state.deinit();
+            announce(sh, arena_state.allocator(), null) catch {};
+        }
+        return;
+    }
     if (std.mem.eql(u8, checked_cwd.items, sh.cwd)) return;
     checked_cwd.clearRetainingCapacity();
     checked_cwd.appendSlice(sh.gpa, sh.cwd) catch return;
@@ -342,8 +351,14 @@ pub fn switchVenv(sh: *Shell) void {
 var checked_cwd: std.ArrayList(u8) = .empty;
 /// Whether `python_venv` was on the last time; a change re-checks at once.
 var switch_enabled: bool = false;
-/// The PATH entry this module added, empty when it added none.
+/// The PATH entry this module prepended, empty when it added none: an entry
+/// that was already on PATH when the venv was entered is the user's own, and
+/// is neither duplicated nor taken off again.
 var added_entry: std.ArrayList(u8) = .empty;
+/// The `bin` directory of the venv this module has activated, empty when
+/// none is active. Tracked apart from `added_entry` because an inherited
+/// entry activates without adding anything.
+var active_bin: std.ArrayList(u8) = .empty;
 /// The `VIRTUAL_ENV` in force before the first switch, and whether there was
 /// one, so leaving the project puts the user's own virtualenv back.
 var saved_virtual_env: std.ArrayList(u8) = .empty;
@@ -351,46 +366,74 @@ var saved_any: bool = false;
 
 fn announce(sh: *Shell, arena: Allocator, venv: ?[]const u8) !void {
     const bin = if (venv) |dir| try std.fmt.allocPrint(arena, "{s}/bin", .{dir}) else "";
-    if (venv == null and added_entry.items.len == 0) return;
-    if (venv != null and std.mem.eql(u8, added_entry.items, bin)) return;
+    if (venv == null and active_bin.items.len == 0) return;
+    if (venv != null and std.mem.eql(u8, active_bin.items, bin)) return;
 
-    if (added_entry.items.len == 0) {
+    // Undo the previous activation first, so each starts from the user's own
+    // PATH and VIRTUAL_ENV.
+    if (active_bin.items.len > 0) {
+        try removeAddedEntry(sh, arena);
+        if (venv == null) {
+            if (saved_any) try sh.setEnv("VIRTUAL_ENV", saved_virtual_env.items) else _ = sh.unsetEnv("VIRTUAL_ENV");
+            active_bin.clearRetainingCapacity();
+            return;
+        }
+    } else {
         saved_virtual_env.clearRetainingCapacity();
         const inherited = sh.getEnv("VIRTUAL_ENV") orelse "";
         try saved_virtual_env.appendSlice(sh.gpa, inherited);
         saved_any = inherited.len > 0;
     }
-    try setPathEntry(sh, arena, if (venv != null) bin else null);
-    if (venv) |dir| {
-        try sh.setEnv("VIRTUAL_ENV", dir);
-    } else {
-        if (saved_any) try sh.setEnv("VIRTUAL_ENV", saved_virtual_env.items) else _ = sh.unsetEnv("VIRTUAL_ENV");
-    }
+    try prependEntry(sh, arena, bin);
+    active_bin.clearRetainingCapacity();
+    try active_bin.appendSlice(sh.gpa, bin);
+    try sh.setEnv("VIRTUAL_ENV", venv.?);
 }
 
-/// Makes `entry` the PATH entry this module added, first on PATH, in place of
-/// the one it added before (none for null), as `node.zig` does.
-fn setPathEntry(sh: *Shell, arena: Allocator, entry: ?[]const u8) !void {
+fn pathHas(path: []const u8, entry: []const u8) bool {
+    var it = std.mem.splitScalar(u8, path, ':');
+    while (it.next()) |part| {
+        if (std.mem.eql(u8, part, entry)) return true;
+    }
+    return false;
+}
+
+/// Puts `entry` first on PATH unless it is already there, and remembers it
+/// only when this call added it.
+fn prependEntry(sh: *Shell, arena: Allocator, entry: []const u8) !void {
+    added_entry.clearRetainingCapacity();
+    const old = sh.getEnv("PATH") orelse "";
+    if (pathHas(old, entry)) return;
+    try added_entry.appendSlice(sh.gpa, entry);
+    const new_path = if (old.len == 0) entry else try std.fmt.allocPrint(arena, "{s}:{s}", .{ entry, old });
+    try sh.setEnv("PATH", new_path);
+}
+
+/// Takes the one PATH entry this module prepended back off, if any: its
+/// first occurrence, which is where it was put.
+fn removeAddedEntry(sh: *Shell, arena: Allocator) !void {
+    defer added_entry.clearRetainingCapacity();
+    if (added_entry.items.len == 0) return;
     const old = sh.getEnv("PATH") orelse "";
     var parts: std.ArrayList([]const u8) = .empty;
-    if (entry) |dir| try parts.append(arena, dir);
+    var removed = false;
     var it = std.mem.splitScalar(u8, old, ':');
     while (it.next()) |part| {
-        if (added_entry.items.len > 0 and std.mem.eql(u8, part, added_entry.items)) continue;
-        if (entry != null and std.mem.eql(u8, part, entry.?)) continue;
+        if (!removed and std.mem.eql(u8, part, added_entry.items)) {
+            removed = true;
+            continue;
+        }
         try parts.append(arena, part);
     }
-    const new_path = try std.mem.join(arena, ":", parts.items);
-    added_entry.clearRetainingCapacity();
-    if (entry) |dir| try added_entry.appendSlice(sh.gpa, dir);
-    if (std.mem.eql(u8, new_path, old)) return;
-    try sh.setEnv("PATH", new_path);
+    if (!removed) return;
+    try sh.setEnv("PATH", try std.mem.join(arena, ":", parts.items));
 }
 
 // --- completion's questions -------------------------------------------------
 
-/// The project's `zig build` steps, running `zig build -l` the first time and
-/// keeping the answer until `build.zig` changes.
+/// The project's `zig build` steps, read from `build.zig` as text (it is never
+/// run) unless `workspace_exec` allows `zig build -l`, and kept until
+/// `build.zig` changes.
 pub fn zigSteps(sh: *Shell) Allocator.Error![]const Named {
     if (!(try current(sh)).kinds.contains(.zig)) return &.{};
     const project = &cached.?;
@@ -400,6 +443,17 @@ pub fn zigSteps(sh: *Shell) Allocator.Error![]const Named {
     var arena_state = std.heap.ArenaAllocator.init(sh.gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
+    if (!sh.config.workspace_exec) {
+        // Read build.zig as text: `zig build -l` would run project code.
+        const path = try joinPath(arena, project.root, "build.zig");
+        const text = (fs.readFileAlloc(arena, path, marker_max) catch null) orelse return &.{};
+        const found = try scanBuildSteps(arena, text);
+        const keep = cache_arena.?.allocator();
+        const copy = try keep.alloc(Named, found.len);
+        for (found, copy) |f, *d| d.* = .{ .name = try keep.dupe(u8, f.name), .description = try keep.dupe(u8, f.description) };
+        project.steps = copy;
+        return project.steps;
+    }
     const listing = runList(sh, arena, &.{ "zig", "build", "-l" }, steps_timeout_ms) catch null;
     const text = listing orelse return &.{};
     project.steps = try parseZigSteps(cache_arena.?.allocator(), text);
@@ -686,6 +740,74 @@ pub fn parseZigSteps(arena: Allocator, text: []const u8) Allocator.Error![]const
             rest = try std.fmt.allocPrint(arena, "default: {s}", .{tail});
         }
         try out.append(arena, .{ .name = name, .description = rest });
+    }
+    return out.items;
+}
+
+/// Reads the steps a `build.zig` declares with `b.step("name", "description")`
+/// without running it: completion must not execute project code.
+pub fn scanBuildSteps(arena: Allocator, text: []const u8) Allocator.Error![]const Named {
+    var out: std.ArrayList(Named) = .empty;
+    const needle = ".step(";
+    var i: usize = 0;
+    while (i < text.len) {
+        const c = text[i];
+        if (c == '/' and i + 1 < text.len and text[i + 1] == '/') {
+            i = std.mem.indexOfScalarPos(u8, text, i, '\n') orelse text.len;
+        } else if (c == '\\' and i + 1 < text.len and text[i + 1] == '\\') {
+            // A multiline string line: its text is data.
+            i = std.mem.indexOfScalarPos(u8, text, i, '\n') orelse text.len;
+        } else if (c == '"') {
+            i = (stringEnd(text, i) orelse text.len);
+        } else if (std.mem.startsWith(u8, text[i..], needle)) {
+            i += needle.len;
+            var at = skipSpace(text, i);
+            const name = (try stringLiteral(arena, text, &at)) orelse continue;
+            at = skipSpace(text, at);
+            if (at >= text.len or text[at] != ',') continue;
+            at = skipSpace(text, at + 1);
+            const description = (try stringLiteral(arena, text, &at)) orelse "";
+            if (name.len == 0) continue;
+            try out.append(arena, .{ .name = name, .description = description });
+            i = at;
+        } else i += 1;
+    }
+    return out.items;
+}
+
+/// Index just past the string literal that opens at `start`, or null if
+/// unterminated.
+fn stringEnd(text: []const u8, start: usize) ?usize {
+    var i = start + 1;
+    while (i < text.len) : (i += 1) {
+        switch (text[i]) {
+            '\\' => i += 1,
+            '"' => return i + 1,
+            '\n' => return null,
+            else => {},
+        }
+    }
+    return null;
+}
+
+fn skipSpace(text: []const u8, from: usize) usize {
+    var i = from;
+    while (i < text.len and std.mem.indexOfScalar(u8, " \t\r\n", text[i]) != null) i += 1;
+    return i;
+}
+
+/// Reads a `"..."` literal at `at.*`, undoing `\\"` and `\\\\`, and moves `at`
+/// past it. Null when no literal starts there.
+fn stringLiteral(arena: Allocator, text: []const u8, at: *usize) Allocator.Error!?[]const u8 {
+    if (at.* >= text.len or text[at.*] != '"') return null;
+    const end = stringEnd(text, at.*) orelse return null;
+    const body = text[at.* + 1 .. end - 1];
+    at.* = end;
+    var out: std.ArrayList(u8) = .empty;
+    var k: usize = 0;
+    while (k < body.len) : (k += 1) {
+        if (body[k] == '\\' and k + 1 < body.len) k += 1;
+        try out.append(arena, body[k]);
     }
     return out.items;
 }
@@ -1100,6 +1222,8 @@ test "entering a virtualenv project puts its bin first on PATH" {
         checked_cwd = .empty;
         added_entry.deinit(sh.gpa);
         added_entry = .empty;
+        active_bin.deinit(sh.gpa);
+        active_bin = .empty;
         saved_virtual_env.deinit(sh.gpa);
         saved_virtual_env = .empty;
         saved_any = false;
@@ -1144,4 +1268,104 @@ test "the virtualenv switch is off unless the project asks for it" {
     try testing.expect(sh.getEnv("VIRTUAL_ENV") == null);
 
     removeTree(arena, root);
+}
+
+fn clearVenvState(sh: *Shell) void {
+    checked_cwd.deinit(sh.gpa);
+    checked_cwd = .empty;
+    added_entry.deinit(sh.gpa);
+    added_entry = .empty;
+    active_bin.deinit(sh.gpa);
+    active_bin = .empty;
+    saved_virtual_env.deinit(sh.gpa);
+    saved_virtual_env = .empty;
+    saved_any = false;
+    switch_enabled = false;
+}
+
+test "an inherited virtualenv entry is neither duplicated nor removed" {
+    var state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    const root = try scratch(arena, "venvinherit");
+    try fixture(arena, root, ".venv/bin/activate", "# a virtualenv\n");
+    var sh = try shellAt(root);
+    defer sh.deinit();
+    defer reset();
+    defer clearVenvState(&sh);
+    sh.interactive = true;
+    sh.config.python_venv = true;
+    // The user activated this venv before starting wsh.
+    const inherited = try std.fmt.allocPrint(arena, "{s}/.venv/bin:/usr/bin:/bin", .{root});
+    try sh.setEnv("PATH", inherited);
+    try sh.setEnv("VIRTUAL_ENV", "/somewhere/else");
+
+    const venv = try std.fmt.allocPrint(arena, "{s}/.venv", .{root});
+    switchVenv(&sh);
+    try testing.expectEqualStrings(inherited, sh.getEnv("PATH").?);
+    try testing.expectEqualStrings(venv, sh.getEnv("VIRTUAL_ENV").?);
+
+    // Leaving puts the user's own VIRTUAL_ENV back and keeps their PATH entry.
+    const outside = try scratch(arena, "venvinherit-out");
+    testing.allocator.free(sh.cwd);
+    sh.cwd = try testing.allocator.dupe(u8, outside);
+    switchVenv(&sh);
+    try testing.expectEqualStrings(inherited, sh.getEnv("PATH").?);
+    try testing.expectEqualStrings("/somewhere/else", sh.getEnv("VIRTUAL_ENV").?);
+
+    removeTree(arena, root);
+    removeTree(arena, outside);
+}
+
+test "turning python_venv off inside the project undoes the activation" {
+    var state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    const root = try scratch(arena, "venvoff");
+    try fixture(arena, root, ".venv/bin/activate", "# a virtualenv\n");
+    var sh = try shellAt(root);
+    defer sh.deinit();
+    defer reset();
+    defer clearVenvState(&sh);
+    sh.interactive = true;
+    sh.config.python_venv = true;
+    try sh.setEnv("PATH", "/usr/bin:/bin");
+
+    switchVenv(&sh);
+    try testing.expect(sh.getEnv("VIRTUAL_ENV") != null);
+
+    sh.config.python_venv = false;
+    switchVenv(&sh);
+    try testing.expectEqualStrings("/usr/bin:/bin", sh.getEnv("PATH").?);
+    try testing.expect(sh.getEnv("VIRTUAL_ENV") == null);
+
+    removeTree(arena, root);
+}
+
+test "build.zig steps are scanned without running it" {
+    var state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    const steps = try scanBuildSteps(arena,
+        \\const std = @import("std");
+        \\pub fn build(b: *std.Build) void {
+        \\    // b.step("commented", "no");
+        \\    const t = b.step("test", "Run unit tests");
+        \\    const x = b.step(
+        \\        "check",
+        \\        "Format \"and\" test",
+        \\    );
+        \\    const s = "b.step(\"inside\", \"string\")";
+        \\    _ = b.step("bare", name_var);
+        \\    _ = t; _ = x; _ = s;
+        \\}
+        \\
+    );
+    try testing.expectEqual(@as(usize, 3), steps.len);
+    try testing.expectEqualStrings("test", steps[0].name);
+    try testing.expectEqualStrings("Run unit tests", steps[0].description);
+    try testing.expectEqualStrings("check", steps[1].name);
+    try testing.expectEqualStrings("Format \"and\" test", steps[1].description);
+    try testing.expectEqualStrings("bare", steps[2].name);
+    try testing.expectEqualStrings("", steps[2].description);
 }

@@ -18,6 +18,10 @@ const Ctx = builtins.Ctx;
 pub const Socket = struct {
     port: u16,
     inode: u64,
+    /// The bound local address in network byte order. IPv4 fills the first
+    /// four bytes.
+    addr: [16]u8 = @splat(0),
+    v6: bool = false,
 };
 
 /// A listening socket and the process holding it. `pid` is 0 when no process
@@ -27,6 +31,8 @@ pub const Listener = struct {
     pid: i32 = 0,
     /// `comm` of `pid`; empty when it is not known.
     comm: []const u8 = "",
+    /// The bound address as text (`*` for every address); empty when unknown.
+    addr: []const u8 = "",
 };
 
 /// One row of a `/proc/net/tcp` file, or null for the header and for every row
@@ -49,7 +55,44 @@ pub fn parseNetTcpLine(line: []const u8) ?Socket {
     const colon = std.mem.lastIndexOfScalar(u8, local, ':') orelse return null;
     const port = std.fmt.parseInt(u16, local[colon + 1 ..], 16) catch return null;
     if (port == 0) return null;
-    return .{ .port = port, .inode = inode };
+    var socket: Socket = .{ .port = port, .inode = inode };
+    // Each 32-bit word is printed in host (little-endian) order.
+    const host = local[0..colon];
+    if (host.len == 8 or host.len == 32) {
+        socket.v6 = host.len == 32;
+        var at: usize = 0;
+        while (at < host.len) : (at += 8) {
+            const word = std.fmt.parseInt(u32, host[at .. at + 8], 16) catch return .{ .port = port, .inode = inode };
+            std.mem.writeInt(u32, socket.addr[at / 2 ..][0..4], word, .little);
+        }
+    }
+    return socket;
+}
+
+/// The bound address as text: `*` for the wildcard, dotted for IPv4 and for
+/// IPv4-mapped IPv6, `::1` for IPv6 loopback and hex groups otherwise.
+pub fn addrText(arena: std.mem.Allocator, socket: Socket) ![]const u8 {
+    const zero: [16]u8 = @splat(0);
+    const a = socket.addr;
+    if (std.mem.eql(u8, &a, &zero)) return "*";
+    var four = a[0..4].*;
+    if (socket.v6) {
+        var loopback = zero;
+        loopback[15] = 1;
+        if (std.mem.eql(u8, &a, &loopback)) return "::1";
+        const mapped = std.mem.eql(u8, a[0..10], zero[0..10]) and a[10] == 0xff and a[11] == 0xff;
+        if (!mapped) {
+            var out: std.ArrayList(u8) = .empty;
+            var group: usize = 0;
+            while (group < 8) : (group += 1) {
+                if (group != 0) try out.append(arena, ':');
+                try out.print(arena, "{x}", .{std.mem.readInt(u16, a[group * 2 ..][0..2], .big)});
+            }
+            return out.items;
+        }
+        four = a[12..16].*;
+    }
+    return std.fmt.allocPrint(arena, "{d}.{d}.{d}.{d}", .{ four[0], four[1], four[2], four[3] });
 }
 
 /// Appends every LISTEN socket of one `/proc/net/tcp` file; the header and
@@ -96,7 +139,7 @@ fn processName(arena: std.mem.Allocator, pid: []const u8) []const u8 {
 /// walk stops early once every socket has been accounted for.
 pub fn withOwners(arena: std.mem.Allocator, list: []const Socket) ![]Listener {
     const out = try arena.alloc(Listener, list.len);
-    for (list, 0..) |socket, index| out[index] = .{ .port = socket.port };
+    for (list, 0..) |socket, index| out[index] = .{ .port = socket.port, .addr = try addrText(arena, socket) };
 
     var unresolved = list.len;
     var procs = fs.openDir("/proc") orelse return out;
@@ -128,17 +171,25 @@ fn lessThanPort(_: void, a: Listener, b: Listener) bool {
     return a.port < b.port;
 }
 
-/// The listening sockets, one row per port in port order. A dual-stack server
-/// answers on IPv4 and IPv6 and is in both tables; it is reported once.
+/// The listening sockets in port order. A dual-stack server answers on IPv4
+/// and IPv6 and is in both tables; one process holding a port on several
+/// addresses is reported once. Different processes (or unknown holders on
+/// different addresses) on one port stay separate rows, so nobody is blamed
+/// arbitrarily.
 pub fn listeners(arena: std.mem.Allocator) ![]Listener {
-    const all = try withOwners(arena, try sockets(arena));
+    return mergeListeners(arena, try withOwners(arena, try sockets(arena)));
+}
+
+/// The dedupe and ordering step of `listeners`, apart from the `/proc` reads.
+pub fn mergeListeners(arena: std.mem.Allocator, all: []const Listener) ![]Listener {
     var out: std.ArrayList(Listener) = .empty;
     for (all) |listener| {
         var seen = false;
         for (out.items) |existing| {
             if (existing.port != listener.port) continue;
-            seen = true;
-            break;
+            if (listener.pid != 0 and existing.pid == listener.pid) seen = true;
+            if (listener.pid == 0 and existing.pid == 0 and std.mem.eql(u8, existing.addr, listener.addr)) seen = true;
+            if (seen) break;
         }
         if (seen) continue;
         try out.append(arena, listener);
@@ -238,4 +289,36 @@ test "a dual-stack listener is reported once" {
     try testing.expectEqual(@as(usize, 2), owned.len);
     try testing.expectEqual(@as(u16, 8080), owned[0].port);
     try testing.expectEqual(@as(u16, 8080), owned[1].port);
+}
+
+test "the address of a socket reads as text" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const rows = [_]struct { line: []const u8, text: []const u8 }{
+        .{ .line = " 0: 0100007F:1F90 00000000:0000 0A 00000000:00000000 00:00000000 00000000 1000 0 1 1", .text = "127.0.0.1" },
+        .{ .line = " 0: 00000000:1F90 00000000:0000 0A 00000000:00000000 00:00000000 00000000 1000 0 1 1", .text = "*" },
+        .{ .line = " 0: 00000000000000000000000001000000:1F90 00000000000000000000000000000000:0000 0A 00000000:00000000 00:00000000 00000000 1000 0 1 1", .text = "::1" },
+        .{ .line = " 0: 00000000000000000000000000000000:1F90 00000000000000000000000000000000:0000 0A 00000000:00000000 00:00000000 00000000 1000 0 1 1", .text = "*" },
+    };
+    for (rows) |row| {
+        const socket = parseNetTcpLine(row.line).?;
+        try testing.expectEqualStrings(row.text, try addrText(arena, socket));
+    }
+}
+
+test "one process on two addresses is one listener, two processes are two" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const merged = try mergeListeners(arena, &.{
+        .{ .port = 3000, .pid = 1, .comm = "node", .addr = "127.0.0.1" },
+        .{ .port = 3000, .pid = 1, .comm = "node", .addr = "::1" },
+        .{ .port = 3000, .pid = 2, .comm = "python3", .addr = "*" },
+        .{ .port = 22, .pid = 9, .comm = "sshd", .addr = "*" },
+    });
+    try testing.expectEqual(@as(usize, 3), merged.len);
+    try testing.expectEqual(@as(u16, 22), merged[0].port);
+    try testing.expectEqual(@as(i32, 1), merged[1].pid);
+    try testing.expectEqual(@as(i32, 2), merged[2].pid);
 }
