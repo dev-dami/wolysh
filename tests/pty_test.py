@@ -14,6 +14,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from editor_render_test import Screen  # noqa: E402
 
 # Defaults to the ReleaseFast build; override with WSH=/path/to/wsh.
+TERM_COLS = 80  # the width wsh assumes when the pty reports none
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SHELL = os.path.abspath(os.environ.get("WSH", os.path.join(ROOT, "zig-out/bin/wsh")))
 TIMEOUT = 8.0
@@ -25,7 +26,7 @@ if not os.path.exists(SHELL):
 
 
 class Session:
-    def __init__(self):
+    def __init__(self, extra_env=None):
         self.data_home = tempfile.TemporaryDirectory(prefix="wsh-pty-")
         env = dict(os.environ)
         env["HOME"] = os.path.expanduser("~")
@@ -33,6 +34,7 @@ class Session:
         env["XDG_CONFIG_HOME"] = os.path.join(self.data_home.name, "config")
         env["XDG_DATA_HOME"] = os.path.join(self.data_home.name, "data")
         os.makedirs(os.path.join(env["XDG_DATA_HOME"], "wsh"), exist_ok=True)
+        env.update(extra_env or {})
         self.pid, self.fd = pty.fork()
         if self.pid == 0:
             os.chdir(ROOT)
@@ -184,8 +186,9 @@ def main():
     if cols:
         check(
             "cursor column matches the visible prompt width",
-            int(cols[-1]) == len(visible),
-            f"sent {int(cols[-1])}, prompt is {len(visible)} columns",
+            int(cols[-1]) == len(visible) % TERM_COLS,
+            f"sent {int(cols[-1])}, prompt is {len(visible)} columns "
+            f"(wraps at {TERM_COLS})",
         )
     else:
         check("cursor column matches the visible prompt width", False, "no cursor move seen")
@@ -295,7 +298,11 @@ def main():
     s.send("gt")
     s.drain()
     plain = strip_ansi(s.buf)
-    check("cached correction appears while typing", b"gt  => git" in plain, repr(plain[-200:]))
+    # Read the replayed screen: with a wrapped prompt the frame-diff redraw
+    # writes the hint in pieces, so the raw bytes need not contain it whole.
+    check("cached correction appears while typing",
+          b"gt  => git" in plain or any("gt  => git" in r for r in s.screen_lines()),
+          repr(plain[-200:]))
     s.send(b"\x1b[C")
     s.drain()
     plain = strip_ansi(s.buf)
@@ -674,6 +681,25 @@ def main():
     check("recovery_hints = false silences the hint",
           b"hint:" not in strip_ansi(s.buf) and b"No such file" in strip_ansi(s.buf),
           repr(strip_ansi(s.buf)[-200:]))
+
+    # 11b. a prompt wider than the terminal wraps: the cursor sits at the
+    # wrapped column on the second row, whatever the working directory is.
+    w = Session({"PS1": "W" * 100 + "> "})
+    ok = w.read_until(b"> ")
+    w.drain(0.6)
+    check("wide prompt is drawn", ok, repr(w.buf[-200:]))
+    wcols = re.findall(rb"\x1b\[(\d+)C", w.buf)
+    check("wide prompt cursor column is the wrapped column",
+          bool(wcols) and int(wcols[-1]) == 102 % TERM_COLS,
+          f"sent {wcols[-1:]}, want {102 % TERM_COLS}")
+    w.send("echo wide-ok\r")
+    check("wide prompt still runs commands", w.read_until(b"wide-ok\r\n"))
+    w.drain(0.4)
+    rows = w.screen_lines()
+    check("wide prompt wraps onto a second row",
+          any(r.startswith("W" * 80) for r in rows) and any(r.startswith("WW") and r.endswith("> echo wide-ok") for r in rows),
+          repr(rows[:6]))
+    w.close()
 
     # 12. exit
     s.clear()
