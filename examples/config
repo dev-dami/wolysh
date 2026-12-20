@@ -47,6 +47,7 @@ let git_prompt = true
 # let color_suggestion = "bright-black"
 # let color_path = "underline"       # existing paths
 # let completion = true       # tab completion
+# let python_venv = false     # enter a project's .venv on arrival, leave it on the way out
 
 # --- aliases ----------------------------------------------------------------
 

@@ -46,6 +46,7 @@ const fc_builtin = @import("builtins/fc.zig");
 const bind_builtin = @import("builtins/bind.zig");
 const out_builtin = @import("builtins/out.zig");
 const ports_builtin = @import("builtins/ports.zig");
+const workspace_builtin = @import("builtins/workspace.zig");
 
 const Shell = shellmod.Shell;
 
@@ -1109,6 +1110,7 @@ const table = [_]Builtin{
     .{ .name = "session", .summary = "keep named shells between calls", .run = builtinAgent },
     .{ .name = "out", .summary = "summarize, search and check command output within a byte budget", .run = out_builtin.run },
     .{ .name = "ports", .summary = "list listening TCP sockets and the processes holding them", .run = ports_builtin.run },
+    .{ .name = "workspace", .summary = "show the project around the current directory", .run = workspace_builtin.run },
     .{ .name = "fg", .summary = "bring a job to the foreground", .run = builtinFg },
     .{ .name = "bg", .summary = "resume a job in the background", .run = builtinBg },
     .{ .name = "kill", .summary = "send a signal to a process or job", .run = builtinKill },

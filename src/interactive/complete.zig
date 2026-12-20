@@ -33,6 +33,7 @@ const shopt_builtin = @import("../builtins/shopt.zig");
 const type_builtin = @import("../builtins/describe.zig");
 const fuzzy = @import("../fuzzy.zig");
 const node = @import("../node.zig");
+const workspace = @import("../workspace.zig");
 
 const Shell = shellmod.Shell;
 const Allocator = std.mem.Allocator;
@@ -1413,6 +1414,9 @@ fn completeKnownSorted(sh: *Shell, arena: Allocator, ctx: Context, name: []const
         return false;
     }
     if (eql(name, "cargo") or eql(name, "zig")) return completeSubcommandTool(sh, arena, ctx, name, items, notes);
+    if ((eql(name, "docker") or eql(name, "podman") or eql(name, "docker-compose")) and !dash) {
+        if (try completeComposeServices(sh, arena, ctx, name, items, notes)) return true;
+    }
     if (eql(name, "systemctl")) return completeSystemctl(sh, arena, ctx, items, notes);
     return false;
 }
@@ -2514,25 +2518,16 @@ fn packageScripts(sh: *Shell, arena: Allocator) ![]const Option {
 }
 
 pub fn parsePackageScripts(arena: Allocator, text: []const u8) Allocator.Error![]const Option {
-    const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, text, .{}) catch return &.{};
-    const root = switch (parsed) {
-        .object => |object| object,
-        else => return &.{},
-    };
-    const scripts = switch (root.get("scripts") orelse return &.{}) {
-        .object => |object| object,
-        else => return &.{},
-    };
-    var out: std.ArrayList(Option) = .empty;
-    var it = scripts.iterator();
-    while (it.next()) |entry| {
-        const command = switch (entry.value_ptr.*) {
-            .string => |t| t,
-            else => "",
-        };
-        try out.append(arena, .{ .name = entry.key_ptr.*, .description = command });
-    }
-    return out.items;
+    const package = try workspace.parsePackageJson(arena, text);
+    return try projectOptions(arena, package.scripts);
+}
+
+/// Names from the project in the shape completion appends: a candidate and
+/// what the menu says about it.
+fn projectOptions(arena: Allocator, entries: []const workspace.Named) Allocator.Error![]const Option {
+    const out = try arena.alloc(Option, entries.len);
+    for (entries, out) |entry, *option| option.* = .{ .name = entry.name, .description = entry.description };
+    return out;
 }
 
 fn appendNamed(arena: Allocator, items: *std.ArrayList([]const u8), notes: *Notes, entries: []const Option, word: []const u8) !void {
@@ -2579,9 +2574,32 @@ fn completePackageManager(sh: *Shell, arena: Allocator, ctx: Context, name: []co
     return false;
 }
 
+/// The compose subcommands that name a service first.
+const compose_service_commands = [_][]const u8{ "up", "run", "logs", "exec", "restart", "stop" };
+
+/// `docker compose up <Tab>` and `docker-compose up <Tab>` name a service of
+/// the project's compose file, described by its image; `docker compose`
+/// itself still completes subcommands from its help.
+fn completeComposeServices(sh: *Shell, arena: Allocator, ctx: Context, name: []const u8, items: *std.ArrayList([]const u8), notes: *Notes) !bool {
+    var index = ctx.command_index.? + 1;
+    if (!eql(name, "docker-compose")) {
+        if (index >= ctx.words.len or !eql(ctx.words[index], "compose")) return false;
+        index += 1;
+    }
+    if (index >= ctx.words.len or !contains(&compose_service_commands, ctx.words[index])) return false;
+    // Only the word right after the subcommand is a service; what follows
+    // `docker compose exec <service>` is a command of its own.
+    if (ctx.cword != index + 1) return false;
+    const project = try workspace.current(sh);
+    if (project.services.len == 0) return false;
+    try appendNamed(arena, items, notes, try projectOptions(arena, project.services), ctx.word);
+    return items.items.len > 0;
+}
+
 /// `cargo <subcommand>` from `cargo --list` and `zig <subcommand>` from
-/// `zig help`, with descriptions; `zig build <step>` from `zig build -l`;
-/// and the options of a subcommand from its `--help`.
+/// `zig help`, with descriptions; `zig build <step>` and `cargo -p` from the
+/// project (`workspace.zig`); and the options of a subcommand from its
+/// `--help`.
 fn completeSubcommandTool(sh: *Shell, arena: Allocator, ctx: Context, name: []const u8, items: *std.ArrayList([]const u8), notes: *Notes) !bool {
     const word = ctx.word;
     const dash = word.len > 0 and word[0] == '-';
@@ -2592,15 +2610,26 @@ fn completeSubcommandTool(sh: *Shell, arena: Allocator, ctx: Context, name: []co
         try appendNamed(arena, items, notes, try cachedHelper(sh, arena, key, argv, parseNameList), word);
         return true;
     };
+    if (eql(name, "cargo")) {
+        // `cargo run -p <Tab>` names a workspace member and `cargo build
+        // --bin <Tab>` a binary of this crate.
+        const previous = if (ctx.cword > 0) ctx.words[ctx.cword - 1] else "";
+        const members = eql(previous, "-p") or eql(previous, "--package");
+        if (members or eql(previous, "--bin")) {
+            const project = try workspace.current(sh);
+            const entries = if (members) project.members else project.bins;
+            try appendNamed(arena, items, notes, try projectOptions(arena, entries), word);
+            if (items.items.len > 0) return true;
+        }
+    }
     if (dash) {
         const key = try std.fmt.allocPrint(arena, "{s} {s}", .{ name, sub });
         try appendOptions(arena, items, notes, try commandOptions(sh, arena, key, &.{ name, sub, "--help" }), word, ctx);
         return items.items.len > 0;
     }
     if (eql(name, "zig") and eql(sub, "build")) {
-        // Steps belong to the project here, so they are not cached.
-        const output = runHelper(sh, arena, &.{ "zig", "build", "-l" }, command_spec_timeout_ms, false) orelse return false;
-        try appendNamed(arena, items, notes, try parseNameList(arena, output), word);
+        // The project's own steps, from `zig build -l` once per build.zig.
+        try appendNamed(arena, items, notes, try projectOptions(arena, try workspace.zigSteps(sh)), word);
         return items.items.len > 0;
     }
     return false;
@@ -2705,31 +2734,8 @@ fn makeTargets(sh: *Shell, arena: Allocator, ctx: Context, out: *std.ArrayList([
     for (names) |name| {
         const path = if (name.len > 0 and name[0] == '/') name else try std.fmt.allocPrint(arena, "{s}/{s}", .{ base, name });
         const text = (fs.readFileAlloc(arena, try arena.dupeZ(u8, path), helper_output_max) catch null) orelse continue;
-        try parseMakeTargets(arena, text, out);
+        try workspace.parseMakeTargets(arena, text, out);
         return;
-    }
-}
-
-/// Explicit targets of a makefile: rule heads that are not special
-/// (`.PHONY`), pattern (`%.o`) or variable-built targets.
-pub fn parseMakeTargets(arena: Allocator, text: []const u8, out: *std.ArrayList([]const u8)) !void {
-    var seen: std.StringHashMapUnmanaged(void) = .empty;
-    var lines = std.mem.splitScalar(u8, text, '\n');
-    while (lines.next()) |raw_line| {
-        if (raw_line.len == 0 or raw_line[0] == '\t' or raw_line[0] == '#') continue;
-        const line = if (std.mem.indexOfScalar(u8, raw_line, '#')) |hash| raw_line[0..hash] else raw_line;
-        const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
-        if (std.mem.indexOfScalar(u8, line[0..colon], '=') != null) continue;
-        var after = colon + 1;
-        if (after < line.len and line[after] == ':') after += 1;
-        if (after < line.len and line[after] == '=') continue;
-        var targets = std.mem.tokenizeAny(u8, line[0..colon], " \t");
-        while (targets.next()) |target| {
-            if (target[0] == '.' or std.mem.indexOfAny(u8, target, "%$()") != null) continue;
-            const gop = try seen.getOrPut(arena, target);
-            if (gop.found_existing) continue;
-            try out.append(arena, target);
-        }
     }
 }
 
@@ -3014,7 +3020,7 @@ test "make targets and ssh hosts are parsed" {
     var targets: std.ArrayList([]const u8) = .empty;
     const makefile = "CC := gcc\nVERSION = 1:2\n.PHONY: all clean\nall: build test\n" ++
         "build test: deps ## comment\n\techo recipe: not a target\n%.o: %.c\ninstall:: all\n$(OUT): x\n";
-    try parseMakeTargets(arena, makefile, &targets);
+    try workspace.parseMakeTargets(arena, makefile, &targets);
     const expected = [_][]const u8{ "all", "build", "test", "install" };
     try testing.expectEqual(expected.len, targets.items.len);
     for (expected, targets.items) |want, got| try testing.expectEqualStrings(want, got);

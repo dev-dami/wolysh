@@ -107,6 +107,16 @@ pub fn isDir(path: [:0]const u8) bool {
     return kind(path) == .dir;
 }
 
+/// Modification time of a path in nanoseconds since the epoch, or null when
+/// it does not exist. Cache invalidation compares these, so a project file
+/// that changed is re-read and one that did not is not.
+pub fn mtime(path: [:0]const u8) ?i128 {
+    var st: linux.Statx = undefined;
+    const rc = linux.statx(linux.AT.FDCWD, path.ptr, 0, .{ .MTIME = true }, &st);
+    if (linux.errno(rc) != .SUCCESS) return null;
+    return @as(i128, st.mtime.sec) * std.time.ns_per_s + @as(i128, st.mtime.nsec);
+}
+
 pub fn exists(path: [:0]const u8) bool {
     return kind(path) != null;
 }
