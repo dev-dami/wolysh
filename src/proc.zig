@@ -261,6 +261,12 @@ fn interactiveDisposition(sig: linux.SIG) ?linux.Sigaction.handler_fn {
     };
 }
 
+/// True once Ctrl-C (or SIGHUP) reached the interactive shell and the command
+/// line has not been reset yet.
+pub fn interruptRaised() bool {
+    return if (interrupt_flag) |flag| flag.* else false;
+}
+
 /// True once SIGHUP reached the interactive shell; the REPL then hangs up.
 pub fn hangupPending() bool {
     return hangup_received.load(.monotonic);
@@ -602,7 +608,7 @@ pub fn launchDetached(stage: Stage, limit_ms: u64) error{ForkFailed}!Detached {
             }
             sys.closeFd(go[0]);
             if (limit_ms > 0) armAlarm(limit_ms);
-            childRun(stage, stage.stdio.in, stage.stdio.out, &.{}, null);
+            childRun(stage, stage.stdio.in, stage.stdio.out, &.{}, null, -1);
         }
         const child: i32 = @intCast(inner);
         // Both set the group, so neither has to win the race.

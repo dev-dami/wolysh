@@ -42,6 +42,7 @@ test {
     _ = @import("builtins/exports.zig");
     _ = @import("builtins/universal.zig");
     _ = @import("universal.zig");
+    _ = @import("timed_lock.zig");
     _ = @import("builtins/test.zig");
     _ = @import("builtins/set.zig");
     _ = @import("builtins/trap.zig");
