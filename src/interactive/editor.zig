@@ -2261,6 +2261,8 @@ pub const Editor = struct {
     fn globPreview(self: *Editor) ?[]const u8 {
         if (!self.sh.config.autosuggest) return null;
         const line = self.buf.items;
+        // `set -f`: Enter would not expand anything, so show nothing.
+        if (self.sh.options.noglob) return null;
         const word = globhint.wordAt(line, self.cursor) orelse return null;
         // The key is the line up to the word's end: where the word sits in
         // the command decides whether it is previewed at all.
@@ -2276,7 +2278,11 @@ pub const Editor = struct {
         var arena_state = std.heap.ArenaAllocator.init(gpa);
         defer arena_state.deinit();
         var buf: [64]u8 = undefined;
-        if (globhint.hint(arena_state.allocator(), &buf, line, self.cursor)) |shown| {
+        if (globhint.hint(arena_state.allocator(), &buf, line, self.cursor, .{
+            .dotglob = self.sh.options.dotglob,
+            .nocaseglob = self.sh.options.nocaseglob,
+            .extglob = self.sh.options.extglob,
+        })) |shown| {
             self.glob_text.appendSlice(gpa, shown) catch return null;
         }
         self.glob_known = true;

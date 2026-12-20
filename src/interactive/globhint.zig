@@ -164,12 +164,20 @@ fn skipNetworkDir(dir: [:0]const u8) bool {
     return isNetworkType(buf[0]);
 }
 
+/// The shell options the real expansion reads (`src/expand.zig`), so the
+/// preview counts what pressing Enter would expand to.
+pub const Opts = struct {
+    dotglob: bool = false,
+    nocaseglob: bool = false,
+    extglob: bool = true,
+};
+
 /// How many paths `pattern` matches, capped at `count_limit + 1` and bounded
 /// by `budget` (a fresh `glob.Budget` made with `newBudget`); every directory
 /// is checked for a network file system before it is read.
-pub fn countBounded(arena: std.mem.Allocator, pattern: []const u8, budget: *glob.Budget) usize {
+pub fn countBounded(arena: std.mem.Allocator, pattern: []const u8, budget: *glob.Budget, opts: Opts) usize {
     var out: std.ArrayList([]const u8) = .empty;
-    _ = glob.globWith(arena, pattern, &out, .{ .globstar = false, .limit = count_limit + 1, .budget = budget }) catch return 0;
+    _ = glob.globWith(arena, pattern, &out, .{ .dotglob = opts.dotglob, .nocase = opts.nocaseglob, .extglob = opts.extglob, .globstar = false, .limit = count_limit + 1, .budget = budget }) catch return 0;
     return out.items.len;
 }
 
@@ -178,20 +186,20 @@ pub fn newBudget() glob.Budget {
 }
 
 /// How many paths `pattern` matches, capped at `count_limit + 1`.
-pub fn count(arena: std.mem.Allocator, pattern: []const u8) usize {
+pub fn count(arena: std.mem.Allocator, pattern: []const u8, opts: Opts) usize {
     var budget = newBudget();
-    return countBounded(arena, pattern, &budget);
+    return countBounded(arena, pattern, &budget, opts);
 }
 
 /// The hint text for the word under `cursor`, written into `buf`, or null
 /// when there is nothing to preview.
-pub fn hint(arena: std.mem.Allocator, buf: []u8, line: []const u8, cursor: usize) ?[]const u8 {
+pub fn hint(arena: std.mem.Allocator, buf: []u8, line: []const u8, cursor: usize, opts: Opts) ?[]const u8 {
     const word = wordAt(line, cursor) orelse return null;
     if (!isArgument(line, word.start)) return null;
     const pattern = patternOf(arena, line[word.start..word.end]) orelse return null;
     if (onNetwork(arena, pattern)) return null;
     var budget = newBudget();
-    const n = countBounded(arena, pattern, &budget);
+    const n = countBounded(arena, pattern, &budget, opts);
     // A walk cut short only knows a lower bound: say so, or say nothing.
     if (budget.truncated) {
         if (n == 0) return null;
@@ -267,18 +275,40 @@ test "counting matches and the hint text" {
     defer cleanup(dir, 5, "f");
 
     const all = try std.fmt.allocPrint(arena, "{s}/f*.txt", .{dir});
-    try testing.expectEqual(@as(usize, 5), count(arena, all));
+    try testing.expectEqual(@as(usize, 5), count(arena, all, .{}));
     const none = try std.fmt.allocPrint(arena, "{s}/g*", .{dir});
-    try testing.expectEqual(@as(usize, 0), count(arena, none));
+    try testing.expectEqual(@as(usize, 0), count(arena, none, .{}));
     var buf: [64]u8 = undefined;
     const line = try std.fmt.allocPrint(arena, "ls {s}/f*.txt", .{dir});
-    try testing.expectEqualStrings("  → 5 files", hint(arena, &buf, line, line.len).?);
+    try testing.expectEqualStrings("  → 5 files", hint(arena, &buf, line, line.len, .{}).?);
     const one = try std.fmt.allocPrint(arena, "ls {s}/f[0-0]*", .{dir});
-    try testing.expectEqualStrings("  → 1 file", hint(arena, &buf, one, one.len).?);
+    try testing.expectEqualStrings("  → 1 file", hint(arena, &buf, one, one.len, .{}).?);
     const miss = try std.fmt.allocPrint(arena, "ls {s}/g*", .{dir});
-    try testing.expectEqualStrings("  → no match", hint(arena, &buf, miss, miss.len).?);
-    try testing.expect(hint(arena, &buf, "ls plain", 8) == null);
-    try testing.expect(hint(arena, &buf, "ls *", 0) == null);
+    try testing.expectEqualStrings("  → no match", hint(arena, &buf, miss, miss.len, .{}).?);
+    try testing.expect(hint(arena, &buf, "ls plain", 8, .{}) == null);
+    try testing.expect(hint(arena, &buf, "ls *", 0, .{}) == null);
+}
+
+test "the preview follows dotglob, nocaseglob and extglob" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var dir_buf: [128]u8 = undefined;
+    const dir = try fixture(&dir_buf, 3, ".h");
+    defer cleanup(dir, 3, ".h");
+
+    // Only dot files exist: `*.txt` skips them unless dotglob is on.
+    const star = try std.fmt.allocPrint(arena, "{s}/*.txt", .{dir});
+    try testing.expectEqual(@as(usize, 0), count(arena, star, .{}));
+    try testing.expectEqual(@as(usize, 3), count(arena, star, .{ .dotglob = true }));
+    // The names are lower case: `.TXT` matches only under nocaseglob.
+    const upper = try std.fmt.allocPrint(arena, "{s}/.h*.TXT", .{dir});
+    try testing.expectEqual(@as(usize, 0), count(arena, upper, .{}));
+    try testing.expectEqual(@as(usize, 3), count(arena, upper, .{ .nocaseglob = true }));
+    // `@(...)` is an operator only under extglob.
+    const ext = try std.fmt.allocPrint(arena, "{s}/.h@(0|1).txt", .{dir});
+    try testing.expectEqual(@as(usize, 2), count(arena, ext, .{}));
+    try testing.expectEqual(@as(usize, 0), count(arena, ext, .{ .extglob = false }));
 }
 
 test "the count stops at the cap" {
@@ -291,10 +321,10 @@ test "the count stops at the cap" {
     defer cleanup(dir, total, "c");
 
     const pattern = try std.fmt.allocPrint(arena, "{s}/c*", .{dir});
-    try testing.expectEqual(@as(usize, count_limit + 1), count(arena, pattern));
+    try testing.expectEqual(@as(usize, count_limit + 1), count(arena, pattern, .{}));
     var buf: [64]u8 = undefined;
     const line = try std.fmt.allocPrint(arena, "ls {s}/c*", .{dir});
-    try testing.expectEqualStrings("  → 1000+ files", hint(arena, &buf, line, line.len).?);
+    try testing.expectEqualStrings("  → 1000+ files", hint(arena, &buf, line, line.len, .{}).?);
 }
 
 test "the walk is bounded, not only the matches" {
@@ -309,7 +339,7 @@ test "the walk is bounded, not only the matches" {
     // Nothing matches, so only the traversal cap stops the walk.
     const pattern = try std.fmt.allocPrint(arena, "{s}/*.unlikely", .{dir});
     var budget = newBudget();
-    try testing.expectEqual(@as(usize, 0), countBounded(arena, pattern, &budget));
+    try testing.expectEqual(@as(usize, 0), countBounded(arena, pattern, &budget, .{}));
     try testing.expect(budget.truncated);
     try testing.expect(budget.entries <= max_entries);
     // The literal path components each count as a directory too.
@@ -317,10 +347,10 @@ test "the walk is bounded, not only the matches" {
     // Cut short with nothing found: no hint at all, not "no match".
     var buf: [64]u8 = undefined;
     const line = try std.fmt.allocPrint(arena, "ls {s}/*.unlikely", .{dir});
-    try testing.expect(hint(arena, &buf, line, line.len) == null);
+    try testing.expect(hint(arena, &buf, line, line.len, .{}) == null);
     // Matches found before the cap are reported as many.
     const some = try std.fmt.allocPrint(arena, "ls {s}/u1*", .{dir});
-    try testing.expect(hint(arena, &buf, some, some.len) != null);
+    try testing.expect(hint(arena, &buf, some, some.len, .{}) != null);
 }
 
 fn skipAll(_: [:0]const u8) bool {
@@ -337,7 +367,7 @@ test "a directory the skip hook refuses is not listed" {
 
     const pattern = try std.fmt.allocPrint(arena, "{s}/s*", .{dir});
     var budget: glob.Budget = .{ .max_entries = max_entries, .max_dirs = max_dirs, .skip_dir = skipAll };
-    try testing.expectEqual(@as(usize, 0), countBounded(arena, pattern, &budget));
+    try testing.expectEqual(@as(usize, 0), countBounded(arena, pattern, &budget, .{}));
     try testing.expectEqual(@as(usize, 0), budget.entries);
     try testing.expect(budget.truncated);
 }
@@ -367,7 +397,7 @@ test "a pattern fanning out over directories stops at the directory cap" {
 
     const pattern = try std.fmt.allocPrint(arena, "{s}/*/*.x", .{root});
     var budget = newBudget();
-    _ = countBounded(arena, pattern, &budget);
+    _ = countBounded(arena, pattern, &budget, .{});
     try testing.expect(budget.truncated);
     try testing.expect(budget.dirs <= max_dirs);
 }
