@@ -29,6 +29,7 @@ fn storeFailure(ctx: Ctx, name: []const u8, err: store.StoreError) u8 {
     switch (err) {
         error.ReadonlyVariable => ctx.errFmt("wsh: universal: {s}: readonly variable\n", .{name}),
         error.CannotWrite => ctx.errFmt("wsh: universal: cannot write the store for {s}\n", .{name}),
+        error.StoreBusy => ctx.errFmt("wsh: universal: the store is locked by another shell; {s} not changed\n", .{name}),
         error.StoreUnreadable => ctx.errFmt("wsh: universal: cannot read the store (unreadable or too large); left untouched, {s} not changed\n", .{name}),
     }
     return 1;
@@ -175,8 +176,16 @@ pub fn path(ctx: Ctx) u8 {
     var arena_state = std.heap.ArenaAllocator.init(ctx.sh.gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    if (std.mem.eql(u8, sub, "add")) return pathAdd(ctx, arena);
-    if (std.mem.eql(u8, sub, "remove")) return pathRemove(ctx, arena);
+    if (std.mem.eql(u8, sub, "add") or std.mem.eql(u8, sub, "remove")) {
+        // The list is read, changed and stored back: hold the store lock
+        // across all of it so a concurrent shell's change is not lost.
+        const lock = store.acquire(ctx.sh, arena) catch {
+            ctx.err("wsh: path: the store is locked by another shell; nothing changed\n");
+            return 1;
+        };
+        defer lock.release();
+        return if (sub[0] == 'a') pathAdd(ctx, arena) else pathRemove(ctx, arena);
+    }
     if (std.mem.eql(u8, sub, "list") and ctx.argv.len == 2) return pathList(ctx, arena);
     ctx.err(path_usage);
     return 2;

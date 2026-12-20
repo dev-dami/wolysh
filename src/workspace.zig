@@ -516,13 +516,28 @@ fn runList(sh: *Shell, arena: Allocator, argv: []const []const u8, timeout_ms: i
     }
     sys.closeFd(fds[0]);
     read_open = false;
-    if (timed_out) {
-        proc.signalGroup(launched.pgid, .KILL);
-        proc.signalProcess(pid, .KILL);
-    }
-    _ = proc.waitPid(pid, 0);
-    if (timed_out) return null;
+    // The deadline is enforced on the process, not the pipe: a helper that
+    // closed stdout or flooded it may still be running. Wait without
+    // blocking, then kill the group and reap.
+    const exited = reapBy(pid, launched.pgid, deadline);
+    if (timed_out or !exited) return null;
     return output.items;
+}
+
+/// Waits for `pid` with `WNOHANG` until `deadline` (monotonic ms), then kills
+/// its group with SIGKILL and reaps it. True when it exited on its own in
+/// time. Never makes a blocking wait before the kill.
+fn reapBy(pid: i32, pgid: i32, deadline: i64) bool {
+    while (true) {
+        if (proc.waitPid(pid, linux.W.NOHANG) != null) return true;
+        if (nowMs() >= deadline) break;
+        const nap = linux.timespec{ .sec = 0, .nsec = 2_000_000 };
+        _ = linux.nanosleep(&nap, null);
+    }
+    proc.signalGroup(pgid, .KILL);
+    proc.signalProcess(pid, .KILL);
+    _ = proc.waitPid(pid, 0);
+    return false;
 }
 
 // --- parsers ----------------------------------------------------------------
@@ -1347,6 +1362,32 @@ test "turning python_venv off inside the project undoes the activation" {
     try testing.expect(sh.getEnv("VIRTUAL_ENV") == null);
 
     removeTree(arena, root);
+}
+
+test "a helper that closes stdout and keeps running is killed at the deadline" {
+    var state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    var sh = try Shell.initBare(testing.allocator);
+    defer sh.deinit();
+    try sh.setEnv("PATH", "/usr/bin:/bin");
+    const started = nowMs();
+    const out = try runList(&sh, arena, &.{ "/bin/sh", "-c", "exec 1>&-; sleep 30" }, 300);
+    try testing.expect(out == null);
+    try testing.expect(nowMs() - started < 1500);
+}
+
+test "a helper that floods its output is killed at the deadline" {
+    var state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    var sh = try Shell.initBare(testing.allocator);
+    defer sh.deinit();
+    try sh.setEnv("PATH", "/usr/bin:/bin");
+    const started = nowMs();
+    const out = try runList(&sh, arena, &.{ "/bin/sh", "-c", "trap '' PIPE; while :; do echo xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx 2>/dev/null; done" }, 300);
+    try testing.expect(out == null);
+    try testing.expect(nowMs() - started < 1500);
 }
 
 test "build.zig steps are scanned without running it" {

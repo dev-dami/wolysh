@@ -18,6 +18,8 @@
 
 const std = @import("std");
 const linux = std.os.linux;
+const posix = std.posix;
+const sys = @import("sys.zig");
 const Shell = @import("shell.zig").Shell;
 const fs = @import("fs.zig");
 const state = @import("agent/state.zig");
@@ -272,13 +274,70 @@ pub fn refresh(sh: *Shell) void {
     sync(sh);
 }
 
-pub const StoreError = error{ ReadonlyVariable, CannotWrite, StoreUnreadable };
+pub const StoreError = error{ ReadonlyVariable, CannotWrite, StoreUnreadable, StoreBusy };
 
 fn readFailure(err: ReadError) StoreError {
     return switch (err) {
         error.OutOfMemory => error.CannotWrite,
         error.StoreUnreadable => error.StoreUnreadable,
     };
+}
+
+// --- lock ----------------------------------------------------------------------
+
+/// The lock file's descriptor and how many holders (nested calls) use it.
+/// One descriptor serves nested `acquire` calls, because a second `flock`
+/// through another descriptor of this process would block against the first.
+var lock_fd: i32 = -1;
+var lock_depth: u32 = 0;
+
+/// Polling, not blocking, so a lock held by a stuck shell cannot hang this
+/// one: 2000 tries 1 ms apart is a 2 s bound. The short nap matters under
+/// contention: a holder that takes the lock again at once leaves only a brief
+/// gap, and a long nap would miss it every time.
+const lock_tries = 2000;
+const lock_nap_ns = 1_000_000;
+
+/// Held while the store is read, changed and written back, so concurrent
+/// shells do not lose each other's changes.
+pub const Lock = struct {
+    pub fn release(_: Lock) void {
+        if (lock_depth == 0) return;
+        lock_depth -= 1;
+        if (lock_depth != 0) return;
+        _ = linux.flock(lock_fd, posix.LOCK.UN);
+        sys.closeFd(lock_fd);
+        lock_fd = -1;
+    }
+};
+
+/// Takes an exclusive `flock` on a lock file beside the store. Never blocks
+/// for long: it polls up to `lock_tries` times, then fails
+/// with `StoreBusy` so the caller reports an error and writes nothing. With no
+/// store location there is nothing to protect, and the lock is a no-op.
+pub fn acquire(sh: *const Shell, arena: Allocator) error{StoreBusy}!Lock {
+    if (lock_depth > 0) {
+        lock_depth += 1;
+        return .{};
+    }
+    const path = storePath(sh, arena) orelse return .{};
+    const lock_path = std.fmt.allocPrintSentinel(arena, "{s}.lock", .{path}, 0) catch return error.StoreBusy;
+    history.makeParents(arena, lock_path) catch return error.StoreBusy;
+    const rc = linux.openat(linux.AT.FDCWD, lock_path.ptr, .{ .ACCMODE = .RDWR, .CREAT = true, .CLOEXEC = true }, 0o600);
+    if (linux.errno(rc) != .SUCCESS) return error.StoreBusy;
+    const fd: i32 = @intCast(rc);
+    var tries: u32 = 0;
+    while (tries < lock_tries) : (tries += 1) {
+        if (linux.errno(linux.flock(fd, posix.LOCK.EX | posix.LOCK.NB)) == .SUCCESS) {
+            lock_fd = fd;
+            lock_depth = 1;
+            return .{};
+        }
+        const nap = linux.timespec{ .sec = 0, .nsec = lock_nap_ns };
+        _ = linux.nanosleep(&nap, null);
+    }
+    sys.closeFd(fd);
+    return error.StoreBusy;
 }
 
 /// Sets a stored variable and the shell's copy. `exported` null keeps the
@@ -289,6 +348,8 @@ pub fn set(sh: *Shell, name: []const u8, value: []const u8, exported: ?bool, to_
     var arena_state = std.heap.ArenaAllocator.init(sh.gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
+    const lock = try acquire(sh, arena);
+    defer lock.release();
     const entries = readEntries(sh, arena) catch |err| return readFailure(err);
     var list: std.ArrayList(Entry) = .fromOwnedSlice(entries);
     var export_now = exported orelse false;
@@ -316,6 +377,8 @@ pub fn erase(sh: *Shell, name: []const u8, to_path: bool) StoreError!bool {
     var arena_state = std.heap.ArenaAllocator.init(sh.gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
+    const lock = try acquire(sh, arena);
+    defer lock.release();
     const entries = readEntries(sh, arena) catch |err| return readFailure(err);
     var list: std.ArrayList(Entry) = .empty;
     var found = false;

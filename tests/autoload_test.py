@@ -149,7 +149,7 @@ class AutoloadTests(unittest.TestCase):
         r = self.wsh("g", env={"wsh_function_path": str(target)})
         self.assertEqual(r.stdout, "g\n", r.stderr)
 
-    def test_funcsave_keeps_a_symlinked_target_and_is_world_readable(self):
+    def test_funcsave_keeps_a_symlinked_target(self):
         victim = self.home / "victim"
         victim.write_text("precious\n")
         self.funcs.mkdir(parents=True, exist_ok=True)
@@ -160,7 +160,21 @@ class AutoloadTests(unittest.TestCase):
         saved = self.funcs / "f.wsh"
         self.assertFalse(saved.is_symlink())
         self.assertIn("f() { echo saved", saved.read_text())
-        self.assertEqual(saved.stat().st_mode & 0o777, 0o644)
+
+    def test_funcsave_keeps_the_mode_of_an_existing_file(self):
+        self.funcs.mkdir(parents=True, exist_ok=True)
+        existing = self.funcs / "p.wsh"
+        existing.write_text("old\n")
+        existing.chmod(0o600)
+        r = self.wsh("p() { echo new; }; funcsave p")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("echo new", existing.read_text())
+        self.assertEqual(existing.stat().st_mode & 0o777, 0o600)
+
+    def test_funcsave_honours_a_restrictive_umask_for_a_new_file(self):
+        r = self.wsh("umask 077; q() { echo q; }; funcsave q")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual((self.funcs / "q.wsh").stat().st_mode & 0o777, 0o600)
 
     def test_funcsave_of_a_non_function_fails(self):
         r = self.wsh("funcsave nope; echo rc=$?")
