@@ -327,10 +327,16 @@ fn writeArgument(out: *std.Io.Writer, ctx: *Ctx, word: []const u8, check_path: b
         var colour: []const u8 = "";
         var end = i;
         if (c == '\'' or c == '"') {
-            const span = quoteEnd(word, i);
+            const span = quoteEnd(word, i, false);
             end = span.end;
             const closed = span.closed;
             colour = if (closed) ctx.theme.quote.orElse(yellow) else ctx.err();
+        } else if (c == '$' and i + 1 < word.len and word[i + 1] == '\'') {
+            // `$'...'` is ANSI-C quoting: a backslash escapes the next
+            // character, so `\'` does not close it, as in the lexer.
+            const span = quoteEnd(word, i + 1, true);
+            end = span.end;
+            colour = if (span.closed) ctx.theme.quote.orElse(yellow) else ctx.err();
         } else if (c == '$') {
             end = variableEnd(word, i);
             colour = blue;
@@ -353,11 +359,11 @@ fn writeArgument(out: *std.Io.Writer, ctx: *Ctx, word: []const u8, check_path: b
 
 /// Where the quote opened at `start` ends, and whether an unescaped closing
 /// quote was found (`"abc\"` runs to the end of the word, still open).
-fn quoteEnd(word: []const u8, start: usize) struct { end: usize, closed: bool } {
+fn quoteEnd(word: []const u8, start: usize, ansi_c: bool) struct { end: usize, closed: bool } {
     const quote = word[start];
     var i = start + 1;
     while (i < word.len) : (i += 1) {
-        if (quote == '"' and word[i] == '\\' and i + 1 < word.len) {
+        if ((quote == '"' or ansi_c) and word[i] == '\\' and i + 1 < word.len) {
             i += 1;
             continue;
         }
@@ -467,6 +473,13 @@ test "unterminated quotes and stray brackets use the error colour" {
     const escaped = try renderToString(&sh, "echo \"abc\\\"");
     defer std.testing.allocator.free(escaped);
     try std.testing.expect(std.mem.indexOf(u8, escaped, red ++ "\"abc\\\"" ++ reset) != null);
+
+    // In `$'...'` a backslash-escaped single quote does not close it either,
+    // and the real closing quote is not an error.
+    const ansi = try renderToString(&sh, "echo $'it\\'s'");
+    defer std.testing.allocator.free(ansi);
+    try std.testing.expect(std.mem.indexOf(u8, ansi, yellow ++ "$'it\\'s'" ++ reset) != null);
+    try std.testing.expect(std.mem.indexOf(u8, ansi, red) == null);
 
     const closed = try renderToString(&sh, "echo 'abc'");
     defer std.testing.allocator.free(closed);
