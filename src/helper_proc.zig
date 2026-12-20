@@ -239,6 +239,17 @@ pub fn pidAlive(pid: i32) bool {
     return linux.errno(linux.kill(pid, @enumFromInt(0))) == .SUCCESS and !isZombie(pid);
 }
 
+/// Test helper: poll until `pid` is gone (a zombie counts as gone), up to 3 s.
+/// A SIGKILLed process disappears asynchronously, and under load a one-shot
+/// check right after the kill can still see it.
+pub fn expectGone(pid: i32) !void {
+    var tries: usize = 0;
+    while (pidAlive(pid) and tries < 600) : (tries += 1) {
+        _ = linux.nanosleep(&.{ .sec = 0, .nsec = 5_000_000 }, null);
+    }
+    try testing.expect(!pidAlive(pid));
+}
+
 fn isZombie(pid: i32) bool {
     var buf: [64]u8 = undefined;
     const path = std.fmt.bufPrintZ(&buf, "/proc/{d}/stat", .{pid}) catch return false;
@@ -288,11 +299,7 @@ fn expectKilled(name: []const u8, script_text: []const u8, timeout_ms: i64) !voi
     const pid = try readPid(pidfile);
     // SIGKILL is delivered asynchronously; give the kernel a moment to tear
     // the process down.
-    var tries: usize = 0;
-    while (pidAlive(pid) and tries < 100) : (tries += 1) {
-        _ = linux.nanosleep(&.{ .sec = 0, .nsec = 5_000_000 }, null);
-    }
-    try testing.expect(!pidAlive(pid));
+    try expectGone(pid);
     try expectNoChildren();
 }
 
@@ -336,11 +343,7 @@ test "with SIGCHLD ignored the leader is still ours and the group is killed" {
     _ = run(arena, "/bin/sh", &.{ "sh", script }, try testEnvp(arena), .{ .timeout_ms = 400, .max_output = 4096 });
     try testing.expect(monotonicMs() - started < 2500);
     const pid = try readPid(pidfile);
-    var tries: usize = 0;
-    while (pidAlive(pid) and tries < 600) : (tries += 1) {
-        _ = linux.nanosleep(&.{ .sec = 0, .nsec = 5_000_000 }, null);
-    }
-    try testing.expect(!pidAlive(pid));
+    try expectGone(pid);
     // The leader was reaped by us, and the ignore is back.
     try expectNoChildren();
     var now: linux.Sigaction = undefined;

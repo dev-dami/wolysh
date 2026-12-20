@@ -786,12 +786,7 @@ test "a handler that closes stdout and keeps running is killed at the deadline" 
     const child = try std.fmt.parseInt(i32, std.mem.trim(u8, bytes, " \n"), 10);
     // A zombie counts as dead (kill(pid, 0) succeeds on one); a live process
     // does not.
-    var tries: usize = 0;
-    while (tries < 100) : (tries += 1) {
-        if (!helper_proc.pidAlive(child)) break;
-        _ = linux.nanosleep(&.{ .sec = 0, .nsec = 5_000_000 }, null);
-    }
-    try testing.expect(!helper_proc.pidAlive(child));
+    try helper_proc.expectGone(child);
     try helper_proc.expectNoChildren();
 }
 
