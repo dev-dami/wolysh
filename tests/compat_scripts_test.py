@@ -362,6 +362,84 @@ class CommandStringTests(unittest.TestCase):
         self.assertEqual(out[0][1], b"5\n7\n127\n")
 
 
+class ExecLastCommandTests(unittest.TestCase):
+    """`-c` execs its last simple external command, as Bash does: the parent
+    sees the program's own exit or signal, and its `$PPID` is the shell's
+    parent. Anything the shell must still do afterwards (a trap, a redirect,
+    a command after it) keeps the fork."""
+
+    KILL = 'sh -c "kill -9 \\$\\$"'
+    PPID = 'echo shell=$$; sh -c \'echo ppid=$PPID\''
+
+    def run_both(self, script, flags=()):
+        out = []
+        for command in ([BASH, *flags, "-c", script], [str(SHELL), "--no-config", *flags, "-c", script]):
+            done = subprocess.run(command, env=ENV, capture_output=True, stdin=subprocess.DEVNULL, timeout=20, check=False)
+            out.append(done)
+        return out
+
+    def status(self, script, flags=()):
+        bash, wsh = self.run_both(script, flags)
+        self.assertEqual(wsh.returncode, bash.returncode, script)
+        return wsh.returncode
+
+    def parent_is_shell(self, script, flags=()):
+        """True when the last command's `$PPID` is the shell, not its parent."""
+        answers = []
+        for done in self.run_both(script, flags):
+            shell = re.search(rb"shell=(\d+)", done.stdout)
+            ppid = re.search(rb"ppid=(\d+)", done.stdout)
+            self.assertTrue(shell and ppid, (script, done.stdout))
+            answers.append(shell.group(1) == ppid.group(1))
+        self.assertEqual(answers[1], answers[0], script)
+        return answers[1]
+
+    def test_signal_status_reaches_the_parent(self):
+        # Killed by 9 means the parent sees the signal, not a shell's 128+9.
+        self.assertEqual(self.status(self.KILL), -9)
+        self.assertEqual(self.status(self.KILL, ("-i",)), -9)
+        self.assertEqual(self.status(self.KILL + "\n"), -9)
+        self.assertEqual(self.status(self.KILL + " # comment"), -9)
+        self.assertEqual(self.status("true; " + self.KILL), -9)
+        self.assertEqual(self.status("true\n" + self.KILL), -9)
+        self.assertEqual(self.status("true && " + self.KILL), -9)
+        self.assertEqual(self.status("false || " + self.KILL), -9)
+
+    def test_last_command_parent_is_the_shells_parent(self):
+        self.assertFalse(self.parent_is_shell(self.PPID))
+        self.assertFalse(self.parent_is_shell(self.PPID, ("-i",)))
+        self.assertFalse(self.parent_is_shell("true; " + self.PPID))
+
+    def test_the_shell_stays_when_it_has_more_to_do(self):
+        self.assertEqual(self.status(f"trap 'echo bye' EXIT; {self.KILL}"), 137)
+        self.assertEqual(self.status(f"trap '' EXIT; {self.KILL}"), 137)
+        self.assertEqual(self.status(f"trap 'echo e' ERR; {self.KILL}"), 137)
+        self.assertEqual(self.status(f"trap 'echo x' INT; {self.KILL}"), 137)
+        self.assertEqual(self.status(f"{self.KILL} >/dev/null"), 137)
+        self.assertEqual(self.status(f"true | {self.KILL}"), 137)
+        self.assertEqual(self.status(f"{{ {self.KILL}; }}"), 137)
+        self.assertEqual(self.status(f"({self.KILL})"), 137)
+        self.assertEqual(self.status(f"! {self.KILL}"), 0)
+        self.assertEqual(self.status(f"eval '{self.KILL}'"), 137)
+        self.assertTrue(self.parent_is_shell("trap 'true' EXIT; " + self.PPID))
+
+    def test_a_chain_beyond_the_first_list_keeps_the_fork(self):
+        # `true; true && K` is not a lone `&&` list, so Bash forks for K.
+        self.assertEqual(self.status("true; true && " + self.KILL), 137)
+        self.assertEqual(self.status(f"true && {self.KILL} || true"), 0)
+        self.assertEqual(self.status("true && true; " + self.KILL), -9)
+
+    def test_a_script_file_does_not_exec(self):
+        with tempfile.TemporaryDirectory() as workdir:
+            codes = []
+            for command in ([BASH], [str(SHELL), "--no-config"]):
+                path = pathlib.Path(workdir) / "k.sh"
+                path.write_text(self.KILL + "\n")
+                done = subprocess.run([*command, str(path)], env=ENV, capture_output=True, stdin=subprocess.DEVNULL, timeout=20, check=False)
+                codes.append(done.returncode)
+            self.assertEqual(codes, [137, 137])
+
+
 class JobTableTests(unittest.TestCase):
     """The `jobs` listing, `jobs -l`, the `+` and `-` marks and fg/bg without
     job control must match bash, under -c and as a script file."""

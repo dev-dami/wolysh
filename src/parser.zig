@@ -179,17 +179,19 @@ pub const Parser = struct {
     }
 
     pub fn parseProgram(self: *Parser) Error!ast.Program {
-        return .{ .stmts = try self.parseAll() };
+        var tail: ast.Tail = .{};
+        const stmts = try self.parseAll(&tail);
+        return .{ .stmts = stmts, .tail = tail };
     }
 
     /// Parses the statements of `src` only; used by `eval` and the REPL.
     pub fn parseBlockSource(self: *Parser) Error!ast.Block {
-        return .{ .stmts = try self.parseAll() };
+        return .{ .stmts = try self.parseAll(null) };
     }
 
-    fn parseAll(self: *Parser) Error![]ast.Stmt {
+    fn parseAll(self: *Parser, tail: ?*ast.Tail) Error![]ast.Stmt {
         var stmts: std.ArrayList(ast.Stmt) = .empty;
-        try self.parseStmtList(&stmts);
+        if (tail) |t| try self.parseTopList(&stmts, t) else try self.parseStmtList(&stmts);
         if (self.heredoc_failed) return error.SyntaxError;
         if (self.tok.tag != .eof) {
             if (self.tok.tag == .word) return self.fail("unexpected keyword");
@@ -314,6 +316,41 @@ pub const Parser = struct {
         }
     }
 
+    /// `parseStmtList` for a whole text, also noting how its last statement
+    /// sits in it (`ast.Tail`).
+    fn parseTopList(self: *Parser, out: *std.ArrayList(ast.Stmt), tail: *ast.Tail) Error!void {
+        var line_start = true;
+        var after_amp = false;
+        while (true) {
+            self.setMode(.word);
+            var newlines: usize = 0;
+            var last_newline: usize = 0;
+            while (self.tok.tag == .newline or self.tok.tag == .semi) {
+                if (self.tok.tag == .newline) {
+                    newlines += 1;
+                    last_newline = self.tok.start;
+                }
+                self.advance();
+            }
+            if (newlines != 0) {
+                line_start = true;
+                after_amp = false;
+            }
+            if (self.atListEnd()) {
+                // Bash reads the newline that ends the last line with it;
+                // anything after that is more text, even a comment.
+                tail.at_end = self.tok.tag == .eof and
+                    (newlines == 0 or (newlines == 1 and last_newline + 1 == self.lex.src.len));
+                break;
+            }
+            const stmt = try self.parseStmt();
+            try out.append(self.arena, stmt);
+            tail.* = .{ .starts_line = line_start, .after_amp = after_amp };
+            line_start = false;
+            after_amp = endsWithAmp(stmt);
+        }
+    }
+
     fn parseStmt(self: *Parser) Error!ast.Stmt {
         if (self.tok.tag == .invalid) return self.fail("unexpected character");
         for (keywords) |kw| {
@@ -348,6 +385,15 @@ pub const Parser = struct {
             return .{ .pipeline = try self.parseLinks(.{ .commands = commands, .line = stmt.fn_decl.line }) };
         }
         return .{ .pipeline = try self.parseCommandChain() };
+    }
+
+    fn endsWithAmp(stmt: ast.Stmt) bool {
+        const chain = switch (stmt) {
+            .pipeline => |chain| chain,
+            else => return false,
+        };
+        if (chain.links.len != 0) return chain.links[chain.links.len - 1].pipeline.background;
+        return chain.background;
     }
 
     fn parseCommandChain(self: *Parser) Error!ast.Pipeline {
@@ -2498,4 +2544,25 @@ test "here-documents inside compound commands and their conditions" {
     try std.testing.expectEqualStrings("in condition\n", branch.cond.list.?[0].pipeline.commands[0].redirects[0].body);
     try std.testing.expectEqualStrings("in body\n", branch.then.stmts[0].pipeline.commands[0].redirects[0].body);
     try std.testing.expectEqualStrings("loop input\n", prog.stmts[1].pipeline.commands[0].redirects[0].body);
+}
+
+test "a text records how its last statement ends, for -c" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const Case = struct { src: []const u8, tail: ast.Tail };
+    const cases = [_]Case{
+        .{ .src = "a", .tail = .{ .at_end = true, .starts_line = true } },
+        .{ .src = "a\n", .tail = .{ .at_end = true, .starts_line = true } },
+        .{ .src = "a\n\n", .tail = .{ .starts_line = true } },
+        .{ .src = "a\n# c", .tail = .{ .starts_line = true } },
+        .{ .src = "x; a ; # c", .tail = .{ .at_end = true } },
+        .{ .src = "x & a", .tail = .{ .at_end = true, .after_amp = true } },
+        .{ .src = "x &\na && b", .tail = .{ .at_end = true, .starts_line = true } },
+    };
+    for (cases) |c| {
+        var p = Parser.init(arena, c.src);
+        const prog = try p.parseProgram();
+        try std.testing.expectEqual(c.tail, prog.tail);
+    }
 }

@@ -152,6 +152,12 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ### Fixed
 
+- `wsh -c` (and `-i -c`) now execs its last simple external command, as
+  Bash does when nothing is left to do after it: the parent sees the
+  program's own exit or signal (not `128+n`), and the program's `$PPID` is
+  the shell's parent. The shell keeps the fork when an `EXIT`, `ERR` or
+  signal trap is set, the command has a redirection, or it is not the last
+  top-level command (a pipeline, `&&` chain after a list, or a script file).
 - A background job killed by a signal is reported as Bash reports it. A
   shell without a terminal prints `NAME: line N: 4242 Killed  cmd` at the
   next line it reads (or at the end of the text), for `jobs`, `wait` and
