@@ -607,7 +607,7 @@ class PtySession:
             if not chunk:
                 break
             out += chunk
-            if until is not None and until in out:
+            if until is not None and until.encode() in out:
                 break
         return out.decode("utf-8", "replace")
 
