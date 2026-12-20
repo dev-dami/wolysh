@@ -312,10 +312,26 @@ class ConcurrentWrites(UniversalCase):
             start = time.monotonic()
             r = self.wsh("universal X=1; echo rc=$?")
             elapsed = time.monotonic() - start
-        self.assertLess(elapsed, 5)
+        self.assertLess(elapsed, 12)
         self.assertEqual(r.stdout, "rc=1\n", r.stderr)
         self.assertIn("locked", r.stderr)
         self.assertFalse(self.store.exists())
+
+    def test_a_lock_held_for_a_few_seconds_is_waited_out(self):
+        # Another shell's burst of fsynced writes can hold the lock for
+        # seconds on a loaded machine, so a short wait must not give up.
+        import fcntl
+        import time
+        self.store.parent.mkdir(parents=True)
+        with open(str(self.store) + ".lock", "w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            p = subprocess.Popen([str(SHELL), "--no-config", "-c", "universal X=1; echo rc=$?"],
+                                 env=self.env(), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            time.sleep(3)
+            fcntl.flock(lock, fcntl.LOCK_UN)
+        out, err = p.communicate(timeout=20)
+        self.assertEqual(out, "rc=0\n", err)
+        self.assertIn("\tX\t", self.store.read_text())
 
     def test_a_failed_path_add_leaves_path_alone_and_a_retry_adds_it(self):
         import fcntl

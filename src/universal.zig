@@ -315,11 +315,20 @@ var lock_fd: i32 = -1;
 var lock_depth: u32 = 0;
 
 /// Polling, not blocking, so a lock held by a stuck shell cannot hang this
-/// one: 2000 tries 1 ms apart is a 2 s bound. The short nap matters under
-/// contention: a holder that takes the lock again at once leaves only a brief
-/// gap, and a long nap would miss it every time.
-const lock_tries = 2000;
+/// one: it gives up after `lock_wait_ms` of wall-clock time. The bound is
+/// measured on the clock, not counted in tries, and is long enough for
+/// another shell's burst of fsynced writes (each holds the lock) on a loaded
+/// machine; 2 s was not, and a shell lost the race to a burst of 50 writes.
+/// The short nap matters under contention: a holder that takes the lock again
+/// at once leaves only a brief gap, and a long nap would miss it every time.
+const lock_wait_ms = 8000;
 const lock_nap_ns = 1_000_000;
+
+fn monotonicMs() u64 {
+    var ts: linux.timespec = undefined;
+    if (linux.errno(linux.clock_gettime(.MONOTONIC, &ts)) != .SUCCESS) return 0;
+    return @as(u64, @intCast(ts.sec)) * 1000 + @as(u64, @intCast(ts.nsec)) / 1_000_000;
+}
 
 /// Held while the store is read, changed and written back, so concurrent
 /// shells do not lose each other's changes.
@@ -353,7 +362,7 @@ pub fn lockFailure(arena: Allocator) []const u8 {
 }
 
 /// Takes an exclusive `flock` on a lock file beside the store. Never blocks
-/// for long: when another shell holds it, it polls up to `lock_tries` times,
+/// for long: when another shell holds it, it polls for `lock_wait_ms`,
 /// then fails with `StoreBusy` so the caller reports an error and writes
 /// nothing. Any other failure (the lock file cannot be created, a permission
 /// or read-only error, `ENOLCK`) is not contention: it fails at once with
@@ -371,8 +380,10 @@ pub fn acquire(sh: *const Shell, arena: Allocator) error{ StoreBusy, LockUnavail
     const open_err = linux.errno(rc);
     if (open_err != .SUCCESS) return lockFailed("open the lock file", open_err);
     const fd: i32 = @intCast(rc);
+    // The try count only guards a clock that cannot be read.
+    const deadline = monotonicMs() + lock_wait_ms;
     var tries: u32 = 0;
-    while (tries < lock_tries) : (tries += 1) {
+    while (tries < lock_wait_ms and monotonicMs() <= deadline) : (tries += 1) {
         const err = linux.errno(linux.flock(fd, posix.LOCK.EX | posix.LOCK.NB));
         if (err == .SUCCESS) {
             lock_fd = fd;
