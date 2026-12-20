@@ -645,6 +645,12 @@ fn takeControllingTerminal(sh: *Shell, tty_fd: i32) void {
 }
 
 fn setupPaths(sh: *Shell, gpa: std.mem.Allocator) !void {
+    // From the incoming environment, before the universal store or the config
+    // can export XDG_CONFIG_HOME or HOME: `wsh config` resolves it the same way.
+    if (settingsPath(sh)) |p| {
+        if (sh.settings_path.len != 0) sh.gpa.free(sh.settings_path);
+        sh.settings_path = p;
+    }
     const home = sh.getEnv("HOME") orelse return;
 
     const config_dir = sh.getEnv("XDG_CONFIG_HOME") orelse
@@ -683,10 +689,8 @@ fn loadConfig(sh: *Shell) void {
 /// environment first, so a config that changes XDG_CONFIG_HOME or HOME cannot
 /// redirect it: `wsh config` resolves the path the same way.
 fn loadUserSettings(sh: *Shell) void {
-    const path = settingsPath(sh);
-    defer if (path) |p| sh.gpa.free(p);
     loadConfig(sh);
-    if (path) |p| loadSettings(sh, p);
+    if (sh.settings_path.len != 0) loadSettings(sh, sh.settings_path);
 }
 
 fn settingsPath(sh: *Shell) ?[:0]u8 {

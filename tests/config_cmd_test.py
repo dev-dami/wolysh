@@ -324,6 +324,16 @@ class ConfigCommandTests(unittest.TestCase):
         r = self.interactive('echo "$color_command"')
         self.assertEqual(r.stdout, "red\n", r.stderr)
 
+    def test_an_exported_universal_xdg_config_home_does_not_redirect_settings(self):
+        self.assertEqual(self.wsh("set", "color_command", "red").returncode, 0)
+        other = self.home / "other"
+        (other / "wsh").mkdir(parents=True)
+        (other / "wsh" / "settings.wsh").write_text("let color_command = 'blue'\n")
+        store = self.home / "cfg" / "wsh" / "universal"
+        store.write_text(f"x\tXDG_CONFIG_HOME\t{other}\n")
+        r = self.interactive('echo "$XDG_CONFIG_HOME|$color_command"')
+        self.assertEqual(r.stdout, f"{other}|red\n", r.stderr)
+
     # E11: the size limit, on load and on write.
 
     def test_an_oversized_settings_file_is_skipped_on_load_with_a_warning(self):
