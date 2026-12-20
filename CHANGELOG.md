@@ -9,6 +9,13 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ### Added
 
+- History records the git branch (read from `HEAD`, no git process, none
+  outside a repository or when detached) in a side line `=@TAG<TAB>BRANCH`
+  after the entry, and suggestions entered on the branch now checked out
+  outrank those from another branch of the same project. The file stays
+  format v3, so an older wsh reads it and appends to it as before; it skips
+  the branch lines and loses them only when it trims or forgets entries. The
+  branch is looked up again at each prompt, so a `git init` shows at once.
 - Confidence-aware completion while typing. `let autocomplete = "auto"` (the
   new default) shows only the inline suggestion when one candidate
   dominates, a compact list of up to `autocomplete_rows` rows (new, default

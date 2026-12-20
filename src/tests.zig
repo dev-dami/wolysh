@@ -15,6 +15,7 @@ test {
     _ = @import("builtins/out.zig");
     _ = @import("builtins/ports.zig");
     _ = @import("command_suggest.zig");
+    _ = @import("gitbranch.zig");
     _ = @import("history.zig");
     _ = @import("shell.zig");
     _ = @import("expand.zig");

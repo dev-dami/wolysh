@@ -171,8 +171,9 @@ entries that start with what you typed, wsh scores each one by how recently it
 was entered (halving every week), how often it was entered (each doubling
 counts), whether it was entered in the current directory, in a directory of
 the same project (this one, or under it, or above it), or right after the
-command you just ran there, whether it succeeded, and what you did the last
-time it was offered. The highest score wins and equal scores go to the newest
+command you just ran there, whether it was entered on the git branch that is
+checked out now (within the same project), whether it succeeded, and what you
+did the last time it was offered. The highest score wins and equal scores go to the newest
 entry, so a workflow you repeat in a repository, `zig build test` after
 `zig fmt` for example, comes up before a one-off you typed once. A command
 whose latest run exited non-zero is suggested only when no successful command
@@ -187,9 +188,21 @@ That feedback lives in the session and in
 `$XDG_DATA_HOME/wsh/history.feedback` beside the history file, one append-only
 line per reaction, compacted when the shell starts or when it grows past a few
 hundred lines (under the history lock, so notes from other shells are kept);
-only its last megabyte is read. The history file itself is
-unchanged: format v3 has no field for the git branch, so two checkouts of one
-repository are told apart by directory only.
+only its last megabyte is read.
+
+The history file (format v3) records the git branch with each entry, so two
+branches of one checkout are told apart, which the directory alone cannot do.
+wsh reads the branch from the repository's `HEAD` (walking up from the current
+directory to `.git`, a directory or the `gitdir:` file of a linked worktree)
+and runs no git. It costs one `stat` per suggestion and a read only when
+`HEAD` changes. The branch is empty outside a repository and on a detached
+`HEAD`, and an entry with no branch gets no branch boost. The branch is stored
+in a side line after the entry (`=@TAG`, tab, branch), which a v3 wsh skips, so
+an older wsh sharing the file reads and appends to it unharmed; it loses the
+branches only if it trims or forgets entries and rewrites the file. The
+repository is looked at again before each prompt, so a `git init` in the
+current directory is seen at once. Older history files (v2 and plain) load as
+they are and are rewritten as v3 the first time a command is saved.
 
 When no history entry matches, the suggestion is what Tab would insert, if
 that is unambiguous: the rest of a file, directory, command or variable name,

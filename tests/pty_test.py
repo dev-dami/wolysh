@@ -6,6 +6,7 @@ import re
 import select
 import signal
 import socket
+import subprocess
 import sys
 import tempfile
 import time
@@ -229,10 +230,33 @@ def main():
     with open(os.path.join(s.data_home.name, "data", "wsh", "history"), "rb") as history_file:
         saved = history_file.read()
     check(
-        "history file is v3 with status lines",
-        saved.startswith(b"#wsh-history v3\n") and b"\n=" in saved and b"\t/tmp\techo rank-there\n" in saved,
+        "history file is v3 with status lines and no branch line outside a repository",
+        saved.startswith(b"#wsh-history v3\n") and b"\n=" in saved and b"\t/tmp\techo rank-there\n=@" not in saved and b"\t/tmp\techo rank-there\n" in saved,
         repr(saved[-300:]),
     )
+    # Inside a repository the entry records the branch HEAD names (none when
+    # HEAD is detached), found without running git.
+    head_ref = ""
+    try:
+        branch_out = subprocess.run(
+            ["git", "-C", ROOT, "symbolic-ref", "--quiet", "--short", "HEAD"], capture_output=True, text=True
+        )
+        head_ref = branch_out.stdout.strip() if branch_out.returncode == 0 else ""
+        in_repo = subprocess.run(["git", "-C", ROOT, "rev-parse", "--git-dir"], capture_output=True).returncode == 0
+    except OSError:
+        in_repo = False
+    if in_repo:
+        want = f"\t{ROOT}\techo rank-here\n=@".encode()
+        if head_ref:
+            want_branch = f"\t{head_ref}\n".encode()
+        else:
+            want_branch = b""
+        if head_ref:
+            check(
+                "history records the git branch of the directory in a side line",
+                want in saved and want_branch in saved,
+                repr(want) + " in " + repr(saved[-400:]),
+            )
 
     # 3c. a command entered over and over outranks a newer one-off, and taking
     # the suggestion is written down as feedback for the next session.
