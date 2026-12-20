@@ -1681,11 +1681,20 @@ pub const Shell = struct {
         self.forgetFinishedCoprocs();
     }
 
-    /// A forked stage cannot reap the shell's children, so `jobs` inside a
-    /// pipeline or `$(...)` would still see finished jobs as running. With
-    /// `-c`, where Bash has already dropped them by then, reap before forking.
+    /// With `-c` and no job control (`set -m`), Bash drops a finished job
+    /// from the table as soon as it is reaped, so `jobs`, `wait %N` and
+    /// `kill %N` no longer find it (a script file keeps it until it has been
+    /// reported). `wait $pid` still reports its remembered status. This reaps
+    /// and drops; the job builtins call it first, and pipelines and `$(...)`
+    /// call it before forking, since a forked stage cannot reap the shell's
+    /// children and would still see the finished jobs as running.
     pub fn reapForCommandString(self: *Shell) void {
-        if (self.command_string and !self.interactive and !self.job_control and self.jobs.count() != 0) self.reapJobs();
+        if (!self.command_string or self.interactive or self.job_control or self.jobs.count() == 0) return;
+        self.reapJobs();
+        for (self.jobs.jobs.items) |*job| {
+            if (job.state == .done) job.notified = true;
+        }
+        self.jobs.sweep(self.gpa);
     }
 
     /// A coprocess that has exited loses its `NAME` and `NAME_PID` variables
@@ -1718,9 +1727,12 @@ pub const Shell = struct {
     }
 
     /// Reaps finished jobs when a coprocess is running, so an exited one
-    /// drops its variables. Callers pick the points where Bash reaps.
+    /// drops its variables. Callers pick the points where Bash reaps. A
+    /// script also drops the jobs `wait %N` has reported here, as Bash's
+    /// `cleanup_dead_jobs` does, so they stay findable only until then.
     pub fn reapCoprocs(self: *Shell) void {
         if (self.coproc_list.items.len != 0) self.reapJobs();
+        if (!self.interactive) self.jobs.sweep(self.gpa);
     }
 
     fn coprocAlive(self: *const Shell, pid: i32) bool {

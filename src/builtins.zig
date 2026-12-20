@@ -593,6 +593,10 @@ fn finishJob(ctx: Ctx, job: *jobs.Job) u8 {
 
 fn builtinWait(ctx: Ctx) u8 {
     ctx.sh.reapJobs();
+    // With `-c`, a job reaped before `wait` ran is already gone, so `wait %1`
+    // and `wait -n` report 127 for it, as in Bash; `wait $pid` still finds
+    // its remembered status.
+    ctx.sh.reapForCommandString();
 
     // `-n` returns the next job to finish; `-p VAR` stores the pid it waited
     // for; `-f` waits for termination, which is what plain `wait` does here.
@@ -657,7 +661,9 @@ fn builtinWait(ctx: Ctx) u8 {
             for (ctx.sh.jobs.jobs.items) |*job| {
                 if (selected.items.len != 0 and std.mem.indexOfScalar(u32, selected.items, job.id) == null) continue;
                 if (job.state == .running) running = true;
-                if (job.state != .done) continue;
+                // A job already reported (by `wait %N` earlier on a script's
+                // line) is skipped, as Bash skips notified jobs.
+                if (job.state != .done or job.notified) continue;
                 const status = job.status;
                 if (pid_var) |name| ctx.sh.setVar(name, .{ .int = job.last_pid }) catch {};
                 const job_index = ctx.sh.jobs.indexOf(job).?;
@@ -670,10 +676,18 @@ fn builtinWait(ctx: Ctx) u8 {
     }
 
     if (index >= ctx.argv.len) {
+        // A bare `wait` discards the statuses of every finished job, as Bash
+        // does (POSIX allows it): `wait $pid` afterwards reports 127. A
+        // non-interactive shell keeps the `$!` job, unless it had already
+        // been reported, so `wait $!` still works.
         for (ctx.sh.jobs.jobs.items) |*job| {
+            const reported = job.notified;
             _ = finishJob(ctx, job);
+            if (job.state != .done) continue;
+            job.notified = ctx.sh.interactive or reported or job.last_pid != ctx.sh.last_bg_pid;
         }
         ctx.sh.jobs.sweep(ctx.sh.gpa);
+        ctx.sh.jobs.forgetFinished();
         return 0;
     }
 
@@ -707,7 +721,7 @@ fn builtinWait(ctx: Ctx) u8 {
             } else if (proc.waitPid(number, 0)) |st| {
                 status = st.exitCode();
             } else {
-                ctx.errFmt("wsh: wait: {s}: not a child of this shell\n", .{spec});
+                ctx.errFmt("wsh: wait: pid {d} is not a child of this shell\n", .{number});
                 status = 127;
             }
             continue;
@@ -721,7 +735,9 @@ fn builtinWait(ctx: Ctx) u8 {
         if (pid_var) |name| ctx.sh.setVar(name, .{ .int = job.last_pid }) catch {};
         status = finishJob(ctx, job);
     }
-    ctx.sh.jobs.sweep(ctx.sh.gpa);
+    // A script keeps the jobs it waited for until the line ends (`runList`
+    // sweeps them there), as Bash does; with `-c` or interactively they go now.
+    if (ctx.sh.interactive or ctx.sh.command_string) ctx.sh.jobs.sweep(ctx.sh.gpa);
     return status;
 }
 
@@ -762,6 +778,8 @@ fn builtinKill(ctx: Ctx) u8 {
     }
 
     var delivered = false;
+    // With `-c`, a job already reaped is gone, as in Bash: `kill %1` fails.
+    ctx.sh.reapForCommandString();
     for (ctx.argv[index..]) |target| {
         if (target.len != 0 and target[0] == '%') {
             const job = resolveJob(ctx, target) orelse {
@@ -1265,31 +1283,47 @@ test "wait with no jobs succeeds and rejects unknown specs" {
 }
 
 test "wait blocks on a named job and reports its status" {
-    for ([_]bool{ false, true }) |pre_reap| {
-        var sh = try Shell.initBare(std.testing.allocator);
-        defer sh.deinit();
+    // A script keeps the job `wait %1` reported until the line ends (where
+    // `reapCoprocs` sweeps it); with `-c` it goes at once, and a job reaped
+    // before `wait` ran is already gone, as in Bash.
+    for ([_]bool{ false, true }) |command_string| {
+        for ([_]bool{ false, true }) |pre_reap| {
+            var sh = try Shell.initBare(std.testing.allocator);
+            defer sh.deinit();
+            sh.command_string = command_string;
 
-        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
-        defer arena_state.deinit();
-        const arena = arena_state.allocator();
+            var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+            defer arena_state.deinit();
+            const arena = arena_state.allocator();
 
-        const exec = try arena.create(proc.Exec);
-        exec.* = .{
-            .path = "/bin/sh",
-            .argv = try proc.buildArgv(arena, &.{ "sh", "-c", "exit 7" }),
-            .envp = try proc.buildArgv(arena, &.{"PATH=/usr/bin:/bin"}),
-        };
-        const launched = try proc.launch(arena, &.{.{ .exec = exec }}, .{ .new_group = false });
-        _ = try sh.jobs.add(testing.allocator, launched.pgid, launched.pids, "sh -c exit 7", false);
+            const exec = try arena.create(proc.Exec);
+            exec.* = .{
+                .path = "/bin/sh",
+                .argv = try proc.buildArgv(arena, &.{ "sh", "-c", "exit 7" }),
+                .envp = try proc.buildArgv(arena, &.{"PATH=/usr/bin:/bin"}),
+            };
+            const launched = try proc.launch(arena, &.{.{ .exec = exec }}, .{ .new_group = false });
+            _ = try sh.jobs.add(testing.allocator, launched.pgid, launched.pids, "sh -c exit 7", false);
 
-        if (pre_reap) {
-            while (sh.jobs.findById(1).?.state != .done) {
-                try testing.expect(sh.waitJobEvent());
+            if (pre_reap) {
+                while (sh.jobs.findById(1).?.state != .done) {
+                    try testing.expect(sh.waitJobEvent());
+                }
             }
+            const argv = [_][]const u8{ "wait", "%1" };
+            const ctx = Ctx{ .sh = &sh, .argv = &argv, .stderr = -1 };
+            if (command_string) {
+                try testing.expectEqual(@as(u8, if (pre_reap) 127 else 7), builtinWait(ctx));
+                try testing.expectEqual(@as(usize, 0), sh.jobs.count());
+                continue;
+            }
+            try testing.expectEqual(@as(u8, 7), builtinWait(ctx));
+            try testing.expectEqual(@as(u8, 7), builtinWait(ctx));
+            try testing.expectEqual(@as(usize, 1), sh.jobs.count());
+            sh.reapCoprocs();
+            try testing.expectEqual(@as(usize, 0), sh.jobs.count());
+            try testing.expectEqual(@as(u8, 127), builtinWait(ctx));
         }
-        const argv = [_][]const u8{ "wait", "%1" };
-        try testing.expectEqual(@as(u8, 7), builtinWait(Ctx{ .sh = &sh, .argv = &argv, .stderr = -1 }));
-        try testing.expectEqual(@as(usize, 0), sh.jobs.count());
     }
 }
 
