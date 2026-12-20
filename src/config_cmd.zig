@@ -1,13 +1,12 @@
 //! `wsh config`: lists, reads and changes the interactive settings without
 //! starting a shell, the text counterpart of fish's `fish_config`.
 //!
-//! The settings come from `settings.zig`. Values are read from the config
-//! file's top-level `let NAME = value` lines only; the file is never run, so
-//! a value set inside an `if`, a function or a sourced file is not seen and
-//! the output says so. `set` and `unset` change only the exact `let NAME = literal` line they own
-//! (anything else, such as a shared line or one inside a block, is left alone:
-//! `set` appends and `unset` refuses) and rewrite the file through a temporary
-//! file and `rename`, keeping a symlinked config pointing where it did.
+//! The settings come from `settings.zig`. `set` and `unset` write only
+//! `settings.wsh`, a file `wsh config` owns next to the user's config and
+//! regenerates whole on every change; an interactive shell loads it after the
+//! config, so it wins. The user's config is never written: `get` and `list`
+//! only scan its top-level `let NAME = value` lines, read-only, to say where
+//! a value comes from.
 
 const std = @import("std");
 const linux = std.os.linux;
@@ -28,21 +27,21 @@ const usage =
     \\       wsh config path
     \\       wsh config edit
     \\
-    \\Shows and changes the interactive settings in the configuration file.
+    \\Shows and changes the interactive settings.
     \\
-    \\  list    every setting with its value, default and meaning (the default)
-    \\  get     the effective value of one setting
-    \\  set     write `let NAME = VALUE` to the file, replacing an earlier line
-    \\  unset   remove the setting from the file, so the default applies
+    \\  list    every setting with its value, where it comes from, default and meaning
+    \\  get     the effective value of one setting, and where it comes from
+    \\  set     store the value in settings.wsh, which wins over the config
+    \\  unset   remove the value from settings.wsh
     \\  path    the configuration file's path
-    \\  edit    open the file in $VISUAL or $EDITOR (vi when neither is set)
+    \\  edit    open the configuration file in $VISUAL or $EDITOR (vi when neither is set)
     \\
-    \\Only top-level `let NAME = value` lines are read. A value set inside an
-    \\`if`, a function or a sourced file may differ from what is shown.
+    \\`set` and `unset` write only settings.wsh, next to the configuration file,
+    \\and never edit the configuration file itself. Values in the configuration
+    \\are read from its top-level `let NAME = value` lines without running it, so
+    \\one set inside an `if`, a function or a sourced file may differ.
     \\
 ;
-
-const computed_note = "value is not a plain literal; it may be computed when the config runs";
 
 pub fn main(gpa: Allocator, args: []const [:0]const u8, envp: Envp) u8 {
     var arena_state = std.heap.ArenaAllocator.init(gpa);
@@ -66,6 +65,8 @@ fn usageError(arena: Allocator, comptime format: []const u8, args: anytype) u8 {
     return 2;
 }
 
+const Paths = struct { config: []const u8, settings: []const u8 };
+
 fn dispatch(arena: Allocator, args: []const [:0]const u8, envp: Envp) Allocator.Error!u8 {
     const sub: []const u8 = if (args.len > 0) args[0] else "list";
     const rest: []const [:0]const u8 = if (args.len > 0) args[1..] else args;
@@ -73,26 +74,30 @@ fn dispatch(arena: Allocator, args: []const [:0]const u8, envp: Envp) Allocator.
         sys.writeStr(1, usage);
         return 0;
     }
-    const path = try configPath(arena, envp) orelse return fail("cannot find the configuration file: HOME is not set");
+    const dir = try configDir(arena, envp) orelse return fail("cannot find the configuration file: HOME is not set");
+    const paths: Paths = .{
+        .config = try std.fmt.allocPrint(arena, "{s}/config", .{dir}),
+        .settings = try std.fmt.allocPrint(arena, "{s}/" ++ settings.settings_file, .{dir}),
+    };
 
     if (eql(sub, "list")) {
         if (rest.len != 0) return usageError(arena, "list takes no arguments", .{});
-        return list(arena, path);
+        return list(arena, paths);
     }
     if (eql(sub, "path")) {
         if (rest.len != 0) return usageError(arena, "path takes no arguments", .{});
-        sys.writeStr(1, path);
+        sys.writeStr(1, paths.config);
         sys.writeStr(1, "\n");
         return 0;
     }
     if (eql(sub, "edit")) {
         if (rest.len != 0) return usageError(arena, "edit takes no arguments", .{});
-        return edit(arena, path, envp);
+        return edit(arena, paths.config, envp);
     }
     if (eql(sub, "get") or eql(sub, "unset")) {
         if (rest.len != 1) return usageError(arena, "usage: wsh config {s} NAME", .{sub});
         const setting = try knownSetting(arena, rest[0]) orelse return 2;
-        return if (eql(sub, "get")) get(arena, path, setting) else unsetValue(arena, path, setting);
+        return if (eql(sub, "get")) get(arena, paths, setting) else unsetValue(arena, paths, setting);
     }
     if (eql(sub, "set")) {
         if (rest.len != 2) return usageError(arena, "usage: wsh config set NAME VALUE", .{});
@@ -100,7 +105,7 @@ fn dispatch(arena: Allocator, args: []const [:0]const u8, envp: Envp) Allocator.
         if (settings.validate(setting, rest[1])) |problem| {
             return usageError(arena, "{s}", .{try problem.message(setting, arena, rest[1])});
         }
-        return setValue(arena, path, setting, rest[1]);
+        return setValue(arena, paths, setting, rest[1]);
     }
     return usageError(arena, "unknown subcommand '{s}'; try `wsh config --help`", .{sub});
 }
@@ -120,115 +125,162 @@ fn knownSetting(arena: Allocator, name: []const u8) Allocator.Error!?settings.Se
     return null;
 }
 
-/// `$XDG_CONFIG_HOME/wsh/config` or `~/.config/wsh/config`, as the shell
-/// reads it.
-pub fn configPath(arena: Allocator, envp: Envp) Allocator.Error!?[]const u8 {
-    if (state.envLookup(envp, "XDG_CONFIG_HOME")) |dir| return try std.fmt.allocPrint(arena, "{s}/wsh/config", .{dir});
+/// `$XDG_CONFIG_HOME/wsh` or `~/.config/wsh`, as the shell reads it.
+fn configDir(arena: Allocator, envp: Envp) Allocator.Error!?[]const u8 {
+    if (state.envLookup(envp, "XDG_CONFIG_HOME")) |dir| return try std.fmt.allocPrint(arena, "{s}/wsh", .{dir});
     const home = state.envLookup(envp, "HOME") orelse return null;
-    return try std.fmt.allocPrint(arena, "{s}/.config/wsh/config", .{home});
+    return try std.fmt.allocPrint(arena, "{s}/.config/wsh", .{home});
 }
 
-/// The config's text; empty when it does not exist. Null, after saying why,
-/// when it exists but cannot be read in full: a `set` must not then replace
-/// it with one line.
-fn readConfig(arena: Allocator, path: []const u8) Allocator.Error!?[]const u8 {
+/// The whole of `path` (empty when missing), or null after saying why it
+/// cannot be read in full.
+fn readWhole(arena: Allocator, path: []const u8) Allocator.Error!?[]const u8 {
     const z = try arena.dupeZ(u8, path);
     return fs.readFileChecked(arena, z, settings.max_config_bytes) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.Unreadable => {
-            _ = fail(try std.fmt.allocPrint(arena, "cannot read {s}; left untouched", .{path}));
+            _ = fail(try std.fmt.allocPrint(arena, "cannot read {s} in full", .{path}));
             return null;
         },
         error.TooLarge => {
-            _ = fail(try std.fmt.allocPrint(arena, "{s} is too large to rewrite (over 16 MiB); left untouched", .{path}));
+            _ = fail(try std.fmt.allocPrint(arena, "{s} is too large (over 16 MiB)", .{path}));
             return null;
         },
     };
 }
 
-fn list(arena: Allocator, path: []const u8) Allocator.Error!u8 {
-    const content = (try readConfig(arena, path)) orelse return 1;
-    var out: std.ArrayList(u8) = .empty;
-    try out.print(arena, "{s:<14} {s:<10} {s:<9} {s}\n", .{ "NAME", "VALUE", "DEFAULT", "DESCRIPTION" });
-    var any_computed = false;
-    for (settings.all) |s| {
-        var value: []const u8 = "default";
-        var mark: []const u8 = "";
-        if (try settings.find(arena, content, s.name())) |found| {
-            value = if (found.literal) found.text else found.raw;
-            if (!found.literal) {
-                mark = "*";
-                any_computed = true;
-            }
-        }
-        const shown_default = if (s.default.len == 0) "(none)" else s.default;
-        const cell = try std.fmt.allocPrint(arena, "{s}{s}", .{ value, mark });
-        try out.print(arena, "{s:<14} {s:<10} {s:<9} {s}\n", .{ s.name(), cell, shown_default, s.description });
+/// The values in settings.wsh, or null after saying why they cannot be used.
+fn readSettings(arena: Allocator, path: []const u8) Allocator.Error!?settings.Values {
+    const content = (try readWhole(arena, path)) orelse return null;
+    return switch (try settings.parseSettings(arena, content)) {
+        .values => |v| v,
+        .bad_line => |n| {
+            _ = fail(try std.fmt.allocPrint(arena, "{s} line {d} is not a line wsh config writes; fix or remove it (nothing was changed)", .{ path, n }));
+            return null;
+        },
+    };
+}
+
+/// What the user's config sets, by a read-only scan; nothing when it cannot
+/// be read (after a warning), since settings.wsh and the defaults still apply.
+fn scanUserConfig(arena: Allocator, path: []const u8) Allocator.Error!settings.Hits {
+    const content = (try readWhole(arena, path)) orelse return @splat(null);
+    return settings.scanConfig(content);
+}
+
+const Effective = struct {
+    /// Empty when the value is computed in the config.
+    value: []const u8,
+    source: Source,
+};
+
+const Source = union(enum) {
+    wsh_config,
+    config_line: usize,
+    computed_line: usize,
+    default,
+};
+
+fn effective(arena: Allocator, s: settings.Setting, own: settings.Values, hits: settings.Hits) Allocator.Error!Effective {
+    const i = @intFromEnum(s.id);
+    if (own[i]) |v| return .{ .value = v, .source = .wsh_config };
+    if (hits[i]) |found| {
+        if (!found.literal) return .{ .value = "", .source = .{ .computed_line = found.line } };
+        return .{ .value = try settings.unescape(arena, found), .source = .{ .config_line = found.line } };
     }
-    try out.print(arena, "\nconfig file: {s}\n", .{path});
-    try out.appendSlice(arena, "Values come from top-level `let NAME = value` lines; a value set elsewhere in the file may differ.\n");
-    if (any_computed) try out.appendSlice(arena, "* " ++ computed_note ++ ".\n");
+    return .{ .value = s.default, .source = .default };
+}
+
+fn list(arena: Allocator, paths: Paths) Allocator.Error!u8 {
+    const own = (try readSettings(arena, paths.settings)) orelse return 1;
+    const hits = try scanUserConfig(arena, paths.config);
+    var out: std.ArrayList(u8) = .empty;
+    try out.print(arena, "{s:<18} {s:<10} {s:<12} {s:<9} {s}\n", .{ "NAME", "VALUE", "FROM", "DEFAULT", "DESCRIPTION" });
+    for (settings.all) |s| {
+        const e = try effective(arena, s, own, hits);
+        const from = switch (e.source) {
+            .wsh_config => "wsh config",
+            .config_line => |n| try std.fmt.allocPrint(arena, "line {d}", .{n}),
+            .computed_line => |n| try std.fmt.allocPrint(arena, "line {d}", .{n}),
+            .default => "default",
+        };
+        const shown: []const u8 = switch (e.source) {
+            .computed_line => "(computed)",
+            else => if (e.value.len == 0) "(none)" else e.value,
+        };
+        const shown_default = if (s.default.len == 0) "(none)" else s.default;
+        try out.print(arena, "{s:<18} {s:<10} {s:<12} {s:<9} {s}\n", .{ s.name(), shown, from, shown_default, s.description });
+    }
+    try out.print(arena, "\nconfig file: {s}\nset by wsh config: {s}\n", .{ paths.config, paths.settings });
+    try out.appendSlice(arena, "`line N` is a top-level `let` in the config file; a value set elsewhere in it may differ.\n");
     try out.appendSlice(arena, "Change one with `wsh config set NAME VALUE`.\n");
     sys.writeStr(1, out.items);
     return 0;
 }
 
-fn get(arena: Allocator, path: []const u8, setting: settings.Setting) Allocator.Error!u8 {
-    const content = (try readConfig(arena, path)) orelse return 1;
-    var text: []const u8 = setting.default;
-    if (try settings.find(arena, content, setting.name())) |found| {
-        text = if (found.literal) try settings.unescape(arena, found) else found.raw;
-        if (!found.literal) sys.writeStr(2, "wsh: config: " ++ computed_note ++ "\n");
-    }
-    sys.writeStr(1, text);
-    sys.writeStr(1, "\n");
-    return 0;
-}
-
-fn setValue(arena: Allocator, path: []const u8, setting: settings.Setting, value: []const u8) Allocator.Error!u8 {
-    const content = (try readConfig(arena, path)) orelse return 1;
-    const line = try settings.formatLine(arena, setting, value);
-    const updated = try settings.set(arena, content, setting.name(), line);
-    if (updated.len > settings.max_config_bytes) {
-        return fail(try std.fmt.allocPrint(arena, "{s} would be too large (over 16 MiB) after this change; left untouched", .{path}));
-    }
-    if (!try writeConfig(arena, path, updated)) return fail("cannot write the configuration file");
-    sys.writeStr(1, try std.fmt.allocPrint(arena, "{s}: {s} (in {s})\n", .{ setting.name(), value, path }));
-    return 0;
-}
-
-fn unsetValue(arena: Allocator, path: []const u8, setting: settings.Setting) Allocator.Error!u8 {
-    const content = (try readConfig(arena, path)) orelse return 1;
-    const updated = switch (try settings.unset(arena, content, setting.name())) {
-        .removed => |text| text,
-        .absent => {
-            sys.writeStr(1, try std.fmt.allocPrint(arena, "{s} is not set in {s}\n", .{ setting.name(), path }));
-            return 0;
-        },
-        .blocked => |line| return fail(try std.fmt.allocPrint(
-            arena,
-            "{s} is set on line {d} of {s} by a statement that is more than the assignment; edit it by hand (`wsh config edit`). Nothing was changed",
-            .{ setting.name(), line, path },
-        )),
+/// The value on stdout, so `$(wsh config get NAME)` is just the value, and
+/// where it comes from on stderr.
+fn get(arena: Allocator, paths: Paths, setting: settings.Setting) Allocator.Error!u8 {
+    const own = (try readSettings(arena, paths.settings)) orelse return 1;
+    const hits = try scanUserConfig(arena, paths.config);
+    const e = try effective(arena, setting, own, hits);
+    const source = switch (e.source) {
+        .wsh_config => "(set by wsh config)",
+        .config_line => |n| try std.fmt.allocPrint(arena, "(config line {d})", .{n}),
+        .computed_line => |n| try std.fmt.allocPrint(arena, "(computed in config line {d})", .{n}),
+        .default => "(default)",
     };
-    if (!try writeConfig(arena, path, updated)) return fail("cannot write the configuration file");
-    sys.writeStr(1, try std.fmt.allocPrint(arena, "{s}: back to the default, {s}\n", .{ setting.name(), setting.default }));
+    if (e.source != .computed_line) {
+        sys.writeStr(1, e.value);
+        sys.writeStr(1, "\n");
+    }
+    sys.writeStr(2, source);
+    sys.writeStr(2, "\n");
     return 0;
 }
 
-/// Writes through a temporary file next to the config. A symlinked config is
-/// followed once, so the link keeps pointing at its target.
-fn writeConfig(arena: Allocator, path: []const u8, bytes: []const u8) Allocator.Error!bool {
-    var target = path;
-    const z = try arena.dupeZ(u8, path);
-    if (fs.readLink(arena, z) catch null) |link| {
-        target = if (std.mem.startsWith(u8, link, "/")) link else blk: {
-            const dir = std.fs.path.dirname(path) orelse ".";
-            break :blk try std.fmt.allocPrint(arena, "{s}/{s}", .{ dir, link });
-        };
+fn setValue(arena: Allocator, paths: Paths, setting: settings.Setting, value: []const u8) Allocator.Error!u8 {
+    var own = (try readSettings(arena, paths.settings)) orelse return 1;
+    own[@intFromEnum(setting.id)] = value;
+    if (!try writeSettings(arena, paths.settings, own)) return 1;
+    sys.writeStr(1, try std.fmt.allocPrint(arena, "{s}: {s} (in {s})\n", .{ setting.name(), value, paths.settings }));
+    return 0;
+}
+
+fn unsetValue(arena: Allocator, paths: Paths, setting: settings.Setting) Allocator.Error!u8 {
+    var own = (try readSettings(arena, paths.settings)) orelse return 1;
+    const i = @intFromEnum(setting.id);
+    if (own[i] == null) {
+        sys.writeStr(1, try std.fmt.allocPrint(arena, "{s} is not set by wsh config\n", .{setting.name()}));
+    } else {
+        own[i] = null;
+        if (!try writeSettings(arena, paths.settings, own)) return 1;
+        sys.writeStr(1, try std.fmt.allocPrint(arena, "{s}: removed from {s}\n", .{ setting.name(), paths.settings }));
     }
-    history.makeParents(arena, target) catch return false;
-    return state.writeAtomic(arena, target, bytes);
+    const hits = try scanUserConfig(arena, paths.config);
+    if (hits[i]) |found| {
+        sys.writeStr(1, try std.fmt.allocPrint(arena, "{s} is also set in {s} line {d}; edit that file to remove it\n", .{ setting.name(), paths.config, found.line }));
+    }
+    return 0;
+}
+
+/// Regenerates settings.wsh from `values`, through a temporary file and
+/// `rename`, refusing a file the next read would reject as too large.
+fn writeSettings(arena: Allocator, path: []const u8, values: settings.Values) Allocator.Error!bool {
+    const bytes = try settings.renderSettings(arena, values);
+    if (bytes.len > settings.max_config_bytes) {
+        _ = fail(try std.fmt.allocPrint(arena, "{s} would be too large (over 16 MiB); nothing was changed", .{path}));
+        return false;
+    }
+    history.makeParents(arena, path) catch {
+        _ = fail(try std.fmt.allocPrint(arena, "cannot create the directory of {s}", .{path}));
+        return false;
+    };
+    if (!state.writeAtomic(arena, path, bytes)) {
+        _ = fail(try std.fmt.allocPrint(arena, "cannot write {s}", .{path}));
+        return false;
+    }
+    return true;
 }
 
 fn edit(arena: Allocator, path: []const u8, envp: Envp) Allocator.Error!u8 {
