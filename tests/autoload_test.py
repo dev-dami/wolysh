@@ -5,6 +5,7 @@ import pathlib
 import re
 import subprocess
 import tempfile
+import time
 import unittest
 
 from compat_editor_test import Session
@@ -93,8 +94,13 @@ class AutoloadTests(unittest.TestCase):
         self.assertIn("command not found", r.stderr)
 
     def test_new_file_is_found_after_the_directory_changes(self):
+        # The cache keys on the directory mtime, which the kernel stamps from a
+        # coarse clock: a file written in the same tick as the first listing
+        # leaves it unchanged. Push the mtime forward so the test does not race.
+        later = time.time() + 5
         r = self.wsh(
-            f"late; echo first=$?; printf 'late() {{ echo now; }}\\n' > {self.funcs}/late.wsh; late"
+            f"late; echo first=$?; printf 'late() {{ echo now; }}\\n' > {self.funcs}/late.wsh;"
+            f" touch -d @{int(later)} {self.funcs}; late"
         )
         self.assertIn("first=127", r.stdout)
         self.assertTrue(r.stdout.endswith("now\n"), r.stdout + r.stderr)

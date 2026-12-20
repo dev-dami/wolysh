@@ -2745,7 +2745,7 @@ test "Enter keeps the menu selection and other keys close the menu" {
     defer sh.deinit();
     // The menus here are built by hand; live completion would list the
     // working directory's files and make the test depend on them.
-    sh.config.autocomplete = false;
+    sh.config.autocomplete = .tab;
     var ed = Editor.init(&sh, -1, -1);
     defer ed.deinit();
 
@@ -2779,7 +2779,7 @@ test "Enter keeps the menu selection and other keys close the menu" {
 test "redo steps forward again and any new edit clears it" {
     var sh = try Shell.initBare(testing.allocator);
     defer sh.deinit();
-    sh.config.autocomplete = false;
+    sh.config.autocomplete = .tab;
     var ed = Editor.init(&sh, -1, -1);
     defer ed.deinit();
 
@@ -2815,7 +2815,7 @@ test "redo steps forward again and any new edit clears it" {
 test "Ctrl-C keeps the line, Up on an empty line offers it first" {
     var sh = try Shell.initBare(testing.allocator);
     defer sh.deinit();
-    sh.config.autocomplete = false;
+    sh.config.autocomplete = .tab;
     var ed = Editor.init(&sh, -1, -1);
     defer ed.deinit();
 
