@@ -602,7 +602,7 @@ pub fn launchDetached(stage: Stage, limit_ms: u64) error{ForkFailed}!Detached {
             }
             sys.closeFd(go[0]);
             if (limit_ms > 0) armAlarm(limit_ms);
-            childRun(stage, stage.stdio.in, stage.stdio.out, &.{}, null);
+            childRun(stage, stage.stdio.in, stage.stdio.out, &.{}, null, -1);
         }
         const child: i32 = @intCast(inner);
         // Both set the group, so neither has to win the race.
