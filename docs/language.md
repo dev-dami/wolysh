@@ -361,6 +361,42 @@ Configuration is loaded from `$XDG_CONFIG_HOME/wsh/config` or
 `~/.config/wsh/config`; history is stored under `$XDG_DATA_HOME/wsh/history`.
 See [`examples/config`](../examples/config) for a working example.
 
+### Universal variables and `path`
+
+`universal NAME=VALUE` (or `universal NAME VALUE`) sets a variable in this
+shell and stores it, so every later and every other interactive shell has it,
+as with fish's `set -U`. `universal -x NAME=VALUE` also exports it, and a plain
+`universal NAME=VALUE` on an exported variable keeps it exported.
+`universal -e NAME...` erases variables from the shell and the store, and
+`universal` alone lists the stored variables as lines that set them again.
+Bash's `set` is unchanged: there is no `set -U`.
+
+The store is `$XDG_CONFIG_HOME/wsh/universal` or `~/.config/wsh/universal`,
+mode 0600, replaced atomically on every change. It is text with one variable
+per line, `FLAG<TAB>NAME<TAB>VALUE`: FLAG is `x` for an exported variable and
+`-` for a shell variable, and in VALUE `\\` is a backslash, `\n` a newline and
+`\r` a carriage return. Lines starting with `#` are comments.
+
+An interactive shell loads the store before the configuration file, so the
+configuration can override it (`wsh --no-config` skips both). Before each
+prompt it checks the file with one `stat` and reloads only when it changed, so
+a variable set in one terminal shows up in the others at their next prompt.
+Only variables whose stored value changed are applied, so a value you set by
+hand in one shell is kept until the stored value changes.
+
+`path` edits PATH:
+
+- `path add [-a|--append] [--session] DIR...` puts the directories first (or
+  last with `-a`) and skips any already on PATH. It warns about a directory
+  that does not exist but still adds it. Without `--session` the change is
+  kept in the universal variable `wsh_user_paths` (a colon list), whose
+  directories every interactive shell puts at the front of PATH at startup,
+  as fish does with `fish_user_paths`. Directories added with `-a` are kept in
+  it too, so a fresh shell puts them first.
+- `path remove DIR...` takes directories off PATH and out of `wsh_user_paths`.
+- `path list` prints PATH one directory per line, numbered, marking directories
+  that are `(missing)` and repeats as `(duplicate)`.
+
 ## Coprocesses and key bindings
 
 `coproc [NAME] command` runs the command in the background with a pipe to its

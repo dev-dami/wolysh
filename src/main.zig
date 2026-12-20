@@ -16,6 +16,7 @@ const prompt = @import("interactive/prompt.zig");
 const session = @import("interactive/session.zig");
 const history = @import("history.zig");
 const login = @import("login.zig");
+const universal = @import("universal.zig");
 const stdin_script = @import("stdin_script.zig");
 const histexpand = @import("interactive/histexpand.zig");
 const agent = @import("agent/cli.zig");
@@ -396,7 +397,11 @@ fn useRcFile(sh: *Shell, gpa: std.mem.Allocator, path: []const u8) bool {
 /// shell would, then run.
 fn loadInteractiveConfig(sh: *Shell, gpa: std.mem.Allocator, no_config: bool) void {
     setupPaths(sh, gpa) catch {};
-    if (!no_config) loadConfig(sh);
+    if (!no_config) {
+        // Before the configuration, so that it can override them.
+        universal.sync(sh);
+        loadConfig(sh);
+    }
 }
 
 const ScriptProblem = struct { text: []const u8, status: u8 };
@@ -450,7 +455,11 @@ fn runRepl(sh: *Shell, gpa: std.mem.Allocator, no_config: bool) u8 {
     setupPaths(sh, gpa) catch {};
     sh.setAlias("la", "ls -A") catch return 1;
     sh.setAlias("lh", "ls -lh") catch return 1;
-    if (!no_config) loadConfig(sh);
+    if (!no_config) {
+        // Before the configuration, so that it can override them.
+        universal.sync(sh);
+        loadConfig(sh);
+    }
     loadHistory(sh);
 
     var editor_state = editor_mod.Editor.init(sh, term_in, term_out);

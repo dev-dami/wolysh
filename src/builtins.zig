@@ -30,6 +30,7 @@ const help_builtin = @import("builtins/help.zig");
 const process_builtin = @import("builtins/process.zig");
 const dirstack_builtin = @import("builtins/dirstack.zig");
 const exports_builtin = @import("builtins/exports.zig");
+const universal_builtin = @import("builtins/universal.zig");
 const test_builtin = @import("builtins/test.zig");
 const strict = @import("strict.zig");
 const arith = @import("arith.zig");
@@ -1080,6 +1081,8 @@ const table = [_]Builtin{
     .{ .name = "printf", .summary = "format and print arguments", .run = printf_builtin.run },
     .{ .name = "exit", .summary = "exit the shell", .run = builtinExit },
     .{ .name = "export", .summary = "set an environment variable", .run = exports_builtin.exportBuiltin },
+    .{ .name = "universal", .summary = "set variables that persist and are shared between shells", .run = universal_builtin.universal },
+    .{ .name = "path", .summary = "add, remove and list PATH entries", .run = universal_builtin.path },
     .{ .name = "import-env", .summary = "import the environment a bash script exports", .run = import_env.run },
     .{ .name = "unset", .summary = "remove a variable", .run = builtinUnset },
     .{ .name = "set", .summary = "set shell options and positional parameters", .run = set_builtin.run },

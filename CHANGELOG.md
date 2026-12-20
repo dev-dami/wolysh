@@ -7,6 +7,18 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ## [Unreleased]
 
+### Added
+
+- Universal variables, like fish's `set -U`: `universal NAME=VALUE` sets a
+  variable and stores it in `~/.config/wsh/universal` (mode 0600), `-x`
+  exports it, `-e` erases it and `universal` alone lists the store. Interactive
+  shells load it before the configuration file and reload it before a prompt
+  when another terminal changed it.
+- `path add [-a] [--session] DIR...`, `path remove DIR...` and `path list`,
+  like fish's `fish_add_path`. `path add` skips directories already on PATH
+  and, without `--session`, keeps them in the universal variable
+  `wsh_user_paths`, which every interactive shell puts on PATH at startup.
+
 ## [0.7.0] - 2026-12-01
 
 ### Added
