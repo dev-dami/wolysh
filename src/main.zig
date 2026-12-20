@@ -637,6 +637,7 @@ fn setupPaths(sh: *Shell, gpa: std.mem.Allocator) !void {
     const data_dir = sh.getEnv("XDG_DATA_HOME") orelse
         try std.fmt.allocPrint(gpa, "{s}/.local/share", .{home});
     sh.history_path = try std.fmt.allocPrint(gpa, "{s}/wsh/history", .{data_dir});
+    sh.feedback_path = try std.fmt.allocPrint(gpa, "{s}/wsh/history.feedback", .{data_dir});
 }
 
 fn loadConfig(sh: *Shell) void {
@@ -658,6 +659,8 @@ fn loadHistory(sh: *Shell) void {
         const msg = std.fmt.bufPrint(&buf, "wsh: history: cannot load {s}\n", .{sh.history_path}) catch return;
         sys.writeStr(2, msg);
     };
+    // Suggestion feedback is a nicety: a sidecar that cannot be read is none.
+    sh.hist.loadFeedback(sh.gpa, sh.feedback_path) catch {};
 }
 
 test "argument parsing" {

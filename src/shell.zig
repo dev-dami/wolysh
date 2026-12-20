@@ -297,6 +297,8 @@ pub const Shell = struct {
     interrupted: bool = false,
     hostname: []const u8 = "",
     history_path: []const u8 = "",
+    /// `history.feedback` beside the history file, for suggestion feedback.
+    feedback_path: []const u8 = "",
     config_path: []const u8 = "",
 
     subst_runner: ?SubstFn = null,
@@ -505,6 +507,7 @@ pub const Shell = struct {
         if (self.cwd.len != 0) self.gpa.free(self.cwd);
         if (self.hostname.len != 0) self.gpa.free(self.hostname);
         if (self.history_path.len != 0) self.gpa.free(self.history_path);
+        if (self.feedback_path.len != 0) self.gpa.free(self.feedback_path);
         if (self.config_path.len != 0) self.gpa.free(self.config_path);
         self.line_arena.deinit();
     }

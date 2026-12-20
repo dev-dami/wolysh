@@ -193,6 +193,42 @@ def main():
         repr(saved[-300:]),
     )
 
+    # 3c. a command entered over and over outranks a newer one-off, and taking
+    # the suggestion is written down as feedback for the next session.
+    s.clear()
+    # Without `ignoredups` the repeats are stored, and without autosuggestion
+    # the typing arms no suggestion to judge, so frequency is the only thing
+    # telling the two commands apart.
+    s.send("HISTCONTROL=\rlet autosuggest = false\r")
+    s.drain(0.6)
+    s.send("echo pick-one\recho pick-one\recho pick-one\recho pick-one\recho pick-one\recho pick-one\r")
+    check("the repeated command runs each time", s.read_until_count(b"pick-one\r\n", 6))
+    s.send("echo pick-two\r")
+    s.read_until(b"pick-two\r\n")
+    s.send("let autosuggest = true\r")
+    s.drain(0.6)
+    s.clear()
+    s.send("echo pick-")
+    s.drain(1.0)
+    plain = strip_ansi(s.buf)
+    check(
+        "a repeated command outranks a newer one-off",
+        plain.rstrip().endswith(b"echo pick-one"),
+        repr(plain[-200:]),
+    )
+    s.send(b"\x1b[C")  # Right takes the suggestion
+    s.drain(0.3)
+    s.clear()
+    s.send("\r")
+    check("the suggestion that was taken runs", s.read_until(b"pick-one\r\n"))
+    with open(os.path.join(s.data_home.name, "data", "wsh", "history.feedback"), "rb") as feedback_file:
+        feedback = feedback_file.read()
+    check(
+        "an accepted suggestion is recorded as feedback",
+        feedback.startswith(b"+") and b"\t1\t" in feedback,
+        repr(feedback[-200:]),
+    )
+
     # 4. tab completion of a command name
     s.clear()
     s.send("ech\t")

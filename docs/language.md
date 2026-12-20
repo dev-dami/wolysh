@@ -144,12 +144,28 @@ before bounded edit-distance checks; regular command lookup does not run it.
 The shell caches up to 64 recent failed command names per session and can show
 their best correction inline; press Right to accept it.
 
-History suggestions are ranked by context. Among history entries that start
-with what you typed, wsh picks the newest one entered in the current directory
-right after the command you just ran; failing that, the newest entered in the
-current directory; failing that, the newest anywhere. A command whose latest
-run exited non-zero is suggested only when no successful command matches.
-`let suggest = "recent"` always takes the newest match instead.
+History suggestions are ranked by frecency and context. Among the history
+entries that start with what you typed, wsh scores each one by how recently it
+was entered (halving every week), how often it was entered (each doubling
+counts), whether it was entered in the current directory, in a directory of
+the same project (this one, or under it, or above it), or right after the
+command you just ran there, whether it succeeded, and what you did the last
+time it was offered. The highest score wins and equal scores go to the newest
+entry, so a workflow you repeat in a repository, `zig build test` after
+`zig fmt` for example, comes up before a one-off you typed once. A command
+whose latest run exited non-zero is suggested only when no successful command
+matches. The ranking looks at the newest 10000 entries at most, which keeps a
+suggestion cheap on a history of any size. `let suggest = "recent"` always
+takes the newest match instead.
+
+Accepting a suggestion with Right, End or Alt-F at the end of the line, and
+typing past one to run something else, both count: the command you took gains
+score for the prefix it was shown for and the one you passed over loses it.
+That feedback lives in the session and in
+`$XDG_DATA_HOME/wsh/history.feedback` beside the history file, one append-only
+line per reaction, compacted when the shell starts. The history file itself is
+unchanged: format v3 has no field for the git branch, so two checkouts of one
+repository are told apart by directory only.
 
 When no history entry matches, the suggestion is what Tab would insert, if
 that is unambiguous: the rest of a file, directory, command or variable name,
