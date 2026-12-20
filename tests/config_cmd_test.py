@@ -13,7 +13,7 @@ SHELL = ROOT / "zig-out" / "bin" / "wsh"
 
 SETTINGS = [
     "prompt", "git_prompt", "autosuggest", "suggest", "highlight",
-    "completion", "autocomplete", "node_bin", "node_switch", "history_limit",
+    "completion", "autocomplete", "autocomplete_rows", "node_bin", "node_switch", "history_limit",
 ]
 
 
@@ -37,7 +37,7 @@ class ConfigCommandTests(unittest.TestCase):
         for args in ((), ("list",)):
             r = self.wsh(*args)
             self.assertEqual(r.returncode, 0, r.stderr)
-            names = [l.split()[0] for l in r.stdout.splitlines()[1:11]]
+            names = [l.split()[0] for l in r.stdout.splitlines()[1:len(SETTINGS) + 1]]
             self.assertEqual(names, SETTINGS)
             self.assertIn("default", r.stdout.splitlines()[2])
             self.assertIn(str(self.config), r.stdout)

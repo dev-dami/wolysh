@@ -16,6 +16,23 @@ const fuzzy = @import("fuzzy.zig");
 
 const Allocator = std.mem.Allocator;
 
+/// What `autocomplete` means: `auto` shows the live list by confidence (see
+/// `interactive/confidence.zig`), `always` whenever there are candidates,
+/// `tab` never until Tab. `true` and `false` stay as spellings of `always`
+/// and `tab`.
+pub const AutoMode = enum {
+    auto,
+    always,
+    tab,
+
+    pub fn parse(text: []const u8) ?AutoMode {
+        if (std.mem.eql(u8, text, "auto")) return .auto;
+        if (std.mem.eql(u8, text, "always") or std.mem.eql(u8, text, "true")) return .always;
+        if (std.mem.eql(u8, text, "tab") or std.mem.eql(u8, text, "false")) return .tab;
+        return null;
+    }
+};
+
 pub const Kind = enum { bool, string, int, choice };
 
 /// Setting names. The tag name is the variable name in the config file.
@@ -27,6 +44,7 @@ pub const Id = enum {
     highlight,
     completion,
     autocomplete,
+    autocomplete_rows,
     node_bin,
     node_switch,
     history_limit,
@@ -62,7 +80,8 @@ pub const all = [_]Setting{
     .{ .id = .suggest, .kind = .choice, .default = "context", .choices = &.{ "context", "recent" }, .description = "How suggestions rank: by directory and previous command, or newest match." },
     .{ .id = .highlight, .kind = .bool, .default = "true", .description = "Syntax highlighting of the command line." },
     .{ .id = .completion, .kind = .bool, .default = "true", .description = "Tab completion." },
-    .{ .id = .autocomplete, .kind = .bool, .default = "true", .description = "Live completion list below the line as you type." },
+    .{ .id = .autocomplete, .kind = .choice, .default = "auto", .choices = &.{ "auto", "always", "tab", "true", "false" }, .description = "Live completion list below the line: auto shows it only when it helps, always whenever there are candidates, tab only on Tab (true and false mean always and tab)." },
+    .{ .id = .autocomplete_rows, .kind = .int, .default = "4", .description = "Most rows the live completion list takes (a positive number)." },
     .{ .id = .node_bin, .kind = .bool, .default = "true", .description = "Run commands PATH lacks from the nearest node_modules/.bin." },
     .{ .id = .node_switch, .kind = .bool, .default = "true", .description = "Follow .nvmrc and .node-version when entering a directory." },
     .{ .id = .history_limit, .kind = .int, .default = "5000", .description = "Most history entries kept (a positive number)." },

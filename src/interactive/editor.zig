@@ -24,6 +24,7 @@ const term = @import("term.zig");
 const proc = @import("../proc.zig");
 const highlight = @import("highlight.zig");
 const complete = @import("complete.zig");
+const confidence = @import("confidence.zig");
 const wcwidth = @import("wcwidth.zig");
 const histexpand = @import("histexpand.zig");
 const vi = @import("vi.zig");
@@ -418,6 +419,10 @@ pub const Editor = struct {
     /// Esc put the typed word back from a menu: the edit that makes is not
     /// one that should list the candidates again.
     live_skip: bool = false,
+    /// The live list showed for the word at `live_start` on the last refresh,
+    /// so `confidence.classify` keeps it through a wobble in the count.
+    live_shown: bool = false,
+    live_start: usize = 0,
     /// The last completion hint and the line it was worked out for, so a
     /// redraw of the same line reads no directory again.
     hint_line: std.ArrayList(u8) = .empty,
@@ -456,6 +461,7 @@ pub const Editor = struct {
 
     fn resetLine(self: *Editor) void {
         self.closeMenu();
+        self.live_shown = false;
         self.buf.clearRetainingCapacity();
         self.cursor = 0;
         self.hist_index = null;
@@ -1988,9 +1994,6 @@ pub const Editor = struct {
         self.menu_live = false;
     }
 
-    /// Most rows the live list takes, so it never pushes the screen around
-    /// as much as a menu Tab opened.
-    const live_rows = 8;
     /// Most candidates the live list copies; the rest only count in its
     /// "…and N more" row.
     const live_items = 400;
@@ -2010,6 +2013,8 @@ pub const Editor = struct {
         // A move that leaves the end of the line drops the list; other keys
         // that change nothing keep it.
         if (!changed and (self.menu == null or self.cursor == self.buf.items.len)) return;
+        const was_shown = self.live_shown;
+        self.live_shown = false;
         self.closeMenu();
         if (!self.wantsLive()) return;
 
@@ -2020,6 +2025,16 @@ pub const Editor = struct {
         if (result.items.len == 0) return;
         const typed = self.buf.items[result.start..];
         if (result.items.len == 1 and std.mem.startsWith(u8, result.items[0], typed)) return;
+        if (self.sh.config.autocomplete == .auto) {
+            const ranked = self.sh.config.autosuggest and blk: {
+                const index = self.sh.hist.suggest(self.buf.items, self.sh.cwd, self.sh.config.suggest) orelse break :blk false;
+                break :blk confidence.historyDominates(result.items, self.buf.items, result.start, self.sh.hist.get(index));
+            };
+            const shown = was_shown and self.live_start == result.start;
+            if (confidence.classify(result.items, typed, ranked, self.sh.config.autocomplete_rows, shown) != .medium) return;
+        }
+        self.live_shown = true;
+        self.live_start = result.start;
         const total = result.items.len;
         if (total > live_items) {
             result.items = result.items[0..live_items];
@@ -2033,7 +2048,7 @@ pub const Editor = struct {
 
     fn wantsLive(self: *Editor) bool {
         const config = self.sh.config;
-        if (!config.autocomplete or !config.completion or self.live_hidden) return false;
+        if (config.autocomplete == .tab or !config.completion or self.live_hidden) return false;
         if (self.cursor != self.buf.items.len or self.buf.items.len == 0 or self.hist_index != null) return false;
         if (std.mem.indexOfScalar(u8, self.buf.items, '\n') != null) return false;
         if (self.sh.options.vi and self.vi.mode == .normal) return false;
@@ -2105,7 +2120,7 @@ pub const Editor = struct {
     fn writeMenuRows(self: *Editor, command_rows: usize) usize {
         const menu = &(self.menu orelse return 0);
         const limit = pager.maxRows(self.height, command_rows);
-        return pager.draw(&self.frame.writer, menu, self.width, if (self.menu_live) @min(limit, live_rows) else limit);
+        return pager.draw(&self.frame.writer, menu, self.width, if (self.menu_live) @min(limit, self.sh.config.autocomplete_rows) else limit);
     }
 
     /// A key while the menu is open. Tab, Shift-Tab and the arrows move the

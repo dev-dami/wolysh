@@ -287,6 +287,14 @@ class MenuTests(unittest.TestCase):
         os.mkdir(many)
         for i in range(500):
             open(os.path.join(many, f"file{i:03d}.txt"), "w").close()
+        # For the confidence tiers: one long shared name, a few short
+        # candidates and a crowd.
+        tier = os.path.join(cls.dir.name, "tier")
+        os.mkdir(tier)
+        names = ["longname_alpha", "longname_beta", "mm1", "mm2", "mm3"]
+        names += [f"q{i:02d}" for i in range(1, 13)]
+        for name in names:
+            open(os.path.join(tier, name), "w").close()
         odd = os.path.join(cls.dir.name, "odd")
         os.mkdir(odd)
         for name in ("my file", "my été", "my_long_" + "x" * 60):
@@ -628,6 +636,57 @@ class MenuTests(unittest.TestCase):
         sh.send(ENTER)
         screen = "\n".join(sh.lines())
         self.assertScreen(sh, "zzdir" not in screen, "running the line leaves no list behind")
+
+    def test_auto_high_confidence_shows_only_the_inline_hint(self):
+        sh = self.start(config="let autocomplete = \"auto\"\nlet autosuggest = true\n")
+        sh.type("ls tier/lo")
+        self.assertScreen(sh, sh.lines()[sh.screen.y].startswith("$ ls tier/longname_"),
+                          "the shared extension shows inline")
+        self.assertScreen(sh, self.menu_rows(sh) == [], "and no list opens")
+
+    def test_auto_medium_confidence_lists_a_few_rows(self):
+        sh = self.start(config="let autocomplete = \"auto\"\n")
+        sh.type("ls tier/mm")
+        rows = self.menu_rows(sh)
+        text = " ".join(rows)
+        self.assertScreen(sh, all(n in text for n in ("mm1", "mm2", "mm3")), "the candidates are listed")
+        self.assertScreen(sh, 1 <= len(rows) <= 4, "in at most four rows")
+
+    def test_auto_low_confidence_waits_for_tab(self):
+        sh = self.start(config="let autocomplete = \"auto\"\n")
+        sh.type("ls tier/q")
+        self.assertScreen(sh, self.menu_rows(sh) == [], "a crowd is not listed while typing")
+        sh.send(TAB)
+        text = " ".join(self.menu_rows(sh))
+        self.assertScreen(sh, "q01" in text and "q12" in text or "more" in text, "Tab opens the full menu")
+        sh.send(ESC)
+        sh.send(CTRL_C)
+        sh.type("cat a")
+        self.assertScreen(sh, self.menu_rows(sh) == [], "a one character word is not listed")
+
+    def test_auto_is_the_default(self):
+        sh = self.start(config="")
+        sh.type("ls tier/q")
+        self.assertScreen(sh, self.menu_rows(sh) == [], "silent")
+
+    def test_always_keeps_listing_a_crowd(self):
+        sh = self.start(config="let autocomplete = \"always\"\n")
+        sh.type("ls tier/q")
+        rows = self.menu_rows(sh)
+        self.assertScreen(sh, len(rows) >= 2 and "q01" in " ".join(rows), "the crowd is listed as typed")
+        self.assertScreen(sh, len(rows) <= 4, "within autocomplete_rows")
+
+    def test_rows_setting_caps_the_list(self):
+        sh = self.start(cols=20, config="let autocomplete = \"always\"\nlet autocomplete_rows = 2\n")
+        sh.type("ls tier/q")
+        self.assertScreen(sh, 1 <= len(self.menu_rows(sh)) <= 2, "two rows at most")
+
+    def test_tab_mode_lists_only_on_tab(self):
+        sh = self.start(config="let autocomplete = \"tab\"\n")
+        sh.type("ls tier/mm")
+        self.assertScreen(sh, self.menu_rows(sh) == [], "nothing while typing")
+        sh.send(TAB)
+        self.assertScreen(sh, "mm1" in " ".join(self.menu_rows(sh)), "Tab lists")
 
     def test_narrow_terminal_drops_descriptions(self):
         sh = self.start(cols=16, rows=16)

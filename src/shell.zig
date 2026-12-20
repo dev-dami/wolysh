@@ -38,9 +38,12 @@ pub const Config = struct {
     /// Editor colours from the `color_*` variables, parsed in `applyConfig`.
     theme: theme_mod.Theme = .{},
     completion: bool = true,
-    /// List the completions below the line as you type, as zsh-autocomplete
-    /// does (`let autocomplete = false` turns it off).
-    autocomplete: bool = true,
+    /// When to list the completions below the line as you type:
+    /// `let autocomplete = "auto" | "always" | "tab"` (`true` and `false`
+    /// mean always and tab).
+    autocomplete: settings.AutoMode = .auto,
+    /// Most rows that live list takes (`let autocomplete_rows = 4`).
+    autocomplete_rows: usize = 4,
     /// Run commands PATH lacks from the nearest `node_modules/.bin`
     /// (`let node_bin = false` turns it off).
     node_bin: bool = true,
@@ -1500,7 +1503,18 @@ pub const Shell = struct {
             },
             .highlight => self.config.highlight = v.truthy(),
             .completion => self.config.completion = v.truthy(),
-            .autocomplete => self.config.autocomplete = v.truthy(),
+            .autocomplete => {
+                self.config.autocomplete = switch (v) {
+                    .boolean => |b| if (b) .always else .tab,
+                    .string => |text| settings.AutoMode.parse(text) orelse .auto,
+                    else => if (v.truthy()) .always else .tab,
+                };
+            },
+            .autocomplete_rows => {
+                if (v.asInt()) |n| {
+                    if (n > 0) self.config.autocomplete_rows = @intCast(@min(n, 100));
+                }
+            },
             .node_bin => self.config.node_bin = v.truthy(),
             .node_switch => self.config.node_switch = v.truthy(),
             .history_limit => {

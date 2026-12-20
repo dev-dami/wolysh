@@ -220,12 +220,25 @@ ends with an "…and N more" row when the list is longer. While it is open:
 | Esc / `Ctrl-G` | Close the menu and put back the word you typed |
 | Any other key | Close the menu, then act as usual |
 
-As you type, the candidates for the word at the end of the line are listed
-below it without Tab, as zsh-autocomplete does, in at most eight rows. The
-list narrows and widens with each key. It uses only what the shell can find
-without running a program (files, commands, variables, options and
-subcommands read earlier), and it is not shown when the inline suggestion
-already shows the only candidate. `let autocomplete = false` turns it off.
+As you type, the shell decides how much of what it knows is worth showing.
+It sorts the candidates for the word at the end of the line into tiers and
+uses only what it can find without running a program (files, commands,
+variables, options and subcommands read earlier):
+
+| Tier | When | What shows |
+| --- | --- | --- |
+| High | One candidate, or one dominates: your history already completes it, or every candidate shares four or more characters beyond what you typed | Only the dim inline suggestion (`git ch` shows `eckout main`), no list |
+| Medium | Up to twice `autocomplete_rows` candidates (default 4, so 8) | A compact list, best first, in at most `autocomplete_rows` rows |
+| Low | More candidates than that, or a one-character word | Nothing until Tab, which opens the full menu |
+| None | No candidates | Nothing, and no "no matches" message |
+
+The list does not flicker. Once it shows for a word it stays until the count
+passes three times `autocomplete_rows` or you move to another word.
+
+`let autocomplete = "auto"` is the default and behaves as above. `"always"`
+lists the candidates whenever there are some, and `"tab"` lists only on Tab.
+`true` and `false` still work and mean `"always"` and `"tab"`.
+`let autocomplete_rows = 6` changes the row limit.
 While it shows:
 
 | Key | Action |
