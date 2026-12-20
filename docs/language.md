@@ -546,7 +546,7 @@ page. It does not start a shell:
 ```sh
 wsh config                    # every setting: value, default, description
 wsh config get suggest        # the effective value
-wsh config set suggest recent # validate, then write `let suggest = "recent"`
+wsh config set suggest recent # validate, then write `let suggest = 'recent'`
 wsh config unset suggest      # remove the line; the default applies again
 wsh config path               # where the file is
 wsh config edit               # open it in $VISUAL or $EDITOR (vi otherwise)
@@ -558,7 +558,10 @@ replaces an existing top-level `let NAME = ...` line in place, or else adds
 the line under a `# set by wsh config` comment. It creates the file and
 directory when missing and writes through a temporary file and `rename`, so
 the file is never half written. A mistyped name suggests the closest one and
-exits with status 2, as does an invalid value.
+exits with status 2, as does an invalid value. Text values are written
+single-quoted (a `'` inside becomes `' + "'" + '`), so the config never runs
+`$(...)`, backticks or `$variables` in them; a custom `prompt` still expands
+those when the prompt is drawn.
 
 Values are read from top-level `let NAME = value` lines only; the file is not
 run. A value set inside an `if`, a function or a sourced file, or one computed

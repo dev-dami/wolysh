@@ -178,21 +178,27 @@ pub fn validate(setting: Setting, value: []const u8) ?ValueError {
     return null;
 }
 
+/// How a single quote is spelled inside a single-quoted value: `let` has no
+/// escape for it, so the value is cut and the quote joined back as text.
+const quote_join = "' + \"'\" + '";
+
 /// The `let NAME = VALUE` line for an already validated value. Strings are
-/// double-quoted with `"` and `\` escaped; `$` is left alone so a prompt
-/// keeps expanding its variables.
+/// single-quoted so the config never runs them, whatever they hold (`$(...)`,
+/// backticks, `\`). A prompt still expands its `$variables` when it is drawn,
+/// not when the config is read.
 pub fn formatLine(arena: Allocator, setting: Setting, value: []const u8) Allocator.Error![]u8 {
     var out: std.ArrayList(u8) = .empty;
     try out.print(arena, "let {s} = ", .{setting.name()});
     switch (setting.kind) {
         .bool, .int => try out.appendSlice(arena, value),
         .string, .choice => {
-            try out.append(arena, '"');
+            try out.append(arena, '\'');
             for (value) |c| {
-                if (c == '"' or c == '\\') try out.append(arena, '\\');
-                try out.append(arena, c);
+                if (c == '\'') {
+                    try out.appendSlice(arena, quote_join);
+                } else try out.append(arena, c);
             }
-            try out.append(arena, '"');
+            try out.append(arena, '\'');
         },
     }
     return out.toOwnedSlice(arena);
@@ -225,6 +231,8 @@ pub const Found = struct {
     /// False when the line holds something computed (`$x`, `$(...)`, an
     /// expression), so the real value is only known by running the config.
     literal: bool,
+    /// The quote around the value: `'`, `"`, or 0 for a bare token.
+    quote: u8 = 0,
 };
 
 /// The value of the last top-level `let NAME = ...` line, as the config would
@@ -244,7 +252,8 @@ fn interpret(rest: []const u8) Found {
     const computed: Found = .{ .raw = rest, .text = rest, .literal = false };
     if (rest.len == 0) return computed;
     const q = rest[0];
-    if (q == '"' or q == '\'') {
+    if (q == '\'') return interpretSingle(rest) orelse computed;
+    if (q == '"') {
         var i: usize = 1;
         while (i < rest.len and rest[i] != q) : (i += 1) {
             if (q == '"' and rest[i] == '\\' and i + 1 < rest.len) i += 1;
@@ -255,8 +264,8 @@ fn interpret(rest: []const u8) Found {
         const raw = rest[0 .. i + 1];
         // `$x` or a backtick inside double quotes is computed, but a prompt
         // legitimately holds them: show it as written.
-        if (q == '"' and std.mem.indexOfAny(u8, inner, "$`") != null) return .{ .raw = raw, .text = inner, .literal = false };
-        return .{ .raw = raw, .text = inner, .literal = true };
+        if (std.mem.indexOfAny(u8, inner, "$`") != null) return .{ .raw = raw, .text = inner, .literal = false, .quote = '"' };
+        return .{ .raw = raw, .text = inner, .literal = true, .quote = '"' };
     }
     var end: usize = 0;
     while (end < rest.len and rest[end] != ' ' and rest[end] != '\t' and rest[end] != '#') end += 1;
@@ -266,6 +275,19 @@ fn interpret(rest: []const u8) Found {
         if (!isNumber(token)) return computed;
     }
     return .{ .raw = token, .text = token, .literal = true };
+}
+
+/// `'a'`, or `'a' + "'" + 'b'` as `formatLine` joins a value holding a quote.
+fn interpretSingle(rest: []const u8) ?Found {
+    var i: usize = 1;
+    while (true) {
+        while (i < rest.len and rest[i] != '\'') : (i += 1) {}
+        if (i >= rest.len) return null;
+        if (!std.mem.startsWith(u8, rest[i + 1 ..], quote_join[1..])) break;
+        i += quote_join.len; // past the closing quote and the join, onto the next segment
+    }
+    if (!trailingIsComment(rest[i + 1 ..])) return null;
+    return .{ .raw = rest[0 .. i + 1], .text = rest[1..i], .literal = true, .quote = '\'' };
 }
 
 fn isNumber(token: []const u8) bool {
@@ -278,12 +300,21 @@ fn trailingIsComment(tail: []const u8) bool {
     return t.len == 0 or t[0] == '#';
 }
 
-/// Unescapes `\"` and `\\` of a double-quoted value written by `formatLine`.
-pub fn unescape(arena: Allocator, text: []const u8) Allocator.Error![]u8 {
+/// The value of a literal `found`. Single quotes hold text as written, with
+/// `formatLine`'s quote join turned back into `'`; double quotes also
+/// unescape `\"` and `\\`, which older configs used.
+pub fn unescape(arena: Allocator, found: Found) Allocator.Error![]u8 {
+    const text = found.text;
     var out: std.ArrayList(u8) = .empty;
     var i: usize = 0;
     while (i < text.len) : (i += 1) {
-        if (text[i] == '\\' and i + 1 < text.len and (text[i + 1] == '"' or text[i + 1] == '\\')) i += 1;
+        if (found.quote == '\'') {
+            if (std.mem.startsWith(u8, text[i..], quote_join)) {
+                try out.append(arena, '\'');
+                i += quote_join.len - 1;
+                continue;
+            }
+        } else if (found.quote == '"' and text[i] == '\\' and i + 1 < text.len and (text[i + 1] == '"' or text[i + 1] == '\\')) i += 1;
         try out.append(arena, text[i]);
     }
     return out.toOwnedSlice(arena);
@@ -401,8 +432,20 @@ test "formatLine quotes strings only" {
     defer arena.deinit();
     const a = arena.allocator();
     try testing.expectEqualStrings("let git_prompt = false", try formatLine(a, lookup("git_prompt").?, "false"));
-    try testing.expectEqualStrings("let suggest = \"recent\"", try formatLine(a, lookup("suggest").?, "recent"));
-    try testing.expectEqualStrings("let prompt = \"a \\\"b\\\" $USER \\\\\"", try formatLine(a, lookup("prompt").?, "a \"b\" $USER \\"));
+    try testing.expectEqualStrings("let suggest = 'recent'", try formatLine(a, lookup("suggest").?, "recent"));
+    try testing.expectEqualStrings("let prompt = 'a \"b\" $(x) $USER \\'", try formatLine(a, lookup("prompt").?, "a \"b\" $(x) $USER \\"));
+    try testing.expectEqualStrings("let prompt = 'it' + \"'\" + 's' + \"'\" + ''", try formatLine(a, lookup("prompt").?, "it's'"));
+}
+
+test "a formatted value reads back whole" {
+    var arena = testArena();
+    defer arena.deinit();
+    const a = arena.allocator();
+    const value = "it's $(x) `y` \\ \"q\"''";
+    const line = try formatLine(a, lookup("prompt").?, value);
+    const found = find(line, "prompt").?;
+    try testing.expect(found.literal);
+    try testing.expectEqualStrings(value, try unescape(a, found));
 }
 
 test "find reads the last top-level let" {

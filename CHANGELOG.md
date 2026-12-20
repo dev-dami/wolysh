@@ -106,6 +106,13 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
   so typing no longer flickers. Wrapped, multi-line, menu and resized frames
   still repaint in full.
 
+### Fixed
+
+- `wsh config set` wrote text values double-quoted, so a value such as
+  `$(cmd)` or a backtick ran the next time the config was read. Values are now
+  written single-quoted and never run; a `prompt` still expands its variables
+  when it is drawn.
+
 ## [0.7.0] - 2026-12-01
 
 ### Added

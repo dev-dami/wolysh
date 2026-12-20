@@ -162,7 +162,7 @@ fn get(arena: Allocator, path: []const u8, setting: settings.Setting) Allocator.
     const content = try readConfig(arena, path);
     var text: []const u8 = setting.default;
     if (settings.find(content, setting.name())) |found| {
-        text = if (found.literal) try settings.unescape(arena, found.text) else found.raw;
+        text = if (found.literal) try settings.unescape(arena, found) else found.raw;
         if (!found.literal) sys.writeStr(2, "wsh: config: " ++ computed_note ++ "\n");
     }
     sys.writeStr(1, text);
