@@ -608,13 +608,15 @@ pub const History = struct {
         // The shell's own directory; a sidecar nobody can read is no feedback.
         makeParents(allocator, path) catch return;
         // Read and rewrite under one lock, so a note another shell appends in
-        // between is not lost to the replace.
-        const lock = lockFor(allocator, path);
+        // between is not lost to the replace. Feedback is optional: when the
+        // lock is not free the sidecar is read as it is and never rewritten,
+        // so a shell holding the lock (a stopped one, say) never stalls startup.
+        const lock = lockForNb(allocator, path);
         defer unlock(lock);
         const data = (try readTail(allocator, path, feedback_read_max)) orelse return;
         defer allocator.free(data);
         const lines = foldFeedback(data, &self.feedback, &self.feedback_len);
-        if (lines > self.feedback_len) self.saveFeedback(allocator) catch {};
+        if (lock != null and lines > self.feedback_len) self.saveFeedback(allocator) catch {};
     }
 
     /// Appends one delta to the sidecar, for the next session. Once the file
@@ -632,15 +634,16 @@ pub const History = struct {
         // never replaces the file under a note appended after it read it.
         var lock_mem: [1024]u8 = undefined;
         var lock_alloc = std.heap.FixedBufferAllocator.init(&lock_mem);
-        // The note is optional: wait only briefly for the lock, and never
-        // compact without it.
-        const lock = lockForNb(lock_alloc.allocator(), self.feedback_path);
+        // The note is optional: wait only briefly for the lock. Without it the
+        // note stays in memory only, so an append never races a compaction
+        // another shell is renaming into place.
+        const lock = lockForNb(lock_alloc.allocator(), self.feedback_path) orelse return;
         defer unlock(lock);
         const fd = openHistory(z, .{ .ACCMODE = .WRONLY, .CREAT = true, .APPEND = true, .CLOEXEC = true }) orelse return;
         defer _ = linux.close(fd);
         _ = sys.writeAll(fd, line);
         const size = linux.lseek(fd, 0, linux.SEEK.END);
-        if (linux.errno(size) == .SUCCESS and size > feedback_compact_bytes and lock != null) self.compactFeedback();
+        if (linux.errno(size) == .SUCCESS and size > feedback_compact_bytes) self.compactFeedback();
     }
 
     /// Folds the sidecar to one line per record. The caller holds the lock.
@@ -1848,6 +1851,39 @@ test "a note made while another shell holds the lock neither waits nor compacts"
     const compacted = (try readFile(a, path)).?;
     defer a.free(compacted);
     try std.testing.expect(compacted.len < feedback_compact_bytes);
+}
+
+test "a held directory lock leaves the feedback sidecar untouched" {
+    const a = std.testing.allocator;
+    var t = TestDir{};
+    try t.init("feedbackheld");
+    defer t.deinit(&.{"history.feedback"});
+    const path = try a.dupe(u8, try t.file("history.feedback"));
+    defer a.free(path);
+    const seed = "+1\t1\t1\t2\n+2\t1\t1\t2\n";
+    const pathz = try a.dupeZ(u8, path);
+    defer a.free(pathz);
+    try std.testing.expect(fs.writeFile(pathz, seed));
+
+    const held = lockFor(a, path).?;
+    defer unlock(held);
+    // Startup with the lock held loads read-only: no compaction.
+    var h = History{};
+    defer h.deinit(a);
+    try h.loadFeedback(a, path);
+    {
+        const now = (try readFile(a, path)).?;
+        defer a.free(now);
+        try std.testing.expectEqualStrings(seed, now);
+    }
+    // A note while the lock is held stays in memory only.
+    _ = try h.recordEntered(a, "make test", .{}, "/w");
+    _ = try h.recordEntered(a, "make tidy", .{}, "/w");
+    const tidy = h.suggest("make t", "/w", .context).?;
+    h.noteAccepted(tidy);
+    const after = (try readFile(a, path)).?;
+    defer a.free(after);
+    try std.testing.expectEqualStrings(seed, after);
 }
 
 test "compaction does not write through a file planted at a temporary name" {

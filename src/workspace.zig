@@ -21,6 +21,7 @@ const posix = std.posix;
 const fs = @import("fs.zig");
 const sys = @import("sys.zig");
 const proc = @import("proc.zig");
+const helper_proc = @import("helper_proc.zig");
 const shellmod = @import("shell.zig");
 
 const Shell = shellmod.Shell;
@@ -479,72 +480,12 @@ fn nowMs() i64 {
 }
 
 /// Runs `argv` with stdin and stderr on /dev/null and returns what it
-/// printed, or null when it cannot start or runs past `timeout_ms`.
+/// printed, or null when it cannot start or runs past `timeout_ms`. The run is
+/// bounded by the shared helper runner: its group is killed at the deadline.
 fn runList(sh: *Shell, arena: Allocator, argv: []const []const u8, timeout_ms: i64) !?[]const u8 {
     const path = (try proc.resolve(arena, argv[0], sh.pathEnv())) orelse return null;
-    const null_fd = sys.openRead("/dev/null") orelse return null;
-    defer sys.closeFd(null_fd);
-    var fds: [2]i32 = undefined;
-    if (linux.errno(linux.pipe2(&fds, .{ .CLOEXEC = true })) != .SUCCESS) return null;
-    var write_open = true;
-    defer if (write_open) sys.closeFd(fds[1]);
-    var read_open = true;
-    defer if (read_open) sys.closeFd(fds[0]);
-
-    const exec = try arena.create(proc.Exec);
-    exec.* = .{
-        .path = (try arena.dupeZ(u8, path)).ptr,
-        .argv = try proc.buildArgv(arena, argv),
-        .envp = try sh.buildEnvp(arena),
-    };
-    const stage = proc.Stage{ .exec = exec, .stdio = .{ .in = null_fd, .out = fds[1], .err = null_fd } };
-    const launched = proc.launch(arena, &.{stage}, .{ .new_group = true }) catch return null;
-    sys.closeFd(fds[1]);
-    write_open = false;
-    const pid = launched.pids[0];
-
-    var output: std.ArrayList(u8) = .empty;
-    const deadline = nowMs() + timeout_ms;
-    var timed_out = false;
-    var buf: [4096]u8 = undefined;
-    while (true) {
-        const remaining = deadline - nowMs();
-        if (remaining <= 0) {
-            timed_out = true;
-            break;
-        }
-        var poll_fds = [_]posix.pollfd{.{ .fd = fds[0], .events = posix.POLL.IN, .revents = 0 }};
-        const ready = posix.poll(&poll_fds, @intCast(remaining)) catch 0;
-        if (ready == 0) continue;
-        const n = sys.readSome(fds[0], &buf) orelse break;
-        if (n == 0) break;
-        if (output.items.len + n > steps_output_max) break;
-        try output.appendSlice(arena, buf[0..n]);
-    }
-    sys.closeFd(fds[0]);
-    read_open = false;
-    // The deadline is enforced on the process, not the pipe: a helper that
-    // closed stdout or flooded it may still be running. Wait without
-    // blocking, then kill the group and reap.
-    const exited = reapBy(pid, launched.pgid, deadline);
-    if (timed_out or !exited) return null;
-    return output.items;
-}
-
-/// Waits for `pid` with `WNOHANG` until `deadline` (monotonic ms), then kills
-/// its group with SIGKILL and reaps it. True when it exited on its own in
-/// time. Never makes a blocking wait before the kill.
-fn reapBy(pid: i32, pgid: i32, deadline: i64) bool {
-    while (true) {
-        if (proc.waitPid(pid, linux.W.NOHANG) != null) return true;
-        if (nowMs() >= deadline) break;
-        const nap = linux.timespec{ .sec = 0, .nsec = 2_000_000 };
-        _ = linux.nanosleep(&nap, null);
-    }
-    proc.signalGroup(pgid, .KILL);
-    proc.signalProcess(pid, .KILL);
-    _ = proc.waitPid(pid, 0);
-    return false;
+    const envp = try sh.buildEnvp(arena);
+    return helper_proc.run(arena, path, argv, envp, .{ .timeout_ms = timeout_ms, .max_output = steps_output_max });
 }
 
 // --- parsers ----------------------------------------------------------------

@@ -23,6 +23,7 @@ const compspec = @import("../builtins/complete.zig");
 const fs = @import("../fs.zig");
 const sys = @import("../sys.zig");
 const proc = @import("../proc.zig");
+const helper_proc = @import("../helper_proc.zig");
 const glob = @import("../glob.zig");
 const value = @import("../value.zig");
 const expand = @import("../expand.zig");
@@ -1897,68 +1898,17 @@ fn nowMs() i64 {
 }
 
 /// Runs `argv` with stdin on /dev/null and returns what it printed, or null
-/// when it cannot start or runs past `timeout_ms` (it is killed then).
-/// stderr goes to /dev/null unless `merge_stderr` sends it to the output.
+/// when it cannot start or runs past `timeout_ms` (it and its group are killed
+/// then). stderr goes to /dev/null unless `merge_stderr` sends it to the
+/// output. The bounded runner is shared with the hints and the workspace.
 fn runHelper(sh: *Shell, arena: Allocator, argv: []const []const u8, timeout_ms: i64, merge_stderr: bool) ?[]const u8 {
     if (!helpers_allowed) return null;
     // The last line of defence for every path that reaches here: `zig build`
     // runs the project's build.zig, whatever its arguments.
     if (argv.len >= 2 and eql(basename(argv[0]), "zig") and eql(argv[1], "build") and !sh.config.workspace_exec) return null;
     const path = (proc.resolve(arena, argv[0], sh.pathEnv()) catch return null) orelse return null;
-    const null_fd = sys.openRead("/dev/null") orelse return null;
-    defer sys.closeFd(null_fd);
-    var fds: [2]i32 = undefined;
-    if (linux.errno(linux.pipe2(&fds, .{ .CLOEXEC = true })) != .SUCCESS) return null;
-    var read_open = true;
-    defer if (read_open) sys.closeFd(fds[0]);
-
-    const exec = arena.create(proc.Exec) catch {
-        sys.closeFd(fds[1]);
-        return null;
-    };
-    exec.* = .{
-        .path = (arena.dupeZ(u8, path) catch return null).ptr,
-        .argv = proc.buildArgv(arena, argv) catch return null,
-        .envp = sh.buildEnvp(arena) catch return null,
-    };
-    const stage = proc.Stage{
-        .exec = exec,
-        .stdio = .{ .in = null_fd, .out = fds[1], .err = if (merge_stderr) fds[1] else null_fd },
-    };
-    const launched = proc.launch(arena, &.{stage}, .{ .new_group = true }) catch {
-        sys.closeFd(fds[1]);
-        return null;
-    };
-    sys.closeFd(fds[1]);
-    const pid = launched.pids[0];
-
-    var output: std.ArrayList(u8) = .empty;
-    const deadline = nowMs() + timeout_ms;
-    var timed_out = false;
-    var buf: [4096]u8 = undefined;
-    while (true) {
-        const remaining = deadline - nowMs();
-        if (remaining <= 0) {
-            timed_out = true;
-            break;
-        }
-        var poll_fds = [_]posix.pollfd{.{ .fd = fds[0], .events = posix.POLL.IN, .revents = 0 }};
-        const ready = posix.poll(&poll_fds, @intCast(remaining)) catch 0;
-        if (ready == 0) continue;
-        const n = sys.readSome(fds[0], &buf) orelse break;
-        if (n == 0) break;
-        if (output.items.len + n > helper_output_max) break;
-        output.appendSlice(arena, buf[0..n]) catch break;
-    }
-    sys.closeFd(fds[0]);
-    read_open = false;
-    if (timed_out) {
-        proc.signalGroup(launched.pgid, .KILL);
-        proc.signalProcess(pid, .KILL);
-    }
-    _ = proc.waitPid(pid, 0);
-    if (timed_out) return null;
-    return output.items;
+    const envp = sh.buildEnvp(arena) catch return null;
+    return helper_proc.run(arena, path, argv, envp, .{ .timeout_ms = timeout_ms, .max_output = helper_output_max, .merge_stderr = merge_stderr });
 }
 
 /// A name with a one-line description: an option, a subcommand, a ref.
@@ -3186,6 +3136,18 @@ test "helper processes time out" {
     try testing.expectEqualStrings("hi\n", runHelper(&sh, arena, &.{ "echo", "hi" }, 1000, false).?);
     const started = nowMs();
     try testing.expect(runHelper(&sh, arena, &.{ "sleep", "5" }, 100, false) == null);
+    try testing.expect(nowMs() - started < 2000);
+}
+
+test "a helper that closes stdout and keeps running does not freeze completion" {
+    var sh = try Shell.initBare(testing.allocator);
+    defer sh.deinit();
+    try sh.setEnv("PATH", "/usr/bin:/bin");
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const started = nowMs();
+    try testing.expect(runHelper(&sh, arena, &.{ "/bin/sh", "-c", "exec 1>&-; sleep 30" }, 300, false) == null);
     try testing.expect(nowMs() - started < 2000);
 }
 

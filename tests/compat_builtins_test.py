@@ -19,9 +19,9 @@ SHELL = ROOT / "zig-out" / "bin" / "wsh"
 
 
 def run_shell(command, **kwargs):
+    kwargs.setdefault("cwd", ROOT)
     return subprocess.run(
         [str(SHELL), "--no-config", "-c", command],
-        cwd=ROOT,
         capture_output=True,
         timeout=10,
         check=False,
@@ -30,9 +30,9 @@ def run_shell(command, **kwargs):
 
 
 def run_bash(command, **kwargs):
+    kwargs.setdefault("cwd", ROOT)
     return subprocess.run(
         ["bash", "--norc", "--noprofile", "-c", command],
-        cwd=ROOT,
         capture_output=True,
         timeout=10,
         check=False,
@@ -492,6 +492,19 @@ class AbbrTests(unittest.TestCase):
     def test_bad_usage(self):
         self.assertEqual(run_shell("abbr -a onlyname").returncode, 2)
         self.assertEqual(run_shell("abbr --bogus").returncode, 2)
+
+
+class HistoryWriteTests(unittest.TestCase):
+    def test_history_w_bare_filename(self):
+        script = "history -s x; history -w backup; cat backup"
+        with tempfile.TemporaryDirectory() as bash_dir, tempfile.TemporaryDirectory() as wsh_dir:
+            b = run_bash(script, cwd=bash_dir)
+            w = run_shell(script, cwd=wsh_dir)
+            self.assertTrue(os.path.exists(os.path.join(wsh_dir, "backup")), w.stderr)
+            self.assertEqual(w.returncode, b.returncode, w.stderr)
+            # wsh keeps its own history file format; the command is the last
+            # tab-separated field of the entry line.
+            self.assertEqual(w.stdout.strip().splitlines()[-1].split(b"\t")[-1], b.stdout.strip())
 
 
 if __name__ == "__main__":
