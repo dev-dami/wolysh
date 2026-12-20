@@ -7,6 +7,7 @@ import pathlib
 import shutil
 import subprocess
 import tempfile
+import time
 import unittest
 
 
@@ -367,6 +368,236 @@ class WorkspaceTests(unittest.TestCase):
         shown = self.tab_after_zig_build("let workspace_exec = true\n", wait=6, fake_zig=calls)
         self.assertIn("sparkle", shown)
         self.assertIn("build -l", calls.read_text() if calls.exists() else "", "workspace_exec should run zig build -l")
+
+
+    # --- `zig build -l` and `--help` in the background ---------------------
+
+    def slow_zig_session(self, body, extra_env=None):
+        """Starts an interactive shell with workspace_exec on in a Zig project
+        whose build.zig names `sparkle` and `shine`, with a fake `zig` on PATH
+        that logs `PID ARGS`, runs `body` (shell), and then lists one more
+        step, `glowstep` (`--glowflag` for `--help`)."""
+        self.write(
+            "build.zig",
+            'const std = @import("std");\n'
+            "pub fn build(b: *std.Build) void {\n"
+            '    _ = b.step("sparkle", "Make it shine");\n'
+            '    _ = b.step("shine", "Polish");\n'
+            "}\n",
+        )
+        home = pathlib.Path(tempfile.mkdtemp(prefix="wsh-home-"))
+        self.addCleanup(lambda: shutil.rmtree(home, ignore_errors=True))
+        cfg = home / "cfg" / "wsh"
+        cfg.mkdir(parents=True)
+        (cfg / "config").write_text("let workspace_exec = true\n")
+        log = home / "zig-calls"
+        fakebin = home / "fakebin"
+        fakebin.mkdir()
+        script = fakebin / "zig"
+        # Only `zig build ...` is slow, as with the real one: `zig --help`,
+        # which Tab reads to find the `build` subcommand, answers at once.
+        script.write_text(
+            f'#!/bin/sh\necho "$$ $*" >> "{log}"\n'
+            'if [ "$1" = "--help" ]; then\n'
+            "  printf 'Usage: zig [command] [options]\\n\\nCommands:\\n\\n  build   Build project from build.zig\\n'\n"
+            "  exit 0\n"
+            "fi\n"
+            f'if [ "$1" = "build" ]; then\n{body}\nfi\n'
+            'if [ "$1 $2" = "build -l" ]; then\n'
+            "  printf '  sparkle   Make it shine\\n  shine   Polish\\n  glowstep   Glow\\n'\n"
+            "fi\n"
+            'if [ "$1 $2" = "build --help" ]; then\n'
+            "  printf 'Options:\\n  --glowflag    Glow brighter\\n'\n"
+            "fi\n"
+        )
+        script.chmod(0o755)
+        env = dict(os.environ, HOME=str(home), XDG_CONFIG_HOME=str(home / "cfg"), TERM="xterm")
+        env.pop("WSH_NO_PROFILE", None)
+        env["PATH"] = f"{fakebin}:{env['PATH']}"
+        env.update(extra_env or {})
+        session = PtySession(env, self.root)
+        self.addCleanup(session.close)
+        session.read_for(1.5)
+        return session, log
+
+    def logged_pids(self, log, args):
+        lines = log.read_text().splitlines() if log.exists() else []
+        return [int(line.split()[0]) for line in lines if line.split(" ", 1)[1:] == [args]]
+
+    def test_a_slow_zig_build_list_never_holds_tab(self):
+        session, log = self.slow_zig_session("sleep 2")
+        # The probe `Q` echoes only once Tab is handled.
+        latency = session.tab_latency(b"zig build \t")
+        self.assertLess(latency, 1.0, "Tab waited for zig build -l")
+        first = session.read_for(0.3)
+        self.assertNotIn("glowstep", first)
+        self.assertEqual(1, len(self.logged_pids(log, "build -l")))
+        # The listing finishes meanwhile; a later Tab shows its steps.
+        session.write(b"\x03")
+        session.read_for(2.5)
+        session.write(b"\n")
+        session.read_for(0.5)
+        session.write(b"zig build \t")
+        self.assertIn("glowstep", session.read_for(1.5))
+        # Run once, and nothing of it is left: no child, no zombie.
+        self.assertEqual(1, len(self.logged_pids(log, "build -l")))
+        self.assertEqual([], session.children())
+
+    def test_tab_after_zig_build_dash_never_holds_tab(self):
+        session, log = self.slow_zig_session("sleep 2")
+        latency = session.tab_latency(b"zig build --gl\t")
+        self.assertLess(latency, 1.0, "Tab waited for zig build --help")
+        self.assertEqual(1, len(self.logged_pids(log, "build --help")))
+        session.write(b"\x03")
+        session.read_for(2.5)
+        session.write(b"zig build --gl\t")
+        self.assertIn("glowflag", session.read_for(1.5))
+        self.assertEqual(1, len(self.logged_pids(log, "build --help")))
+        self.assertEqual([], session.children())
+
+    def test_a_zig_build_list_that_never_ends_is_killed_at_the_limit(self):
+        session, log = self.slow_zig_session("exec sleep 30", {"WSH_STEPS_LIMIT_MS": "500"})
+        session.write(b"zig build \t")
+        session.read_for(1.0)
+        (pid,) = self.logged_pids(log, "build -l")
+        # The next prompt collects it past its limit.
+        session.write(b"\x03\n")
+        session.read_for(0.5)
+        self.assertTrue(wait_gone(pid, 3.0), "the listing outlived its limit")
+        self.assertEqual([], session.children())
+
+    def test_wait_and_jobs_never_see_the_listing_and_exit_kills_it(self):
+        session, log = self.slow_zig_session("exec sleep 30")
+        session.write(b"zig build \t")
+        session.read_for(0.5)
+        session.write(b"\x03")
+        session.read_for(0.3)
+        (pid,) = self.logged_pids(log, "build -l")
+        self.assertEqual([], session.children())
+        started = time.time()
+        session.write(b"wait; wait -n; echo waited-$?; jobs; echo jobs-$!-done\n")
+        # The typed line echoes `jobs-$!-done`; only the output says `jobs--done`.
+        shown = session.read_until("jobs--done", 3.0)
+        self.assertLess(time.time() - started, 1.5, "wait blocked on the listing")
+        self.assertIn("waited-127", shown)
+        self.assertIn("jobs--done", shown)
+        self.assertNotIn("sleep", shown)
+        self.assertTrue(pid_alive(pid))
+        session.write(b"exit\n")
+        self.assertTrue(wait_gone(pid, 3.0), "the listing outlived the shell")
+
+    def test_a_hung_listing_ends_at_its_limit_after_the_shell_is_killed(self):
+        session, log = self.slow_zig_session("exec sleep 30", {"WSH_STEPS_LIMIT_MS": "500"})
+        session.write(b"zig build \t")
+        session.read_for(0.5)
+        (pid,) = self.logged_pids(log, "build -l")
+        # SIGKILL: no exit handler runs, so only the listing's own alarm,
+        # armed before it ran zig, can end it.
+        session.close()
+        self.assertTrue(pid_alive(pid))
+        self.assertTrue(wait_gone(pid, 4.0), "the listing outlived a killed shell")
+
+    def test_exec_stops_the_listing_first(self):
+        session, log = self.slow_zig_session("exec sleep 30")
+        session.write(b"zig build \t")
+        session.read_for(0.5)
+        (pid,) = self.logged_pids(log, "build -l")
+        session.write(b"\x03")
+        session.read_for(0.3)
+        session.write(b"exec sleep 5\n")
+        self.assertTrue(wait_gone(pid, 3.0), "exec left the listing running")
+
+
+def pid_alive(pid):
+    """Running, not a zombie: init reaps the listing, never the shell."""
+    try:
+        state = pathlib.Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0]
+    except OSError:
+        return False
+    return state != "Z"
+
+
+def wait_gone(pid, seconds):
+    end = time.time() + seconds
+    while time.time() < end:
+        if not pid_alive(pid):
+            return True
+        time.sleep(0.05)
+    return False
+
+
+class PtySession:
+    """An interactive wsh on a pseudo-terminal."""
+
+    def __init__(self, env, cwd):
+        import pty
+
+        self.pid, self.fd = pty.fork()
+        if self.pid == 0:
+            os.chdir(cwd)
+            os.execve(str(SHELL), [str(SHELL)], env)
+        self.closed = False
+
+    def write(self, data):
+        os.write(self.fd, data)
+
+    def read_for(self, seconds, until=None):
+        import select
+
+        out = b""
+        end = time.time() + seconds
+        while time.time() < end:
+            ready, _, _ = select.select([self.fd], [], [], 0.02)
+            if not ready:
+                continue
+            try:
+                chunk = os.read(self.fd, 65536)
+            except OSError:
+                break
+            if not chunk:
+                break
+            out += chunk
+            if until is not None and until in out:
+                break
+        return out.decode("utf-8", "replace")
+
+    def read_until(self, text, seconds):
+        return self.read_for(seconds, text.encode())
+
+    def tab_latency(self, typed):
+        """Types `typed` (ending in Tab) and a probe `Q` right after it, and
+        returns the seconds until the probe echoes: the editor reads it only
+        once Tab is handled."""
+        self.read_for(0.2)
+        started = time.time()
+        self.write(typed + b"Q")
+        self.read_until("Q", 5.0)
+        return time.time() - started
+
+    def children(self):
+        """The shell's children, zombies included."""
+        found = []
+        for entry in pathlib.Path("/proc").iterdir():
+            if not entry.name.isdigit():
+                continue
+            try:
+                fields = (entry / "stat").read_text().rsplit(")", 1)[1].split()
+            except OSError:
+                continue
+            if int(fields[1]) == self.pid:
+                found.append((int(entry.name), fields[0]))
+        return found
+
+    def close(self):
+        if self.closed:
+            return
+        self.closed = True
+        try:
+            os.kill(self.pid, 9)
+        except OSError:
+            pass
+        os.waitpid(self.pid, 0)
+        os.close(self.fd)
 
 
 if __name__ == "__main__":

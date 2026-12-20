@@ -144,6 +144,14 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ### Fixed
 
+- With `workspace_exec` on, Tab after `zig build ` or `zig build -` no longer
+  blocks while `zig build -l` or `zig build --help` compiles `build.zig`
+  (5 to 45 s on a cold cache). The run goes to the background, Tab waits at
+  most 150 ms and falls back to the steps read from `build.zig`, and a later
+  Tab shows the real list. The run is invisible to `wait`, `jobs` and `$!`,
+  is stopped by `exec` and `exit`, and is killed after 120 s even when the
+  shell itself was killed.
+
 - A script named `config` in the current directory runs as a script again:
   `wsh config ARG...` runs `./config` when ARG is not a word the command
   takes, while a bare `wsh config` and `wsh config list`, `get`, `set`,

@@ -1926,7 +1926,16 @@ fn runHelper(sh: *Shell, arena: Allocator, argv: []const []const u8, timeout_ms:
     if (!helpers_allowed) return null;
     // The last line of defence for every path that reaches here: `zig build`
     // runs the project's build.zig, whatever its arguments.
-    if (argv.len >= 2 and eql(basename(argv[0]), "zig") and eql(argv[1], "build") and !sh.config.workspace_exec) return null;
+    if (argv.len >= 2 and eql(basename(argv[0]), "zig") and eql(argv[1], "build")) {
+        if (!sh.config.workspace_exec) return null;
+        // It compiles build.zig first, seconds on a cold cache: never on the
+        // editor's time. `zig build --help` runs in the background like the
+        // step list, and a later Tab reads it; other `zig build` runs are
+        // not made for Tab.
+        if (argv.len != 3 or !eql(argv[2], "--help")) return null;
+        const text = (workspace.zigBuildHelp(sh, workspace.tab_wait_ms) catch null) orelse return null;
+        return arena.dupe(u8, text) catch null;
+    }
     const path = (proc.resolve(arena, argv[0], sh.pathEnv()) catch return null) orelse return null;
     const envp = sh.buildEnvp(arena) catch return null;
     return helper_proc.run(arena, path, argv, envp, .{ .timeout_ms = timeout_ms, .max_output = helper_output_max, .merge_stderr = merge_stderr });

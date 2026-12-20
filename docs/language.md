@@ -471,7 +471,14 @@ the steps are read from `build.zig` as text, picking out its
 Steps a build script adds by other means do not show. `let workspace_exec =
 true` lets completion run `zig build -l` instead, on the first completion
 that needs it and never on the prompt path; leave it off for projects you do
-not trust. A Node project's `package.json` scripts, a Makefile's targets
+not trust. It compiles `build.zig` first, which takes seconds on a cold
+cache, so Tab never waits for it: the listing (and `zig build --help` for
+`zig build -<Tab>`) runs in the background, Tab waits at most 150 ms and
+otherwise shows the steps read from `build.zig`, and a later Tab shows the
+real list. It runs once per `build.zig` change, in its own process group
+that `wait`, `jobs` and `$!` never see; one that prints nothing is not
+retried for 30 s, and one still running after 120 s is killed, even if the
+shell itself was killed. `exec` and `exit` stop a listing still running. A Node project's `package.json` scripts, a Makefile's targets
 and a compose file's services come from reading the file, not from running
 it.
 
