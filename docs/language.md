@@ -443,7 +443,7 @@ it, so completion can offer what that project actually contains:
 zig build <Tab>                 the steps `build.zig` declares, described
 docker compose up <Tab>         the services of the compose file
 docker-compose logs <Tab>       the same, for the hyphenated command
-cargo run -p <Tab>              the `[workspace] members` of Cargo.toml
+cargo run -p <Tab>              the package names of the `[workspace] members` of Cargo.toml
 cargo build --bin <Tab>         the `[[bin]]` names of Cargo.toml
 ```
 
@@ -471,7 +471,7 @@ root: /home/dami/shop
   node: shop
   scripts: dev test
   cargo: shop-cli
-  members: crates/core crates/cli
+  members: shop-core shop-cli
   bins: shop
   zig steps: install test
   make: all clean

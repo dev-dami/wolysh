@@ -204,7 +204,7 @@ class Screen:
 class Wsh:
     """An interactive wsh in a pty, with its own config, history and cwd."""
 
-    def __init__(self, cwd, cols=40, rows=16, config=""):
+    def __init__(self, cwd, cols=40, rows=16, config="", autocomplete_default=False):
         self.tmp = tempfile.TemporaryDirectory(prefix="wsh-menu-")
         env = {k: v for k, v in os.environ.items() if not k.startswith("WSH")}
         env.update(TERM="xterm-256color", HOME=self.tmp.name, PS1="$ ",
@@ -213,8 +213,9 @@ class Wsh:
         os.makedirs(os.path.join(env["XDG_CONFIG_HOME"], "wsh"))
         os.makedirs(os.path.join(env["XDG_DATA_HOME"], "wsh"))
         with open(os.path.join(env["XDG_CONFIG_HOME"], "wsh", "config"), "w") as f:
+            # `autocomplete_default` leaves the setting out, to test the built-in default.
             f.write("PS1='$ '\nlet highlight = false\nlet autosuggest = false\n"
-                    "let autocomplete = false\n" + config)
+                    + ("" if autocomplete_default else "let autocomplete = false\n") + config)
         self.screen = Screen(cols, rows)
         self.pid, self.fd = pty.fork()
         if self.pid == 0:
@@ -665,9 +666,15 @@ class MenuTests(unittest.TestCase):
         self.assertScreen(sh, self.menu_rows(sh) == [], "a one character word is not listed")
 
     def test_auto_is_the_default(self):
-        sh = self.start(config="")
+        sh = self.start(autocomplete_default=True)
         sh.type("ls tier/q")
-        self.assertScreen(sh, self.menu_rows(sh) == [], "silent")
+        self.assertScreen(sh, self.menu_rows(sh) == [], "a crowd is silent")
+        sh.send(CTRL_C)
+        # Medium confidence lists under auto but not under tab, so this
+        # tells the default apart from both other modes.
+        sh.type("ls tier/mm")
+        text = " ".join(self.menu_rows(sh))
+        self.assertScreen(sh, all(n in text for n in ("mm1", "mm2", "mm3")), "a few candidates are listed")
 
     def test_always_keeps_listing_a_crowd(self):
         sh = self.start(config="let autocomplete = \"always\"\n")
