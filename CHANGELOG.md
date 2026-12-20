@@ -144,6 +144,17 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ### Fixed
 
+- With `-c`, `jobs` no longer lists a finished background job, as Bash drops
+  it once reaped (a script file still lists it once); `wait $pid` still
+  reports its status. A `CHLD` trap runs once per reaped child, not once per
+  burst of signals.
+- `wait` forgets jobs and statuses where Bash does: a bare `wait` discards
+  the remembered statuses of finished jobs except the `$!` job, so
+  `wait $pid` afterwards reports 127 (`wait: pid N is not a child of this
+  shell`). With `-c`, a job reaped before `wait %N`, `wait -n`, `kill %N` or
+  `disown %N` ran is gone. In a script, a job `wait %N` reported stays until
+  the line ends, a loop pass or a foreground command, so
+  `wait %1; wait %1` on one line reports its status twice.
 - A script named `config` in the current directory runs as a script again:
   `wsh config ARG...` runs `./config` when ARG is not a word the command
   takes, while a bare `wsh config` and `wsh config list`, `get`, `set`,
