@@ -267,6 +267,9 @@ pub const Shell = struct {
     shell_pgid: i32 = 0,
     tty_fd: i32 = -1,
     job_control: bool = false,
+    /// Running a `-c` command string. Bash never lists a finished job from
+    /// one (it is dropped as soon as it is reaped), unlike a script file.
+    command_string: bool = false,
 
     /// Descriptors inherited by commands that do not redirect them. `func >
     /// file` works because the body's commands pick these up.
@@ -888,6 +891,17 @@ pub const Shell = struct {
         while (sig <= max_signal) : (sig += 1) {
             const bit: u6 = @intCast(sig - 1);
             if ((bits >> bit) & 1 == 0) continue;
+            if (sig == @intFromEnum(linux.SIG.CHLD) and self.getTrap(sig) != null) {
+                // Bash reaps every exited child in its SIGCHLD handler and
+                // runs the trap once for each; here background children are
+                // reaped now, and the kernel's coalesced signal is expanded
+                // to one run per child reaped since the last run.
+                self.reapJobs();
+                var runs = proc.takeReapedCount();
+                if (runs == 0) runs = 1;
+                while (runs > 0) : (runs -= 1) strict.signalArrived(self, sig);
+                continue;
+            }
             strict.signalArrived(self, sig);
         }
     }
@@ -1667,6 +1681,22 @@ pub const Shell = struct {
         self.forgetFinishedCoprocs();
     }
 
+    /// With `-c` and no job control (`set -m`), Bash drops a finished job
+    /// from the table as soon as it is reaped, so `jobs`, `wait %N` and
+    /// `kill %N` no longer find it (a script file keeps it until it has been
+    /// reported). `wait $pid` still reports its remembered status. This reaps
+    /// and drops; the job builtins call it first, and pipelines and `$(...)`
+    /// call it before forking, since a forked stage cannot reap the shell's
+    /// children and would still see the finished jobs as running.
+    pub fn reapForCommandString(self: *Shell) void {
+        if (!self.command_string or self.interactive or self.job_control or self.jobs.count() == 0) return;
+        self.reapJobs();
+        for (self.jobs.jobs.items) |*job| {
+            if (job.state == .done) job.notified = true;
+        }
+        self.jobs.sweep(self.gpa);
+    }
+
     /// A coprocess that has exited loses its `NAME` and `NAME_PID` variables
     /// and the shell's ends of its pipes, as in Bash.
     pub fn forgetFinishedCoprocs(self: *Shell) void {
@@ -1697,9 +1727,12 @@ pub const Shell = struct {
     }
 
     /// Reaps finished jobs when a coprocess is running, so an exited one
-    /// drops its variables. Callers pick the points where Bash reaps.
+    /// drops its variables. Callers pick the points where Bash reaps. A
+    /// script also drops the jobs `wait %N` has reported here, as Bash's
+    /// `cleanup_dead_jobs` does, so they stay findable only until then.
     pub fn reapCoprocs(self: *Shell) void {
         if (self.coproc_list.items.len != 0) self.reapJobs();
+        if (!self.interactive) self.jobs.sweep(self.gpa);
     }
 
     fn coprocAlive(self: *const Shell, pid: i32) bool {

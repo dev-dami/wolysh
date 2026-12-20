@@ -62,6 +62,9 @@ pub fn run(
     _ = linux.close(fds[0]);
 
     if (proc.waitPid(launched.pids[0], 0)) |st| sh.last_status = st.exitCode();
+    // Bash cleans up the jobs it has reported after waiting for a child, so
+    // a script's `wait %1; x=$(...); wait %1` no longer finds the job.
+    if (!sh.interactive) sh.jobs.sweep(sh.gpa);
     sh.substitutions +%= 1;
     return try out.toOwnedSlice(arena);
 }

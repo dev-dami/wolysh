@@ -133,6 +133,8 @@ fn runList(sh: *Shell, stmts: []const ast.Stmt, top_level: bool) u8 {
         // `.` do in Bash.
         if (top_level) {
             const line = stmtLine(stmt);
+            // This is also where a script drops the jobs `wait %N` reported,
+            // so `wait %1; wait %1` on one line reports the status twice.
             if (stmt_index == 0 or (line != 0 and previous_line != 0 and line != previous_line)) sh.reapCoprocs();
             if (line != 0) previous_line = line;
         }

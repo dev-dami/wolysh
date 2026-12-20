@@ -41,8 +41,108 @@ pub const Job = struct {
     no_hup: bool = false,
 };
 
+/// What `strsignal` says for a signal, which Bash prints for a job a
+/// signal killed or stopped (`Terminated`, `Killed`, `Stopped`).
+pub fn signalDescription(sig: u32) []const u8 {
+    return switch (sig) {
+        1 => "Hangup",
+        2 => "Interrupt",
+        3 => "Quit",
+        4 => "Illegal instruction",
+        5 => "Trace/breakpoint trap",
+        6 => "Aborted",
+        7 => "Bus error",
+        8 => "Floating point exception",
+        9 => "Killed",
+        10 => "User defined signal 1",
+        11 => "Segmentation fault",
+        12 => "User defined signal 2",
+        13 => "Broken pipe",
+        14 => "Alarm clock",
+        15 => "Terminated",
+        16 => "Stack fault",
+        17 => "Child exited",
+        18 => "Continued",
+        19 => "Stopped (signal)",
+        20 => "Stopped",
+        21 => "Stopped (tty input)",
+        22 => "Stopped (tty output)",
+        23 => "Urgent I/O condition",
+        24 => "CPU time limit exceeded",
+        25 => "File size limit exceeded",
+        26 => "Virtual timer expired",
+        27 => "Profiling timer expired",
+        28 => "Window changed",
+        29 => "I/O possible",
+        30 => "Power failure",
+        31 => "Bad system call",
+        else => "Unknown signal",
+    };
+}
+
+/// The state column of a job line, as Bash words it: `Running`, `Stopped`,
+/// `Done`, `Exit N`, or the signal that killed the job. `jobs -l` names the
+/// signal that stopped a job.
+pub fn statusText(job: *const Job, long: bool, buf: []u8) []const u8 {
+    return switch (job.state) {
+        .running => "Running",
+        .stopped => if (long and job.signal != null) signalDescription(job.signal.?) else "Stopped",
+        .done => if (job.signal) |sig|
+            signalDescription(sig)
+        else if (job.status == 0)
+            "Done"
+        else
+            std.fmt.bufPrint(buf, "Exit {d}", .{job.status}) catch "Exit",
+    };
+}
+
+/// Bash pads the state column to the width of its longest signal name.
+const state_width = 24;
+
+/// Formats `job` the way Bash's `jobs` and its job notices do:
+/// `[1]+  Running                 sleep 5 &`. With `pid` (`jobs -l`) each
+/// process of a pipeline gets its own line, `     4242                       | cat`.
+pub fn formatJob(buf: []u8, job: *const Job, mark: u8, pid: ?i32) []const u8 {
+    var w: std.Io.Writer = .fixed(buf);
+    var status_buf: [32]u8 = undefined;
+    const status = statusText(job, pid != null, &status_buf);
+    const amp: []const u8 = if (job.state == .running and !job.foreground) " &" else "";
+    // `jobs -l` lists each process of a running pipeline on its own line;
+    // wsh keeps one command text, joined with ` | `, so split it back.
+    var parts = std.mem.splitSequence(u8, job.command, " | ");
+    const per_process = pid != null and job.pids.len > 1 and
+        std.mem.count(u8, job.command, " | ") + 1 == job.pids.len and
+        std.mem.indexOfScalar(i32, job.pids, 0) == null;
+    if (pid) |leader| {
+        w.print("[{d}]{c} {d:>5} ", .{ job.id, mark, if (per_process) job.pids[0] else leader }) catch {};
+    } else {
+        w.print("[{d}]{c}  ", .{ job.id, mark }) catch {};
+    }
+    w.writeAll(status) catch {};
+    w.splatByteAll(' ', state_width -| status.len) catch {};
+    if (!per_process) {
+        w.print("{s}{s}\n", .{ job.command, amp }) catch {};
+        return w.buffered();
+    }
+    w.print("{s}\n", .{parts.next().?}) catch {};
+    var index: usize = 1;
+    while (parts.next()) |part| : (index += 1) {
+        const last = index + 1 == job.pids.len;
+        w.print("     {d:>5} ", .{job.pids[index]}) catch {};
+        w.splatByteAll(' ', state_width - 2) catch {};
+        w.print("| {s}{s}\n", .{ part, if (last) amp else "" }) catch {};
+    }
+    return w.buffered();
+}
+
 pub const Table = struct {
     jobs: std.ArrayList(Job) = .empty,
+    /// The jobs `jobs` marks `+` and `-`, tracked as Bash tracks them: a new
+    /// background job or a newly stopped one becomes current, and a finished
+    /// job keeps its mark until it is dropped from the table, so the notice
+    /// for it reads `[1]+  Done`. 0 is no job.
+    current_id: u32 = 0,
+    previous_id: u32 = 0,
     /// Exit statuses of finished jobs already dropped from the table, by the
     /// pid of their last process, so `wait $pid` can still report one (Bash
     /// remembers them too). Oldest entries are overwritten.
@@ -60,10 +160,85 @@ pub const Table = struct {
         return null;
     }
 
+    /// Forgets every remembered status, as a bare `wait` does.
+    pub fn forgetFinished(self: *Table) void {
+        self.finished = [_]Finished{.{}} ** self.finished.len;
+        self.finished_next = 0;
+    }
+
     fn remember(self: *Table, job: Job) void {
         if (job.state != .done or job.last_pid <= 0) return;
         self.finished[self.finished_next] = .{ .pid = job.last_pid, .status = job.status };
         self.finished_next = (self.finished_next + 1) % self.finished.len;
+    }
+
+    /// Makes `id` the current job and picks the previous one, as Bash's
+    /// `set_current_job` does: the old current job if it is stopped, else
+    /// the newest stopped job older than a stopped current one, else the
+    /// newest running job (older than the current one when that is running).
+    pub fn setCurrent(self: *Table, id: u32) void {
+        if (self.current_id != id) {
+            self.previous_id = self.current_id;
+            self.current_id = id;
+        }
+        if (self.previous_id != id) {
+            if (self.findById(self.previous_id)) |job| {
+                if (job.state == .stopped) return;
+            }
+        }
+        const current_state = if (self.findById(id)) |job| job.state else State.done;
+        if (current_state == .stopped) {
+            if (self.newest(.stopped, id)) |job| {
+                self.previous_id = job.id;
+                return;
+            }
+        }
+        const below: u32 = if (current_state == .running) id else std.math.maxInt(u32);
+        self.previous_id = if (self.newest(.running, below)) |job| job.id else 0;
+    }
+
+    /// The newest job in `state` numbered below `below`.
+    fn newest(self: *Table, state: State, below: u32) ?*Job {
+        var found: ?*Job = null;
+        for (self.jobs.items) |*job| {
+            if (job.state != state or job.id >= below) continue;
+            if (found == null or job.id > found.?.id) found = job;
+        }
+        return found;
+    }
+
+    /// Re-picks the current and previous jobs after one of them was dropped,
+    /// as Bash's `reset_current` does: a stopped job first, else the newest
+    /// running one.
+    fn resetCurrent(self: *Table) void {
+        var candidate: ?*Job = null;
+        if (self.findById(self.current_id)) |job| {
+            if (job.state == .stopped) candidate = job;
+        }
+        if (candidate == null) {
+            if (self.findById(self.previous_id)) |job| {
+                if (job.state == .stopped) candidate = job;
+            }
+        }
+        if (candidate == null) candidate = self.newest(.stopped, std.math.maxInt(u32));
+        if (candidate == null) candidate = self.newest(.running, std.math.maxInt(u32));
+        if (candidate) |job| {
+            self.setCurrent(job.id);
+        } else {
+            self.current_id = 0;
+            self.previous_id = 0;
+        }
+    }
+
+    fn dropped(self: *Table, id: u32) void {
+        if (id == self.current_id or id == self.previous_id) self.resetCurrent();
+    }
+
+    /// `+`, `-` or a space: how `jobs` marks `job`.
+    pub fn marker(self: *const Table, job: *const Job) u8 {
+        if (job.id == self.current_id) return '+';
+        if (job.id == self.previous_id) return '-';
+        return ' ';
     }
 
     pub fn deinit(self: *Table, allocator: std.mem.Allocator) void {
@@ -86,6 +261,9 @@ pub const Table = struct {
         command: []const u8,
         foreground: bool,
     ) std.mem.Allocator.Error!*Job {
+        // Bash cleans up the jobs it has reported before it starts another,
+        // so a script's `wait %1; true & wait %1` waits for the new job.
+        self.sweep(allocator);
         const owned_pids = try allocator.dupe(i32, pids);
         errdefer allocator.free(owned_pids);
         const owned_command = try allocator.dupe(u8, command);
@@ -147,10 +325,7 @@ pub const Table = struct {
         while (i < self.jobs.items.len) {
             const job = &self.jobs.items[i];
             if (job.state == .done and job.notified) {
-                self.remember(job.*);
-                allocator.free(job.pids);
-                allocator.free(job.command);
-                _ = self.jobs.orderedRemove(i);
+                self.removeAt(allocator, i);
                 continue;
             }
             i += 1;

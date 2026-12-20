@@ -72,6 +72,10 @@ pub fn jobsBuiltin(ctx: Ctx) u8 {
     }
 
     ctx.sh.reapJobs();
+    // With `-c`, `jobs` never lists a finished job (a script file lists it
+    // once, and not after `wait %N` reported it), as in Bash.
+    ctx.sh.jobs.sweep(ctx.sh.gpa);
+    ctx.sh.reapForCommandString();
     var status: u8 = 0;
     const specs = parser.rest();
     if (specs.len == 0) {
@@ -139,6 +143,7 @@ pub fn disownBuiltin(ctx: Ctx) u8 {
     }
 
     ctx.sh.reapJobs();
+    ctx.sh.reapForCommandString();
     const specs = parser.rest();
     var targets: std.ArrayList(u32) = .empty;
     defer targets.deinit(ctx.sh.gpa);

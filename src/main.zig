@@ -168,6 +168,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
 
     if (options.command) |command| {
         if (options.name) |name| sh.script_name = name;
+        sh.command_string = true;
         if (options.check) return exec.checkSource(&sh, command);
         if (sh.interactive) loadInteractiveConfig(&sh, gpa, options.no_config);
         return strict.finish(&sh, exec.runSource(&sh, command));

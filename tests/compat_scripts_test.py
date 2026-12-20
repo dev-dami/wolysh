@@ -247,6 +247,35 @@ case(
 )
 
 
+# --- finished jobs and the CHLD trap ----------------------------------------------
+# A script file lists a finished job once and then forgets it (Bash). The
+# `-c` form (CommandStringTests below) never lists one.
+case("jobs_finished_listed_once", "/bin/true & sleep 0.3; jobs >o1; jobs >o2; wc -l <o1; wc -l <o2")
+case("jobs_wait_pid_after_listing", "(exit 3) & p=$!; sleep 0.3; jobs >/dev/null; wait $p; echo wp=$?; wait $p; echo wp2=$?")
+# Bash runs a CHLD trap once per reaped child, not once per burst of SIGCHLD.
+case("trap_chld_two_background_children", "trap 'echo chld' CHLD; (exit 1) & (exit 2) & wait", stderr=False)
+case("trap_chld_two_children_set_m", "set -m; trap 'echo chld' CHLD; (exit 1) & (exit 2) & wait", stderr=False)
+case("trap_chld_background_then_foreground", "trap 'echo chld' CHLD; (exit 1) & sleep 0.3; echo x")
+case("trap_chld_foreground_once", "trap 'echo chld' CHLD; /bin/true; echo x")
+case("trap_chld_wait_one_pid", "trap 'echo chld' CHLD; sleep 0.2 & wait $!; echo end")
+
+# A bare `wait` forgets finished jobs' statuses, except the `$!` job (Bash).
+# `wait %N` keeps a job in a script's table until the line ends, or until a
+# loop pass or a foreground command, where Bash cleans up its jobs.
+case("wait_bare_keeps_last_bg_status", "(exit 3) & p=$!; sleep 0.1; wait; wait $p; echo $?")
+case("wait_bare_forgets_older_status", "(exit 3) & q=$!; (exit 4) & sleep 0.1; wait; wait $q 2>/dev/null; echo $?; wait %2; echo $?")
+case("wait_job_twice_same_line", "(exit 3) & sleep 0.1; wait %1; echo $?; wait %1; echo $?")
+case("wait_job_twice_two_lines", "(exit 3) & sleep 0.1; wait %1; echo $?\nwait %1; echo $?")
+case("wait_job_then_foreground", "(exit 3) & sleep 0.1; wait %1; echo $?; /bin/true; wait %1; echo $?; kill %1; echo $?")
+case("wait_job_in_loop", "(exit 3) & sleep 0.1; for i in 1 2; do wait %1; echo $?; done")
+case("wait_job_then_jobs", "(exit 3) & sleep 0.1; wait %1; echo $?; jobs; wait %1; echo $?")
+case("wait_job_then_substitution", "(exit 3) & sleep 0.1; wait %1; echo $?; x=$(echo); wait %1; echo $?")
+case("wait_job_then_new_job", "(exit 3) & sleep 0.1; wait %1; echo $?; true & wait %1; echo $?")
+case("wait_n_drops_job", "(exit 3) & sleep 0.1; wait -n; echo $?; wait %1; echo $?")
+case("wait_reaped_job_kill_disown", "(exit 3) & sleep 0.1; kill %1; echo $?; disown %1; echo $?")
+case("wait_pid_after_pipeline", "sleep 0.2 & p=$!; echo x | cat; [ $p = $! ] && echo same; wait $p; echo $?")
+
+
 class ScriptTests(unittest.TestCase):
     pass
 
@@ -264,6 +293,43 @@ def make(name, script, stderr, piped, attempts):
             self.assertEqual(actual[2], expected[2], f"stderr differs for:\n{script}")
 
     return test
+
+
+class CommandStringTests(unittest.TestCase):
+    """`bash -c` drops a finished job as soon as it is reaped, so `jobs` never
+    lists it, `jobs %1` fails, and `wait $pid` still has the status."""
+
+    def check(self, script):
+        out = []
+        for command in ([BASH, "-c", script], [str(SHELL), "--no-config", "-c", script]):
+            done = subprocess.run(command, env=ENV, capture_output=True, stdin=subprocess.DEVNULL, timeout=20, check=False)
+            out.append((done.returncode, done.stdout))
+        self.assertEqual(out[1], out[0], script)
+
+    def test_finished_jobs_are_not_listed(self):
+        self.check("/bin/true & sleep 0.3; jobs; echo A; jobs; echo B")
+        # Bash itself prints 0 or 1 here (it reaps asynchronously), so only wsh's answer is pinned.
+        done = subprocess.run([str(SHELL), "--no-config", "-c", "for i in $(seq 300); do /bin/true & done; sleep 0.5; jobs | wc -l"], env=ENV, capture_output=True, stdin=subprocess.DEVNULL, timeout=20, check=False)
+        self.assertEqual(done.stdout, b"0\n")
+        self.check("/bin/true & sleep 0.3; jobs -l; jobs -p; echo A")
+
+    def test_finished_job_spec_is_gone(self):
+        self.check("/bin/true & sleep 0.3; jobs %1; echo rc=$?")
+
+    def test_running_job_still_listed_count(self):
+        self.check("/bin/true & sleep 5 & sleep 0.3; jobs -p | wc -l; kill %2")
+
+    def test_wait_pid_after_jobs(self):
+        self.check("(exit 3) & p=$!; sleep 0.3; jobs; wait $p; echo wp=$?; wait $p; echo wp2=$?; echo $p | wc -c")
+
+    def test_wait_forgets_reaped_jobs(self):
+        # The job is reaped before `wait` runs, so `%1` and `wait -n` miss it.
+        self.check("(exit 3) & sleep 0.1; wait %1 2>/dev/null; echo $?; wait %1 2>/dev/null; echo $?")
+        self.check("(exit 3) & sleep 0.1; wait -n; echo $?")
+        self.check("(exit 3) & sleep 0.1; kill %1 2>/dev/null; echo $?; disown %1 2>/dev/null; echo $?")
+        self.check("(exit 3) & p=$!; sleep 0.1; wait; wait $p 2>/dev/null; echo $?")
+        self.check("sleep 0.1 & wait %1; echo $?; wait %1 2>/dev/null; echo $?")
+        self.check("(exit 5) & sleep 0.1; x=$(echo y); wait $!; echo $? $x")
 
 
 class NativeSyntaxTests(unittest.TestCase):
