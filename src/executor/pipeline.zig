@@ -677,6 +677,9 @@ fn waitStages(
     }
 
     if (sh.jobs.indexOf(job)) |index| sh.jobs.removeAt(sh.gpa, index);
+    // Background jobs that finished while the child ran were reaped by
+    // Bash's SIGCHLD handler, which drops them with `-c`.
+    sh.reapForCommandString();
     if (outcome.signal) |signal| reportSignal(sh, signal);
     strict.foregroundDone(outcome.signal, interrupted_before);
     if (!sh.options.pipefail) return outcome.status;

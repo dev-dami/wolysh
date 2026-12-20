@@ -594,10 +594,9 @@ fn finishJob(ctx: Ctx, job: *jobs.Job) u8 {
 
 fn builtinWait(ctx: Ctx) u8 {
     ctx.sh.reapJobs();
-    // With `-c`, a job reaped before `wait` ran is already gone, so `wait %1`
-    // and `wait -n` report 127 for it, as in Bash; `wait $pid` still finds
-    // its remembered status.
-    ctx.sh.reapForCommandString();
+    // A finished job stays until something forks or a `wait` reports it, as
+    // in Bash: `wait -n %1; wait %2` still finds job 2's status. The forks
+    // that drop jobs (`reapForCommandString`) cover `sleep 1; wait %1`.
 
     // `-n` returns the next job to finish; `-p VAR` stores the pid it waited
     // for; `-f` waits for termination, which is what plain `wait` does here.
@@ -1288,8 +1287,8 @@ test "wait with no jobs succeeds and rejects unknown specs" {
 
 test "wait blocks on a named job and reports its status" {
     // A script keeps the job `wait %1` reported until the line ends (where
-    // `reapCoprocs` sweeps it); with `-c` it goes at once, and a job reaped
-    // before `wait` ran is already gone, as in Bash.
+    // `reapCoprocs` sweeps it); with `-c` it goes at once. A job that finished
+    // before `wait` ran is still found (only a fork drops it), as in Bash.
     for ([_]bool{ false, true }) |command_string| {
         for ([_]bool{ false, true }) |pre_reap| {
             var sh = try Shell.initBare(std.testing.allocator);
@@ -1317,7 +1316,7 @@ test "wait blocks on a named job and reports its status" {
             const argv = [_][]const u8{ "wait", "%1" };
             const ctx = Ctx{ .sh = &sh, .argv = &argv, .stderr = -1 };
             if (command_string) {
-                try testing.expectEqual(@as(u8, if (pre_reap) 127 else 7), builtinWait(ctx));
+                try testing.expectEqual(@as(u8, 7), builtinWait(ctx));
                 try testing.expectEqual(@as(usize, 0), sh.jobs.count());
                 continue;
             }

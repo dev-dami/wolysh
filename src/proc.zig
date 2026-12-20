@@ -105,6 +105,8 @@ var entry_ignored: u64 = 0;
 pub fn recordEntryDispositions() void {
     var sig: u32 = 1;
     while (sig <= 64) : (sig += 1) {
+        // KILL and STOP cannot be ignored; std asserts on them in Debug builds.
+        if (sig == 9 or sig == 19) continue;
         var current: linux.Sigaction = undefined;
         if (linux.errno(linux.sigaction(@enumFromInt(sig), null, &current)) != .SUCCESS) continue;
         const handler = current.handler.handler orelse continue;
