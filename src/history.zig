@@ -24,6 +24,7 @@ const std = @import("std");
 const linux = std.os.linux;
 const fs = @import("fs.zig");
 const sys = @import("sys.zig");
+const state = @import("agent/state.zig");
 
 pub const header = "#wsh-history v3";
 const header_v2 = "#wsh-history v2";
@@ -631,13 +632,15 @@ pub const History = struct {
         // never replaces the file under a note appended after it read it.
         var lock_mem: [1024]u8 = undefined;
         var lock_alloc = std.heap.FixedBufferAllocator.init(&lock_mem);
-        const lock = lockFor(lock_alloc.allocator(), self.feedback_path);
+        // The note is optional: wait only briefly for the lock, and never
+        // compact without it.
+        const lock = lockForNb(lock_alloc.allocator(), self.feedback_path);
         defer unlock(lock);
         const fd = openHistory(z, .{ .ACCMODE = .WRONLY, .CREAT = true, .APPEND = true, .CLOEXEC = true }) orelse return;
         defer _ = linux.close(fd);
         _ = sys.writeAll(fd, line);
         const size = linux.lseek(fd, 0, linux.SEEK.END);
-        if (linux.errno(size) == .SUCCESS and size > feedback_compact_bytes) self.compactFeedback();
+        if (linux.errno(size) == .SUCCESS and size > feedback_compact_bytes and lock != null) self.compactFeedback();
     }
 
     /// Folds the sidecar to one line per record. The caller holds the lock.
@@ -1135,15 +1138,35 @@ fn rewriteLines(allocator: std.mem.Allocator, path: []const u8, lines: *const Li
 /// would litter the directory. Null when it cannot be locked; the caller
 /// goes on unlocked, as before.
 fn lockFor(allocator: std.mem.Allocator, path: []const u8) ?i32 {
+    return lockForMode(allocator, path, false);
+}
+
+/// `lockFor` that gives up after a few tries rather than waiting for a
+/// shell that holds the lock (a stopped one would freeze editing).
+fn lockForNb(allocator: std.mem.Allocator, path: []const u8) ?i32 {
+    return lockForMode(allocator, path, true);
+}
+
+fn lockForMode(allocator: std.mem.Allocator, path: []const u8, nonblocking: bool) ?i32 {
     const dir = std.fs.path.dirname(path) orelse ".";
     const z = allocator.dupeZ(u8, dir) catch return null;
     defer allocator.free(z);
     const rc = linux.openat(linux.AT.FDCWD, z.ptr, .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .CLOEXEC = true }, 0);
     if (linux.errno(rc) != .SUCCESS) return null;
     const fd: i32 = @intCast(rc);
-    while (true) switch (linux.errno(linux.flock(fd, std.posix.LOCK.EX))) {
+    var tries: u8 = 0;
+    while (true) switch (linux.errno(linux.flock(fd, if (nonblocking) std.posix.LOCK.EX | std.posix.LOCK.NB else std.posix.LOCK.EX))) {
         .SUCCESS => return fd,
         .INTR => continue,
+        .AGAIN => {
+            tries += 1;
+            if (tries < 3) {
+                _ = linux.nanosleep(&.{ .sec = 0, .nsec = 2 * std.time.ns_per_ms }, null);
+                continue;
+            }
+            _ = linux.close(fd);
+            return null;
+        },
         else => {
             _ = linux.close(fd);
             return null;
@@ -1158,19 +1181,11 @@ fn unlock(lock: ?i32) void {
 /// Replaces the file through a temporary file and `rename`, so readers and a
 /// crash only ever see the old or the new history.
 fn replaceFile(allocator: std.mem.Allocator, path: []const u8, bytes: []const u8) Error!void {
-    const target = try allocator.dupeZ(u8, path);
-    defer allocator.free(target);
-    const temp = try std.fmt.allocPrintSentinel(allocator, "{s}.{d}.tmp", .{ path, sys.getpid() }, 0);
-    defer allocator.free(temp);
-
-    const fd = openHistory(temp, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true, .CLOEXEC = true }) orelse
-        return error.HistoryFileUnwritable;
-    const written = sys.writeAll(fd, bytes) == .ok and linux.errno(linux.fsync(fd)) == .SUCCESS;
-    _ = linux.close(fd);
-    if (!written or linux.errno(linux.rename(temp.ptr, target.ptr)) != .SUCCESS) {
-        _ = fs.removeFile(temp);
-        return error.HistoryFileUnwritable;
-    }
+    // `writeAtomic` names the temporary file randomly and creates it with
+    // O_EXCL | O_NOFOLLOW, so a planted file or symlink is never written through.
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    if (!state.writeAtomic(arena.allocator(), path, bytes)) return error.HistoryFileUnwritable;
 }
 
 test "history add, dedupe and search" {
@@ -1780,6 +1795,91 @@ test "the feedback sidecar stays bounded however many notes are made" {
     try again.loadFeedback(a, path);
     try std.testing.expectEqual(@as(usize, 1), again.feedback_len);
     try std.testing.expectEqual(@as(i32, 1), again.feedback[0].net);
+}
+
+fn testMillis() u64 {
+    var ts: linux.timespec = undefined;
+    _ = linux.clock_gettime(.MONOTONIC, &ts);
+    return @as(u64, @intCast(ts.sec)) * 1000 + @as(u64, @intCast(ts.nsec)) / std.time.ns_per_ms;
+}
+
+/// A sidecar just past `feedback_compact_bytes`, so the next note compacts it.
+fn bigSidecar(path: []const u8) !void {
+    var buf: [feedback_compact_bytes + 512]u8 = undefined;
+    var len: usize = 0;
+    var i: u32 = 0;
+    while (len < feedback_compact_bytes + 64) : (i += 1) {
+        const line = try std.fmt.bufPrint(buf[len..], "+{d}\t1\t{x}\t{x}\n", .{ 1000 + i, i % 7, i % 5 });
+        len += line.len;
+    }
+    var z_buf: [256]u8 = undefined;
+    try std.testing.expect(fs.writeFile(try std.fmt.bufPrintZ(&z_buf, "{s}", .{path}), buf[0..len]));
+}
+
+test "a note made while another shell holds the lock neither waits nor compacts" {
+    const a = std.testing.allocator;
+    var t = TestDir{};
+    try t.init("feedbacklocked");
+    defer t.deinit(&.{"history.feedback"});
+    const path = try a.dupe(u8, try t.file("history.feedback"));
+    defer a.free(path);
+    try bigSidecar(path);
+
+    var h = History{};
+    defer h.deinit(a);
+    h.feedback_path = path;
+    _ = try h.recordEntered(a, "make test", .{}, "/w");
+    _ = try h.recordEntered(a, "make tidy", .{}, "/w");
+    const tidy = h.suggest("make t", "/w", .context).?;
+
+    // Another shell (a stopped one, say) holds the directory lock.
+    const held = lockFor(a, path).?;
+    const before = testMillis();
+    h.noteAccepted(tidy);
+    try std.testing.expect(testMillis() - before < 1000);
+    // Without the lock the file is not replaced: still past the threshold.
+    const unlocked = (try readFile(a, path)).?;
+    defer a.free(unlocked);
+    try std.testing.expect(unlocked.len > feedback_compact_bytes);
+    unlock(held);
+
+    // With the lock free again, the next note compacts as before.
+    h.noteAccepted(tidy);
+    const compacted = (try readFile(a, path)).?;
+    defer a.free(compacted);
+    try std.testing.expect(compacted.len < feedback_compact_bytes);
+}
+
+test "compaction does not write through a file planted at a temporary name" {
+    const a = std.testing.allocator;
+    var t = TestDir{};
+    try t.init("feedbackplant");
+    var pid_name: [64]u8 = undefined;
+    const planted = try std.fmt.bufPrint(&pid_name, "history.feedback.{d}.tmp", .{sys.getpid()});
+    defer t.deinit(&.{ "history.feedback", planted, "victim" });
+    const path = try a.dupe(u8, try t.file("history.feedback"));
+    defer a.free(path);
+    const victim = try a.dupeZ(u8, try t.file("victim"));
+    defer a.free(victim);
+    try std.testing.expect(fs.writeFile(victim, "keep me\n"));
+    const link = try a.dupeZ(u8, try t.file(planted));
+    defer a.free(link);
+    _ = linux.symlinkat("victim", linux.AT.FDCWD, link.ptr);
+    try bigSidecar(path);
+
+    var h = History{};
+    defer h.deinit(a);
+    h.feedback_path = path;
+    _ = try h.recordEntered(a, "make test", .{}, "/w");
+    _ = try h.recordEntered(a, "make tidy", .{}, "/w");
+    h.noteAccepted(h.suggest("make t", "/w", .context).?);
+
+    const kept = (try readFile(a, victim)).?;
+    defer a.free(kept);
+    try std.testing.expectEqualStrings("keep me\n", kept);
+    const compacted = (try readFile(a, path)).?;
+    defer a.free(compacted);
+    try std.testing.expect(compacted.len < feedback_compact_bytes);
 }
 
 test "compaction keeps notes another shell appended" {
