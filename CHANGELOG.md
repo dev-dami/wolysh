@@ -17,6 +17,10 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
   `color_path` take colour names, `bold`, `dim`, `underline` or `#rrggbb`.
 - Alt-Right (also `ESC ESC [ C`) accepts one word of the suggestion at the
   end of the line, and Alt-Left moves a word left.
+- `wsh config` lists every interactive setting with its value, default and
+  meaning, and `get`, `set`, `unset`, `path` and `edit` change the config
+  file without opening it. `set` checks the value's type and rewrites the
+  file atomically; a mistyped name suggests the closest setting.
 
 ## [0.7.0] - 2026-12-01
 

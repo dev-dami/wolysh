@@ -42,6 +42,8 @@ test {
     _ = @import("quote.zig");
     _ = @import("strict.zig");
     _ = @import("update.zig");
+    _ = @import("settings.zig");
+    _ = @import("config_cmd.zig");
     _ = @import("node.zig");
     _ = @import("builtins/shopt.zig");
     _ = @import("executor/redirect.zig");

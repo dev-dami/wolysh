@@ -20,6 +20,7 @@ const command_cache = @import("command_cache.zig");
 const special_vars = @import("special_vars.zig");
 const arrays = @import("arrays.zig");
 const strict = @import("strict.zig");
+const settings = @import("settings.zig");
 
 /// Runs `$(...)` and returns its stdout. Installed by `exec.zig`, which breaks
 /// the otherwise circular dependency between expansion and execution.
@@ -1432,44 +1433,56 @@ pub const Shell = struct {
     /// configuration file runs and after every interactive command, so
     /// `let autosuggest = false` takes effect immediately.
     pub fn applyConfig(self: *Shell) void {
-        if (self.getVar("prompt")) |v| {
-            if (std.meta.activeTag(v) == .string) self.config.prompt = v.string;
+        // A colour variable that is unset (or `unset` later) falls back to the
+        // built-in colour, so every slot is cleared before the loop sets the
+        // ones that still have a value.
+        inline for (@typeInfo(@TypeOf(self.config.theme)).@"struct".fields) |f| {
+            @field(self.config.theme, f.name).len = 0;
         }
-        if (self.getVar("git_prompt")) |v| self.config.git_prompt = v.truthy();
-        if (self.getVar("autosuggest")) |v| self.config.autosuggest = v.truthy();
-        if (self.getVar("suggest")) |v| {
-            const recent = std.meta.activeTag(v) == .string and std.mem.eql(u8, v.string, "recent");
-            self.config.suggest = if (recent) .recent else .context;
+        inline for (settings.all) |s| {
+            if (self.getVar(s.name())) |v| self.applySetting(s.id, v);
         }
-        if (self.getVar("highlight")) |v| self.config.highlight = v.truthy();
-        inline for (.{
-            .{ "color_command", "command" },
-            .{ "color_error", "error" },
-            .{ "color_param", "param" },
-            .{ "color_quote", "quote" },
-            .{ "color_operator", "operator" },
-            .{ "color_comment", "comment" },
-            .{ "color_suggestion", "suggestion" },
-            .{ "color_path", "path" },
-        }) |pair| {
-            const slot = &@field(self.config.theme, pair[1]);
-            slot.len = 0;
-            if (self.getVar(pair[0])) |v| {
-                if (std.meta.activeTag(v) == .string) slot.set(v.string);
-            }
-        }
-        if (self.getVar("completion")) |v| self.config.completion = v.truthy();
-        if (self.getVar("autocomplete")) |v| self.config.autocomplete = v.truthy();
-        if (self.getVar("node_bin")) |v| self.config.node_bin = v.truthy();
-        if (self.getVar("node_switch")) |v| self.config.node_switch = v.truthy();
-        if (self.getVar("history_limit")) |v| {
-            if (v.asInt()) |n| {
-                if (n > 0) {
-                    self.config.history_limit = @intCast(n);
-                    self.hist.limit = @intCast(n);
+    }
+
+    /// One arm per setting in `settings.zig`; the switch is exhaustive, so a
+    /// new setting cannot be added without its reader.
+    fn applySetting(self: *Shell, id: settings.Id, v: value.Value) void {
+        switch (id) {
+            .prompt => {
+                if (std.meta.activeTag(v) == .string) self.config.prompt = v.string;
+            },
+            .git_prompt => self.config.git_prompt = v.truthy(),
+            .autosuggest => self.config.autosuggest = v.truthy(),
+            .suggest => {
+                const recent = std.meta.activeTag(v) == .string and std.mem.eql(u8, v.string, "recent");
+                self.config.suggest = if (recent) .recent else .context;
+            },
+            .highlight => self.config.highlight = v.truthy(),
+            .completion => self.config.completion = v.truthy(),
+            .autocomplete => self.config.autocomplete = v.truthy(),
+            .node_bin => self.config.node_bin = v.truthy(),
+            .node_switch => self.config.node_switch = v.truthy(),
+            .history_limit => {
+                if (v.asInt()) |n| {
+                    if (n > 0) {
+                        self.config.history_limit = @intCast(n);
+                        self.hist.limit = @intCast(n);
+                    }
                 }
-            }
+            },
+            .color_command => setColor(&self.config.theme.command, v),
+            .color_error => setColor(&self.config.theme.@"error", v),
+            .color_param => setColor(&self.config.theme.param, v),
+            .color_quote => setColor(&self.config.theme.quote, v),
+            .color_operator => setColor(&self.config.theme.operator, v),
+            .color_comment => setColor(&self.config.theme.comment, v),
+            .color_suggestion => setColor(&self.config.theme.suggestion, v),
+            .color_path => setColor(&self.config.theme.path, v),
         }
+    }
+
+    fn setColor(slot: anytype, v: value.Value) void {
+        if (std.meta.activeTag(v) == .string) slot.set(v.string);
     }
 
     /// Reaps finished and stopped background jobs without blocking.

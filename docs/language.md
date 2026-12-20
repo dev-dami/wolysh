@@ -378,6 +378,31 @@ Configuration is loaded from `$XDG_CONFIG_HOME/wsh/config` or
 `~/.config/wsh/config`; history is stored under `$XDG_DATA_HOME/wsh/history`.
 See [`examples/config`](../examples/config) for a working example.
 
+`wsh config` finds and changes the interactive settings without reading this
+page. It does not start a shell:
+
+```sh
+wsh config                    # every setting: value, default, description
+wsh config get suggest        # the effective value
+wsh config set suggest recent # validate, then write `let suggest = "recent"`
+wsh config unset suggest      # remove the line; the default applies again
+wsh config path               # where the file is
+wsh config edit               # open it in $VISUAL or $EDITOR (vi otherwise)
+```
+
+`set` checks the value against the setting (booleans are `true` or `false`,
+`suggest` is `context` or `recent`, `history_limit` a positive number),
+replaces an existing top-level `let NAME = ...` line in place, or else adds
+the line under a `# set by wsh config` comment. It creates the file and
+directory when missing and writes through a temporary file and `rename`, so
+the file is never half written. A mistyped name suggests the closest one and
+exits with status 2, as does an invalid value.
+
+Values are read from top-level `let NAME = value` lines only; the file is not
+run. A value set inside an `if`, a function or a sourced file, or one computed
+from another variable, may differ from what is shown, and `list` marks such a
+line with `*`. A script file named `config` must be run as `wsh ./config`.
+
 ## Coprocesses and key bindings
 
 `coproc [NAME] command` runs the command in the background with a pipe to its
