@@ -50,6 +50,11 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
   like fish's `fish_add_path`. `path add` skips directories already on PATH
   and, without `--session`, keeps them in the universal variable
   `wsh_user_paths`, which every interactive shell puts on PATH at startup.
+- `benchmarks/ux_bench.py` measures the latency a person feels rather than
+  script speed: keystroke echo, the inline suggestion, and cold and warm Tab
+  completion in a directory of 2,000 files, as median, p95 and max against
+  targets, with a JSON report and `--compare fish,zsh,bash`.
+  `tests/ux_bench_smoke_test.py` checks that it reports every metric.
 
 ## [0.7.0] - 2026-12-01
 
