@@ -24,28 +24,31 @@ def normalize(stderr):
     return re.sub(rb"(?m)^(bash|wsh): ", b"sh: ", stderr)
 
 
-def run(shell, script, workdir):
+def run(shell, script, workdir, piped=False):
+    """Runs `script` as a file, or with `piped` as a script read from standard input."""
     path = pathlib.Path(workdir) / "case.sh"
     path.write_text(script + "\n")
     command = [BASH] if shell == "bash" else [str(SHELL), "--no-config"]
+    stdin = {"input": (script + "\n").encode()} if piped else {"stdin": subprocess.DEVNULL}
     done = subprocess.run(
-        [*command, str(path)],
+        [*command] if piped else [*command, str(path)],
         cwd=workdir,
         env=ENV,
         capture_output=True,
-        stdin=subprocess.DEVNULL,
         timeout=20,
         check=False,
+        **stdin,
     )
     return done.returncode, done.stdout, normalize(done.stderr).replace(str(path).encode(), b"SCRIPT")
 
 
-# (name, script, compare standard error too)
+# (name, script, compare standard error too, read the script from standard input,
+#  attempts)
 CASES = []
 
 
-def case(name, script, stderr=True):
-    CASES.append((name, script, stderr))
+def case(name, script, stderr=True, piped=False, attempts=1):
+    CASES.append((name, script, stderr, piped, attempts))
 
 
 # --- namerefs ---------------------------------------------------------------
@@ -156,6 +159,59 @@ case(
     "coproc_variables_go_when_it_exits",
     'coproc FOO { echo hi; }; read -u ${FOO[0]} l; echo "$l"; wait $FOO_PID; echo "[${FOO[0]-gone}] [${FOO_PID-gone}]"',
 )
+# The coprocess exits during `read -t` on an idle FIFO (no fork, no loop), so
+# these pin down where Bash reaps it: not between the commands of one `;`
+# list, but at a new line, after a `for` body or a `while` test, or after a
+# foreground child.
+# Bash 5.2 itself now and then reaps such a coprocess early (about 1 run in
+# 60 here), so these timing cases get a few attempts to agree.
+
+
+def timed_case(name, script, **options):
+    case(name, script, attempts=3, **options)
+
+
+COPROC_EXITED = 'rm -f f; mkfifo f; exec 3<>f; coproc FOO { echo hi; }; read -t 0.3 -u 3 x;'
+timed_case(
+    "coproc_variables_stay_until_a_reap_point",
+    COPROC_EXITED + ' read -u ${FOO[0]} l; echo "$l [${FOO_PID:+set}]"; wait $FOO_PID; echo "[${FOO_PID-gone}]"',
+)
+timed_case("coproc_variables_go_at_a_new_line", COPROC_EXITED + '\necho "[${FOO_PID-gone}]"')
+# Only the second pass prints: Bash itself sometimes reaps before the first.
+timed_case(
+    "coproc_variables_go_after_a_for_body",
+    COPROC_EXITED + ' for i in 1 2; do if [ $i = 2 ]; then echo "[${FOO_PID-gone}]"; fi; done',
+)
+timed_case(
+    "coproc_variables_go_after_a_while_test",
+    COPROC_EXITED + ' i=0; while echo "c[${FOO_PID:+set}]"; ((i++ < 1)); do echo "[${FOO_PID:+set}]"; done',
+)
+timed_case("coproc_variables_go_after_a_foreground_child", COPROC_EXITED + ' /bin/true; echo "[${FOO_PID-gone}]"')
+# Bash reaps before each top-level command of a parsed text, whatever runs it
+# (a piped script, `.`, `eval`), but never between the lines of a function
+# body, brace group or `if` body.
+COPROC_DELAY = 'rm -f f; mkfifo f; exec 3<>f\ncoproc FOO { :; }\nread -t 0.3 -u 3 x\n'
+timed_case("coproc_variables_go_at_a_new_line_of_a_piped_script", COPROC_DELAY + 'echo "[${FOO_PID-gone}]"', piped=True)
+timed_case(
+    "coproc_variables_go_at_a_new_line_of_a_sourced_file",
+    "printf '%s' '" + COPROC_DELAY + "echo \"[${FOO_PID-gone}]\"' > s.sh\nf() { . ./s.sh; }\nf",
+)
+timed_case(
+    "coproc_variables_go_before_an_eval",
+    'rm -f f; mkfifo f; exec 3<>f; coproc FOO { :; }; read -t 0.3 -u 3 x; eval \'echo "[${FOO_PID-gone}]"\'',
+)
+timed_case(
+    "coproc_variables_stay_in_a_function_body",
+    'rm -f f; mkfifo f; exec 3<>f\nf() {\n coproc FOO { :; }\n read -t 0.3 -u 3 x\n echo "[${FOO_PID:+set}]"\n}\nf',
+)
+timed_case(
+    "coproc_variables_stay_in_a_brace_group",
+    'rm -f f; mkfifo f; exec 3<>f\n{\n coproc FOO { :; }\n read -t 0.3 -u 3 x\n echo "[${FOO_PID:+set}]"\n}',
+)
+timed_case(
+    "coproc_variables_stay_in_an_if_body",
+    'rm -f f; mkfifo f; exec 3<>f\nif true; then\n coproc FOO { :; }\n read -t 0.3 -u 3 x\n echo "[${FOO_PID:+set}]"\nfi',
+)
 
 # --- more Bash variables -------------------------------------------------------
 case("bash_command", 'f() { echo "BC=[$BASH_COMMAND]"; }; f; trap \'echo "err: $BASH_COMMAND"\' ERR; false')
@@ -195,11 +251,14 @@ class ScriptTests(unittest.TestCase):
     pass
 
 
-def make(name, script, stderr):
+def make(name, script, stderr, piped, attempts):
     def test(self):
-        with tempfile.TemporaryDirectory() as workdir:
-            expected = run("bash", script, workdir)
-            actual = run("wsh", script, workdir)
+        for _ in range(attempts):
+            with tempfile.TemporaryDirectory() as workdir:
+                expected = run("bash", script, workdir, piped)
+                actual = run("wsh", script, workdir, piped)
+            if actual == expected:
+                break
         self.assertEqual(actual[:2], expected[:2], f"status/stdout differ for:\n{script}")
         if stderr:
             self.assertEqual(actual[2], expected[2], f"stderr differs for:\n{script}")
@@ -216,8 +275,8 @@ class NativeSyntaxTests(unittest.TestCase):
         self.assertEqual((status, out), (0, b"4 8\n"))
 
 
-for _name, _script, _stderr in CASES:
-    setattr(ScriptTests, f"test_{_name}", make(_name, _script, _stderr))
+for _name, _script, _stderr, _piped, _attempts in CASES:
+    setattr(ScriptTests, f"test_{_name}", make(_name, _script, _stderr, _piped, _attempts))
 
 if __name__ == "__main__":
     unittest.main()
