@@ -140,7 +140,13 @@ case("echo_hex_escapes_and_double_dash", 'echo -e "\\x41\\x4a|\\101|\\0101|\\xZ"
 case("prompt_transform", 'x="a b"; echo ${x@P}; p="\\u \\$((1+1))"; USER=me; echo "${p@P}"; shopt -u promptvars; echo "${p@P}"')
 case(
     "wait_p_and_remembered_status",
-    'sleep 0.3 & a=$!; (sleep 0.05; exit 4) & b=$!; wait -n -p who; echo "rc=$? $(( who == b ))"; '
+    # The first job is held open by a release file, so `wait -n` can only
+    # report the second job no matter how the machine schedules the two.
+    'rm -f job-release; '
+    "/bin/sh -c 'while [ ! -e job-release ]; do sleep 0.01; done' & a=$!; "
+    '( exit 4 ) & b=$!; '
+    'wait -n -p who; echo "rc=$? $(( who == b ))"; '
+    ': > job-release; '
     'wait -f $a; echo $?; wait -p w2 $a; echo "rc=$? $(( w2 == a ))"; wait $b; echo "b=$?"; '
     'wait -n -p none; echo "rc=$? [${none-unset}]"',
 )

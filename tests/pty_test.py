@@ -80,6 +80,26 @@ class Session:
                 return
             self.buf += chunk
 
+    def wait_for_job_terminal(self, timeout=TIMEOUT):
+        """Waits until a job rather than the shell owns the terminal, so a
+        control key sent next reaches that job instead of the editor."""
+        shell_pgrp = os.getpgid(self.pid)
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            try:
+                if os.tcgetpgrp(self.fd) != shell_pgrp:
+                    return True
+            except OSError:
+                return False
+            self.drain(0.05)
+        return False
+
+    def wait_for_foreground_job(self, marker, count=1, timeout=TIMEOUT):
+        """Waits until a job owns the terminal and its programs have printed
+        `marker`, so a control key sent next reaches them: a Ctrl-Z delivered
+        between the handover and the child's exec is ignored."""
+        return self.read_until_count(marker, count, timeout) and self.wait_for_job_terminal(timeout)
+
     def close(self):
         try:
             os.kill(self.pid, signal.SIGKILL)
@@ -317,9 +337,9 @@ def main():
     # 8. multi-line continuation with an unclosed brace
     s.clear()
     s.send("if true {\r")
-    s.drain()
+    continuation = s.read_until(b"\xe2\x80\xa6")
     plain = strip_ansi(s.buf)
-    check("continuation prompt appears", b"\xe2\x80\xa6" in plain, repr(plain[-200:]))
+    check("continuation prompt appears", continuation and b"\xe2\x80\xa6" in plain, repr(plain[-200:]))
     s.send("echo inside-block\r")
     s.drain(0.2)
     s.send("}\r")
@@ -367,11 +387,12 @@ def main():
     # 8c. a subshell keeps terminal input in the foreground and returns control.
     s.clear()
     s.send("(cat -; echo SUBSHELL_DONE)\r")
+    switched = s.wait_for_job_terminal()
     s.drain(0.3)
     initial = strip_ansi(s.buf)
     initial_lines = [line.strip() for line in initial.replace(b"\r", b"").split(b"\n")]
     still_running = b"SUBSHELL_DONE" not in initial_lines
-    check("subshell waits for terminal input", still_running, repr(initial[-200:]))
+    check("subshell waits for terminal input", switched and still_running, repr(initial[-200:]))
     s.send("subshell-terminal-input\r")
     echoed = s.read_until_count(b"subshell-terminal-input", 2)
     check("subshell cat reads and echoes terminal input", echoed, repr(strip_ansi(s.buf[-300:])))
@@ -396,10 +417,10 @@ def main():
 
     # 10. Ctrl-Z suspends the foreground job, then bg/fg move it around
     s.clear()
-    s.send("sleep 30\r")
-    s.drain(0.4)
+    s.send("/bin/sh -c 'echo armed-$((40 + 2)); exec sleep 30'\r")
+    started = s.wait_for_foreground_job(b"armed-42")
     s.send(b"\x1a")  # Ctrl-Z
-    check("ctrl-z stops the foreground job", s.read_until(b"Stopped"))
+    check("ctrl-z stops the foreground job", started and s.read_until(b"Stopped"))
 
     s.clear()
     s.send("bg\r")
@@ -413,14 +434,19 @@ def main():
     s.drain(0.4)
     s.clear()
     s.send(b"\x03")  # Ctrl-C kills the foreground job
-    check("fg returns the job to the foreground", s.read_until(b"\xe2\x9d\xaf", timeout=4))
+    check("fg returns the job to the foreground",
+          s.read_until(b"\xe2\x9d\xaf", timeout=TIMEOUT))
 
     s.clear()
-    s.send("parallel -j 2 '/bin/sleep 30' '/bin/sleep 30'\r")
-    s.drain(0.4)
+    s.send(
+        "parallel -j 2 '/bin/echo scheduled-$((40 + 2)); /bin/sleep 30' "
+        "'/bin/echo scheduled-$((40 + 2)); /bin/sleep 30'\r"
+    )
+    started = s.wait_for_foreground_job(b"scheduled-42", count=2)
     s.clear()
     s.send(b"\x1a")
-    check("Ctrl-Z stops the parallel job", s.read_until(b"\xe2\x9d\xaf", timeout=4))
+    check("Ctrl-Z stops the parallel job",
+          started and s.read_until(b"\xe2\x9d\xaf", timeout=TIMEOUT))
     s.clear()
     s.send("jobs\r")
     check("jobs lists the stopped parallel scheduler", s.read_until(b"Stopped  parallel"))
@@ -429,7 +455,8 @@ def main():
     s.drain(0.4)
     s.clear()
     s.send(b"\x03")
-    check("Ctrl-C cancels parallel workers and restores the prompt", s.read_until(b"\xe2\x9d\xaf", timeout=4))
+    check("Ctrl-C cancels parallel workers and restores the prompt",
+          s.read_until(b"\xe2\x9d\xaf", timeout=TIMEOUT))
 
     # 11. rendering geometry: a wrapped line must keep the cursor inside the
     # terminal, and the prompt must land on the line right after the output.
