@@ -133,13 +133,18 @@ fn configDir(arena: Allocator, envp: Envp) Allocator.Error!?[]const u8 {
 }
 
 /// The whole of `path` (empty when missing), or null after saying why it
-/// cannot be read in full.
+/// cannot be read in full. A FIFO, device or directory is refused without
+/// being opened for a blocking read.
 fn readWhole(arena: Allocator, path: []const u8) Allocator.Error!?[]const u8 {
     const z = try arena.dupeZ(u8, path);
-    return fs.readFileChecked(arena, z, settings.max_config_bytes) catch |err| switch (err) {
+    return fs.readRegularChecked(arena, z, settings.max_config_bytes) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.Unreadable => {
             _ = fail(try std.fmt.allocPrint(arena, "cannot read {s} in full", .{path}));
+            return null;
+        },
+        error.NotRegular => {
+            _ = fail(try std.fmt.allocPrint(arena, "{s} is not a regular file", .{path}));
             return null;
         },
         error.TooLarge => {
@@ -148,6 +153,53 @@ fn readWhole(arena: Allocator, path: []const u8) Allocator.Error!?[]const u8 {
         },
     };
 }
+
+/// Holds an exclusive `flock` on `settings.wsh.lock` beside the file for a
+/// whole read-modify-write, so two shells changing different settings cannot
+/// drop each other's change. Like universal.lock it polls without blocking, so
+/// a stuck holder cannot hang `wsh config`; after the retries it fails and the
+/// caller writes nothing.
+const Lock = struct {
+    fd: i32,
+
+    const tries = 2000;
+    const nap_ns = 1_000_000;
+
+    fn acquire(arena: Allocator, settings_path: []const u8) Allocator.Error!?Lock {
+        const lock_path = try std.fmt.allocPrintSentinel(arena, "{s}.lock", .{settings_path}, 0);
+        history.makeParents(arena, lock_path) catch {
+            _ = fail("cannot create the configuration directory");
+            return null;
+        };
+        const rc = linux.openat(linux.AT.FDCWD, lock_path.ptr, .{ .ACCMODE = .RDWR, .CREAT = true, .CLOEXEC = true }, 0o600);
+        const open_err = linux.errno(rc);
+        if (open_err != .SUCCESS) {
+            _ = fail(try std.fmt.allocPrint(arena, "cannot open the lock file {s} ({s})", .{ lock_path, @tagName(open_err) }));
+            return null;
+        }
+        const fd: i32 = @intCast(rc);
+        var n: u32 = 0;
+        while (n < tries) : (n += 1) {
+            const err = linux.errno(linux.flock(fd, std.posix.LOCK.EX | std.posix.LOCK.NB));
+            if (err == .SUCCESS) return .{ .fd = fd };
+            if (err != .AGAIN) {
+                sys.closeFd(fd);
+                _ = fail(try std.fmt.allocPrint(arena, "cannot lock {s} ({s}); nothing was changed", .{ lock_path, @tagName(err) }));
+                return null;
+            }
+            const nap = linux.timespec{ .sec = 0, .nsec = nap_ns };
+            _ = linux.nanosleep(&nap, null);
+        }
+        sys.closeFd(fd);
+        _ = fail(try std.fmt.allocPrint(arena, "{s} is held by another wsh; try again (nothing was changed)", .{lock_path}));
+        return null;
+    }
+
+    fn release(self: Lock) void {
+        _ = linux.flock(self.fd, std.posix.LOCK.UN);
+        sys.closeFd(self.fd);
+    }
+};
 
 /// What settings.wsh holds: the values `wsh config` knows and the well-formed
 /// lines for names it does not, which a rewrite carries through.
@@ -226,7 +278,8 @@ fn list(arena: Allocator, paths: Paths) Allocator.Error!u8 {
 /// where it comes from on stderr.
 fn get(arena: Allocator, paths: Paths, setting: settings.Setting) Allocator.Error!u8 {
     const own = (try readSettings(arena, paths.settings)) orelse return 1;
-    const hits = try scanUserConfig(arena, paths.config);
+    // settings.wsh wins, so the user's config need not even be opened.
+    const hits: settings.Hits = if (own.values[@intFromEnum(setting.id)] != null) @splat(null) else try scanUserConfig(arena, paths.config);
     const e = try effective(arena, setting, own.values, hits);
     const source = switch (e.source) {
         .wsh_config => "(set by wsh config)",
@@ -244,6 +297,8 @@ fn get(arena: Allocator, paths: Paths, setting: settings.Setting) Allocator.Erro
 }
 
 fn setValue(arena: Allocator, paths: Paths, setting: settings.Setting, value: []const u8) Allocator.Error!u8 {
+    const lock = (try Lock.acquire(arena, paths.settings)) orelse return 1;
+    defer lock.release();
     var own = (try readSettings(arena, paths.settings)) orelse return 1;
     own.values[@intFromEnum(setting.id)] = value;
     if (!try writeSettings(arena, paths.settings, own)) return 1;
@@ -252,6 +307,8 @@ fn setValue(arena: Allocator, paths: Paths, setting: settings.Setting, value: []
 }
 
 fn unsetValue(arena: Allocator, paths: Paths, setting: settings.Setting) Allocator.Error!u8 {
+    const lock = (try Lock.acquire(arena, paths.settings)) orelse return 1;
+    defer lock.release();
     var own = (try readSettings(arena, paths.settings)) orelse return 1;
     const i = @intFromEnum(setting.id);
     if (own.values[i] == null) {

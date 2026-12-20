@@ -407,8 +407,7 @@ fn loadInteractiveConfig(sh: *Shell, gpa: std.mem.Allocator, no_config: bool) vo
     if (!no_config) {
         // Before the configuration, so that it can override them.
         universal.sync(sh);
-        loadConfig(sh);
-        loadSettings(sh);
+        loadUserSettings(sh);
     }
 }
 
@@ -466,8 +465,7 @@ fn runRepl(sh: *Shell, gpa: std.mem.Allocator, no_config: bool) u8 {
     if (!no_config) {
         // Before the configuration, so that it can override them.
         universal.sync(sh);
-        loadConfig(sh);
-        loadSettings(sh);
+        loadUserSettings(sh);
     }
     loadHistory(sh);
 
@@ -666,9 +664,10 @@ fn loadConfig(sh: *Shell) void {
     defer sh.gpa.free(z);
     // A config that is over the limit or cannot be read in full is skipped:
     // running a truncated prefix could leave half a setting in force.
-    const data = fs.readFileChecked(sh.gpa, z, settings.max_config_bytes) catch |err| {
+    const data = fs.readRegularChecked(sh.gpa, z, settings.max_config_bytes) catch |err| {
         switch (err) {
             error.OutOfMemory => {},
+            error.NotRegular => sys.writeStr(2, "wsh: config: the file is not a regular file; not running it\n"),
             error.TooLarge => sys.writeStr(2, "wsh: config: file is too large (over 16 MiB); not running it\n"),
             error.Unreadable => sys.writeStr(2, "wsh: config: cannot read the file in full; not running it\n"),
         }
@@ -680,25 +679,35 @@ fn loadConfig(sh: *Shell) void {
     sh.applyConfig();
 }
 
+/// The config, then `settings.wsh`. The settings path is fixed from the
+/// environment first, so a config that changes XDG_CONFIG_HOME or HOME cannot
+/// redirect it: `wsh config` resolves the path the same way.
+fn loadUserSettings(sh: *Shell) void {
+    const path = settingsPath(sh);
+    defer if (path) |p| sh.gpa.free(p);
+    loadConfig(sh);
+    if (path) |p| loadSettings(sh, p);
+}
+
+fn settingsPath(sh: *Shell) ?[:0]u8 {
+    if (sh.getEnv("XDG_CONFIG_HOME")) |d| return std.fmt.allocPrintSentinel(sh.gpa, "{s}/wsh/" ++ settings.settings_file, .{d}, 0) catch null;
+    if (sh.getEnv("HOME")) |h| return std.fmt.allocPrintSentinel(sh.gpa, "{s}/.config/wsh/" ++ settings.settings_file, .{h}, 0) catch null;
+    return null;
+}
+
 /// Applies `settings.wsh`, which `wsh config set` writes, after the config so
 /// its values win. The file is parsed, never run: only `let NAME = '...'`
 /// lines for known settings are accepted, and anything else skips the whole
-/// file with a warning, as does a file that cannot be read in full.
-fn loadSettings(sh: *Shell) void {
-    const home = sh.getEnv("HOME");
-    const dir = sh.getEnv("XDG_CONFIG_HOME");
+/// file with a warning, as does a file that cannot be read in full or is not
+/// a regular file.
+fn loadSettings(sh: *Shell, path: [:0]const u8) void {
     var arena_state = std.heap.ArenaAllocator.init(sh.gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const path = if (dir) |d|
-        std.fmt.allocPrintSentinel(arena, "{s}/wsh/" ++ settings.settings_file, .{d}, 0) catch return
-    else if (home) |h|
-        std.fmt.allocPrintSentinel(arena, "{s}/.config/wsh/" ++ settings.settings_file, .{h}, 0) catch return
-    else
-        return;
-    const data = fs.readFileChecked(arena, path, settings.max_config_bytes) catch |err| {
+    const data = fs.readRegularChecked(arena, path, settings.max_config_bytes) catch |err| {
         switch (err) {
             error.OutOfMemory => {},
+            error.NotRegular => sys.writeStr(2, "wsh: config: settings.wsh is not a regular file; not loading it\n"),
             error.TooLarge => sys.writeStr(2, "wsh: config: settings.wsh is too large (over 16 MiB); not loading it\n"),
             error.Unreadable => sys.writeStr(2, "wsh: config: cannot read settings.wsh in full; not loading it\n"),
         }

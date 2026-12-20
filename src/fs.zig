@@ -248,6 +248,39 @@ pub fn readFileChecked(allocator: std.mem.Allocator, path: [:0]const u8, max: us
     return out.toOwnedSlice(allocator);
 }
 
+pub const RegularError = error{ OutOfMemory, Unreadable, TooLarge, NotRegular };
+
+/// Like `readFileChecked`, but safe for a path the user controls: it opens
+/// with `O_NONBLOCK` so a FIFO cannot stall the open, and refuses anything
+/// that is not a regular file (`NotRegular`) before reading. A missing file is
+/// an empty one; a read error, or a file over `max`, is an error, so a caller
+/// never works from a partial read.
+pub fn readRegularChecked(allocator: std.mem.Allocator, path: [:0]const u8, max: usize) RegularError![]u8 {
+    const rc = linux.openat(linux.AT.FDCWD, path.ptr, .{ .ACCMODE = .RDONLY, .CLOEXEC = true, .NONBLOCK = true }, 0);
+    switch (linux.errno(rc)) {
+        .SUCCESS => {},
+        .NOENT => return allocator.alloc(u8, 0),
+        else => return error.Unreadable,
+    }
+    const fd: sys.fd_t = @intCast(rc);
+    defer _ = linux.close(fd);
+
+    var st: linux.Statx = undefined;
+    if (linux.errno(linux.statx(fd, "", linux.AT.EMPTY_PATH, .{ .TYPE = true, .MODE = true }, &st)) != .SUCCESS) return error.Unreadable;
+    if (kindFromMode(st.mode) != .file) return error.NotRegular;
+
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    var buf: [8192]u8 = undefined;
+    while (true) {
+        const n = sys.readSome(fd, &buf) orelse return error.Unreadable;
+        if (n == 0) break;
+        if (out.items.len + n > max) return error.TooLarge;
+        try out.appendSlice(allocator, buf[0..n]);
+    }
+    return out.toOwnedSlice(allocator);
+}
+
 pub fn writeFile(path: [:0]const u8, bytes: []const u8) bool {
     const fd = sys.openWrite(path.ptr, false) orelse return false;
     defer _ = linux.close(fd);
