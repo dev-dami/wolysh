@@ -15,14 +15,19 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
   4, replacing the fixed 8) when a few candidates are plausible, and nothing
   until Tab when there are many or the word is one character. `"always"`
   lists whenever there are candidates, `"tab"` only on Tab; `true` and
-  `false` map to those two.
+  `false` map to those two. Low confidence shows no inline extension, and one
+  edit ranks history and builds candidates once for both the suggestion and
+  the list.
 - Line editor: redo (`redo`, Alt-/ and Ctrl-Shift-Z; Ctrl-R in vi normal mode),
   recalling a line `Ctrl-C` cancelled (`recall-cancelled`, Alt-R, or Up on an
   empty line) and a dim glob preview (`→ 12 files`) after an argument with
-  `*`, `?` or `[...]`. Enter on an incomplete command already continued on the
+  `*`, `?` or `[...]`. The preview is bounded in the entries it reads and the
+  directories it opens, skips network file systems at every level, and shows
+  `→ many` when the walk is cut off. Enter on an incomplete command already continued on the
   next line; that is now covered by a terminal test.
 - Fish-style highlighting feedback: an argument that names an existing file
-  or directory is underlined (at most 16 checks per render), and an
+  or directory is underlined (at most 16 checks per frame, shared by all
+  lines of a multi-line command), and an
   unterminated quote or an unmatched `)` or `}` shows in the error colour.
 - Themable editor colours: `color_command`, `color_error`, `color_param`,
   `color_quote`, `color_operator`, `color_comment`, `color_suggestion` and
@@ -32,9 +37,14 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 - `wsh config` lists every interactive setting with its value, default and
   meaning, and `get`, `set`, `unset`, `path` and `edit` change the config
   file without opening it. `set` checks the value's type and rewrites the
-  file atomically; a mistyped name suggests the closest setting.
+  file atomically; a mistyped name suggests the closest setting. Text values
+  are written single-quoted, so one such as `$(cmd)` is stored literally and
+  never runs; a `prompt` still expands its variables when drawn. A config file
+  that cannot be read in full (a permission error, or over 16 MiB) is left
+  untouched and the command exits 1; a missing file counts as empty.
 - Autoloading runs only in interactive shells (opt in for scripts with
   `wsh_autoload=1`), and a pipeline stage sources its file in its own process.
+  `funcsave` replaces a symlinked `NAME.wsh` rather than writing through it.
 - Autoloaded functions: a command that is not a function, builtin or alias
   is looked up as `NAME.wsh` in each directory of `$wsh_function_path`
   (default `$XDG_CONFIG_HOME/wsh/functions`) before `PATH`. `funcsave` saves
@@ -42,25 +52,33 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
   highlighting and completion know them.
 - `abbr` defines fish-style abbreviations. The editor expands one in command
   position when you press Space or Enter, so you see the full text first and
-  history records it. `abbr -l`, `-e` and `-q` list, erase and query them.
+  history records it. `abbr -l`, `-e` and `-q` list, erase and query them. A word after a
+  redirection operator (`> gs` names a file) is never expanded, and a command
+  after leading redirections (`2>/dev/null gs`) still is.
 - Universal variables, like fish's `set -U`: `universal NAME=VALUE` sets a
   variable and stores it in `~/.config/wsh/universal` (mode 0600), `-x`
   exports it, `-e` erases it and `universal` alone lists the store. Interactive
   shells load it before the configuration file and reload it before a prompt
-  when another terminal changed it.
+  when another terminal changed it; scripts and `-c` commands never import the
+  store. A store that cannot be read in full (a permission error, or over
+  8 MiB) is left untouched and the command exits 1.
 - `path add [-a] [--session] DIR...`, `path remove DIR...` and `path list`,
   like fish's `fish_add_path`. `path add` skips directories already on PATH
   and, without `--session`, keeps them in the universal variable
   `wsh_user_paths`, which every interactive shell puts on PATH at startup.
+  In a script or `-c` command it does not import the rest of the store.
 - Failure hints: after an interactive command fails, up to two dim lines name
   the next step before the prompt. A missing command gets the package the
   distribution's `command-not-found` handler names, or the closest known
   command when the shell has not corrected it inline; a file without an
   executable bit gets the `chmod +x` it needs; a failed `cd` gets the closest
   sibling directory; a failure while a port in the arguments or in `$PORT` is
-  listening gets the process holding it; `git` outside a repository gets
-  `git init`. Nothing is ever run for a hint, and `let recovery_hints = false`
-  turns them off.
+  listening gets the process holding it (up to two owners when several
+  listen); `git` outside a repository gets `git init`. A port hint needs the
+  failed line to name the port, so an exported `PORT` alone is not evidence.
+  The command-not-found helper gets 300 ms, so a stalled handler cannot block
+  the next prompt. Nothing is ever run for a hint, and
+  `let recovery_hints = false` turns them off.
 - `ports [PORT...]` lists the TCP sockets in LISTEN state with their port, pid
   and command, read from `/proc`. With operands it shows only those ports and
   exits 1 when none of them is listening.
@@ -71,8 +89,9 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
   `tests/ux_bench_smoke_test.py` checks that it reports every metric.
 - Workspace awareness: the shell reads the project around the current
   directory and remembers it, and completion offers what that project holds:
-  `zig build <Tab>` lists the steps from `zig build -l` with their
-  descriptions, `docker compose up|run|logs|exec|restart|stop <Tab>` (and
+  `zig build <Tab>` lists the steps declared with `b.step(...)` in
+  `build.zig`, read as text and never run (`let workspace_exec = true`, new,
+  default `false`, runs `zig build -l` instead), `docker compose up|run|logs|exec|restart|stop <Tab>` (and
   `docker-compose`) the services of the compose file, and `cargo run -p
   <Tab>` / `cargo build --bin <Tab>` the workspace members and binaries.
   Detection walks up to the nearest root holding `package.json`,
@@ -85,45 +104,18 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 - `let python_venv = true` makes an interactive shell enter a project's
   `.venv` or `venv` on arrival — its `bin` first on `PATH` and
   `VIRTUAL_ENV` set — and leave it on the way out, as `node_switch` does for
-  `.nvmrc`. It is off by default, and scripts never see it.
+  `.nvmrc`. It is off by default, and scripts never see it. Leaving undoes
+  only what the activation added, so an inherited `.venv/bin` on `PATH` stays,
+  and turning `python_venv` off inside a project undoes it.
 - Suggestion feedback: taking a suggestion (Right, End, Alt-F at the end) or
   typing past one and running something else moves that command up or down for
   the prefix it was shown for. It is kept per session and in
   `$XDG_DATA_HOME/wsh/history.feedback`, an append-only sidecar compacted when
-  the shell starts.
-
-### Fixed
-
-- Abbreviations no longer expand a word that follows a redirection operator
-  (`> gs` names a file), and a command after leading redirections
-  (`2>/dev/null gs`) is still in command position.
-- A port-conflict hint needs the failed line to name the port; an exported
-  `PORT` with a listener is no longer taken as evidence. A port with several
-  listeners names up to two owners instead of one arbitrary one.
-- The command-not-found helper is given 300 ms, so a stalled handler cannot
-  block the next prompt.
-- Python virtualenv activation undoes only what it added: an inherited
-  `.venv/bin` on `PATH` stays, and turning `python_venv` off inside a project
-  undoes the activation.
-- The editor keeps the colour that was active when it redraws part of a
-  changed line.
-- The glob preview is bounded in the entries it reads and the directories it
-  opens, and skips network file systems at every level; a cut-off walk shows
-  `→ many`.
-- The 16-check path-highlight budget is spent once per frame, not once per
-  line of a multi-line command.
-- Completion no longer runs project code: `zig build` steps are read from
-  `build.zig` as text. `let workspace_exec = true` (new, default `false`)
-  restores running `zig build -l`.
-- Low confidence shows no inline completion extension, and one edit ranks
-  history and builds candidates once, for both the inline suggestion and the
-  list.
+  the shell starts or when it grows past a few hundred lines, under the
+  history lock so concurrent notes are kept. Only its last megabyte is read.
 
 ### Changed
 
-- `zig build <Tab>` and `workspace` list steps from the `b.step(...)` calls in
-  `build.zig` instead of the output of `zig build -l`; steps declared by other
-  means appear only with `workspace_exec`.
 - History suggestions are ranked by frecency and context instead of a fixed
   order of tiers. Among prefix matches wsh scores recency (halving every week),
   frequency, the current directory, the same project, the command entered just
@@ -133,8 +125,9 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 - The line editor redraws only the cells that changed while you type: a
   printable character at the end of the line writes itself (and its colour)
   with no erase sequence, instead of clearing and repainting the whole line,
-  so typing no longer flickers. Wrapped, multi-line, menu and resized frames
-  still repaint in full.
+  so typing no longer flickers. A partial redraw keeps the colour that was
+  active at the cut. Wrapped, multi-line, menu and resized frames still
+  repaint in full.
 
 ### Fixed
 
@@ -143,23 +136,10 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
   its own child as a job stop and sent `SIGSTOP` to the whole group, so the
   scheduler was stopped again after `SIGCONT`. Without job control a stopped
   child is now just waited on, as Bash does.
-- `funcsave` and the other atomic writers create their temporary file with a
-  random name, exclusively and without following symlinks, and `funcsave` no
-  longer writes through a symlinked `NAME.wsh` (the link is replaced).
-- `universal` and `path add` in a script or `-c` command no longer import the
-  whole universal store (including `wsh_user_paths`) into that shell; only
-  interactive shells keep in step with the store.
-- The suggestion feedback file is compacted when it grows past a few hundred
-  lines, under the history lock so concurrent notes are kept, and is read from
-  its last megabyte only.
-- `wsh config set` wrote text values double-quoted, so a value such as
-  `$(cmd)` or a backtick ran the next time the config was read. Values are now
-  written single-quoted and never run; a `prompt` still expands its variables
-  when it is drawn.
-- `wsh config set|unset` and `universal` no longer replace a config file or
-  universal store they could not read in full (a permission error, or over
-  16 MiB and 8 MiB). They exit 1 and leave the file untouched; a missing file
-  still counts as empty.
+- Atomic state-file writes in the agent state directory (`wsh run` and
+  session files) use a random temporary name created exclusively and without
+  following symlinks, and replace a symlinked target instead of writing
+  through it.
 
 ## [0.7.0] - 2026-12-01
 
