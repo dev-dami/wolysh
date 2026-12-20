@@ -379,6 +379,22 @@ pub fn decode(wstatus: u32) Status {
     return .{ .kind = .continued };
 }
 
+/// Children reaped (exited or killed) since the shell last ran its CHLD
+/// trap. Bash runs that trap once per reaped child, not once per burst of
+/// SIGCHLD, which the kernel coalesces.
+var reaped_children: u32 = 0;
+
+fn countReaped(status: Status) void {
+    if (status.kind == .exited or status.kind == .signaled) reaped_children +|= 1;
+}
+
+/// Returns and clears the number of children reaped since the last call.
+pub fn takeReapedCount() u32 {
+    const n = reaped_children;
+    reaped_children = 0;
+    return n;
+}
+
 /// Waits for one pid. Returns null with `WNOHANG` when nothing is ready.
 pub fn waitPid(pid: i32, flags: u32) ?Status {
     var wstatus: u32 = 0;
@@ -389,7 +405,9 @@ pub fn waitPid(pid: i32, flags: u32) ?Status {
         if (err != .SUCCESS) return null;
         const p: i32 = @intCast(rc);
         if (p == 0) return null;
-        return decode(wstatus);
+        const status = decode(wstatus);
+        countReaped(status);
+        return status;
     }
 }
 
@@ -408,7 +426,9 @@ pub fn waitAny(flags: u32) ?ChildEvent {
             continue;
         }
         if (err != .SUCCESS or rc == 0) return null;
-        return .{ .pid = @intCast(rc), .status = decode(wstatus) };
+        const status = decode(wstatus);
+        countReaped(status);
+        return .{ .pid = @intCast(rc), .status = status };
     }
 }
 

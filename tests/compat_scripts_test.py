@@ -252,6 +252,12 @@ case(
 # `-c` form (CommandStringTests below) never lists one.
 case("jobs_finished_listed_once", "/bin/true & sleep 0.3; jobs >o1; jobs >o2; wc -l <o1; wc -l <o2")
 case("jobs_wait_pid_after_listing", "(exit 3) & p=$!; sleep 0.3; jobs >/dev/null; wait $p; echo wp=$?; wait $p; echo wp2=$?")
+# Bash runs a CHLD trap once per reaped child, not once per burst of SIGCHLD.
+case("trap_chld_two_background_children", "trap 'echo chld' CHLD; (exit 1) & (exit 2) & wait", stderr=False)
+case("trap_chld_two_children_set_m", "set -m; trap 'echo chld' CHLD; (exit 1) & (exit 2) & wait", stderr=False)
+case("trap_chld_background_then_foreground", "trap 'echo chld' CHLD; (exit 1) & sleep 0.3; echo x")
+case("trap_chld_foreground_once", "trap 'echo chld' CHLD; /bin/true; echo x")
+case("trap_chld_wait_one_pid", "trap 'echo chld' CHLD; sleep 0.2 & wait $!; echo end")
 
 
 class ScriptTests(unittest.TestCase):

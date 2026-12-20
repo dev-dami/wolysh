@@ -891,6 +891,17 @@ pub const Shell = struct {
         while (sig <= max_signal) : (sig += 1) {
             const bit: u6 = @intCast(sig - 1);
             if ((bits >> bit) & 1 == 0) continue;
+            if (sig == @intFromEnum(linux.SIG.CHLD) and self.getTrap(sig) != null) {
+                // Bash reaps every exited child in its SIGCHLD handler and
+                // runs the trap once for each; here background children are
+                // reaped now, and the kernel's coalesced signal is expanded
+                // to one run per child reaped since the last run.
+                self.reapJobs();
+                var runs = proc.takeReapedCount();
+                if (runs == 0) runs = 1;
+                while (runs > 0) : (runs -= 1) strict.signalArrived(self, sig);
+                continue;
+            }
             strict.signalArrived(self, sig);
         }
     }
