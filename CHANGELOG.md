@@ -84,6 +84,20 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
   `.venv` or `venv` on arrival — its `bin` first on `PATH` and
   `VIRTUAL_ENV` set — and leave it on the way out, as `node_switch` does for
   `.nvmrc`. It is off by default, and scripts never see it.
+- Suggestion feedback: taking a suggestion (Right, End, Alt-F at the end) or
+  typing past one and running something else moves that command up or down for
+  the prefix it was shown for. It is kept per session and in
+  `$XDG_DATA_HOME/wsh/history.feedback`, an append-only sidecar compacted when
+  the shell starts.
+
+### Changed
+
+- History suggestions are ranked by frecency and context instead of a fixed
+  order of tiers. Among prefix matches wsh scores recency (halving every week),
+  frequency, the current directory, the same project, the command entered just
+  before, and success, and takes the highest score, the newest entry on a tie,
+  so a workflow repeated in a repository outranks a one-off. The newest 10000
+  entries are looked at at most, and the history file format is unchanged.
 
 ## [0.7.0] - 2026-12-01
 

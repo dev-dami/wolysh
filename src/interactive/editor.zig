@@ -443,6 +443,10 @@ pub const Editor = struct {
     glob_word: std.ArrayList(u8) = .empty,
     glob_text: std.ArrayList(u8) = .empty,
     glob_known: bool = false,
+    /// The history entry whose suggestion this line was shown, and whether the
+    /// line took it: what `noteAccepted` and `noteRejected` are told.
+    hint_hist: ?usize = null,
+    hint_taken: bool = false,
 
     const Snapshot = struct { text: []u8, cursor: usize };
 
@@ -501,6 +505,8 @@ pub const Editor = struct {
         self.hint_known = false;
         self.glob_known = false;
         self.recall_used = false;
+        self.hint_hist = null;
+        self.hint_taken = false;
     }
 
     /// Reads one line, with editing when stdin is a terminal. Returns null at
@@ -588,12 +594,15 @@ pub const Editor = struct {
                             self.hist_index = null;
                             self.command_cursor_row = self.command_end_row + below;
                             self.command_frame_active = true;
+                            self.hint_hist = null;
+                            self.hint_taken = false;
                             self.render();
                             continue;
                         }
                     }
                     // Running a command lets the abandoned line go.
                     if (self.buf.items.len > 0) self.cancelled.clearRetainingCapacity();
+                    self.noteSuggestionRun();
                     return self.buf.items;
                 },
                 .cancel => return self.buf.items,
@@ -1979,9 +1988,17 @@ pub const Editor = struct {
         if (!self.sh.config.autosuggest) return null;
         if (self.cursor != self.buf.items.len) return null;
         if (self.buf.items.len == 0) return null;
-        if (self.hist_index != null) return null;
+        if (self.hist_index != null) {
+            // A browsed entry is the user's own choice, not a suggestion.
+            self.hint_hist = null;
+            return null;
+        }
 
         if (self.sh.hist.suggest(self.buf.items, self.sh.cwd, self.sh.config.suggest)) |index| {
+            if (self.hint_hist != index) {
+                self.hint_hist = index;
+                self.hint_taken = false;
+            }
             return self.sh.hist.get(index)[self.buf.items.len..];
         }
         return self.completionHint();
@@ -2048,9 +2065,29 @@ pub const Editor = struct {
         }
         if (self.currentSuggestion()) |remaining| {
             self.insertSlice(remaining);
+            if (self.hint_hist) |index| {
+                self.sh.hist.noteAccepted(index);
+                self.hint_taken = true;
+            }
             return true;
         }
         return false;
+    }
+
+    /// Tells the history what became of the suggestion this line was shown:
+    /// taken, typed out in full (with arguments or not), or passed over for
+    /// something else.
+    fn noteSuggestionRun(self: *Editor) void {
+        const index = self.hint_hist orelse return;
+        self.hint_hist = null;
+        const taken = self.hint_taken;
+        self.hint_taken = false;
+        if (taken) return;
+        if (std.mem.startsWith(u8, self.buf.items, self.sh.hist.get(index))) {
+            self.sh.hist.noteAccepted(index);
+        } else {
+            self.sh.hist.noteRejected(index);
+        }
     }
 
     fn currentCachedCorrection(self: *Editor) ?[]const u8 {

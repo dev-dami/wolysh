@@ -6,8 +6,12 @@
 //! that shell ran before it, the working directory, and the command with `\`
 //! and newline escaped so multi-line commands survive a restart. When the
 //! command finishes, the shell appends a status line, `=TAG<TAB>STATUS<TAB>MS`.
-//! Suggestions use the directory, the previous command and the status to rank
-//! history (see `suggest`).
+//! Suggestions are ranked by frecency and context: how recently and how often
+//! a command was entered, whether it was entered in this directory or the same
+//! project, whether it followed the command this shell ran last, whether it
+//! succeeded, and how the user reacted to it the last time it was offered (see
+//! `suggest`, `noteAccepted` and `noteRejected`). Format v3 keeps no branch, so
+//! two checkouts of one repository are told apart by directory only.
 //!
 //! Entries are appended as they are entered (`appendToFile`), so a crash or a
 //! closed terminal loses nothing and concurrent shells keep each other's
@@ -74,6 +78,74 @@ pub const Meta = struct {
 /// match, the default `context` ranks matches as `suggest` describes.
 pub const Rank = enum { context, recent };
 
+/// What a `.context` suggestion scores for each thing it has in common with
+/// the line being typed. The highest total wins; ties go to the newest entry.
+const weights = struct {
+    /// Full for a command entered just now, halving every `recency_half_life`.
+    const recency: i32 = 1000;
+    /// Per doubling of how many times the command was entered.
+    const frequency: i32 = 200;
+    const frequency_max: i32 = 1000;
+    /// Entered in this directory.
+    const same_cwd: i32 = 400;
+    /// Entered in a directory under this one, or above it, which is the same
+    /// project as far as the history can tell.
+    const same_project: i32 = 250;
+    /// Entered right after the command this shell ran last, in this
+    /// directory: a workflow is a place and a sequence together.
+    const same_prev: i32 = 500;
+    /// Its latest run exited zero; more than every other factor together, so a
+    /// command that keeps failing stays below one that works.
+    const success: i32 = 4096;
+    /// Per net accept of this command for this prefix, clamped to
+    /// `feedback_max` either way.
+    const feedback: i32 = 300;
+    const feedback_max: i32 = 600;
+};
+
+comptime {
+    const others = weights.recency + weights.frequency_max + weights.same_cwd +
+        weights.same_project + weights.same_prev + weights.feedback_max;
+    if (weights.success <= others) @compileError("a success must outweigh every other factor");
+}
+
+/// Half-life of the recency score: a command entered a week ago is worth half
+/// as much as one entered now.
+const recency_half_life: i64 = 7 * 24 * 60 * 60;
+
+/// The newest entries a `.context` ranking looks at. A 50k-entry history is
+/// walked 10k deep at most, which keeps a suggestion well under 2 ms.
+const scan_window = 10_000;
+
+/// Distinct matching commands a ranking can weigh at once; a prefix matching
+/// more stops the scan, as the rest are older and would rarely win.
+const candidate_slots = 512;
+
+/// One matching command during a ranking. Copies score alike except for the
+/// context that differs between runs, so the best copy stands for them all,
+/// and the newest copy decides whether the command failed.
+const Candidate = struct {
+    text: []const u8 = "",
+    fp: u32 = 0,
+    count: u32 = 0,
+    failed: bool = false,
+    best: usize = 0,
+    best_points: i32 = 0,
+};
+
+/// One `noteAccepted` / `noteRejected` tally, by the prefix the suggestion was
+/// shown for and the command it was about. Fingerprints, so a collision only
+/// nudges the wrong command.
+const Feedback = struct {
+    prefix: u32 = 0,
+    text: u32 = 0,
+    net: i32 = 0,
+    time: i64 = 0,
+};
+
+/// Feedback records kept in memory; the oldest is dropped past this.
+const feedback_slots = 64;
+
 /// A short, stable hash of a command, for `Meta.prev`. Never 0.
 pub fn fingerprint(text: []const u8) u32 {
     const hash: u32 = @truncate(std.hash.Wyhash.hash(0, text));
@@ -101,6 +173,17 @@ pub const History = struct {
     last_fp: u32 = 0,
     /// Last `Meta.seq` handed out.
     last_seq: u32 = 0,
+    /// Feedback for suggestions, oldest first.
+    feedback: [feedback_slots]Feedback = [_]Feedback{.{}} ** feedback_slots,
+    feedback_len: usize = 0,
+    /// `$XDG_DATA_HOME/wsh/history.feedback` when the shell has one, so
+    /// feedback outlives the session; owned by the shell.
+    feedback_path: []const u8 = "",
+    /// `fingerprint` of the prefix a suggestion was last shown for, which is
+    /// what `noteAccepted` and `noteRejected` credit.
+    prefix_fp: u32 = 0,
+    /// Entries the last `suggest` looked at, so a test can bound the work.
+    scan_count: usize = 0,
 
     pub fn deinit(self: *History, allocator: std.mem.Allocator) void {
         for (self.entries.items) |entry| allocator.free(entry);
@@ -357,17 +440,6 @@ pub const History = struct {
         self.file_entries = lines.list.items.len - start;
     }
 
-    /// The newest entry after `index` with the same text, or null.
-    fn newestCopy(self: *const History, index: usize) ?usize {
-        const text = self.entries.items[index];
-        var j = self.entries.items.len;
-        while (j > index + 1) {
-            j -= 1;
-            if (std.mem.eql(u8, self.entries.items[j], text)) return j;
-        }
-        return null;
-    }
-
     /// Index of the newest entry at or before `before` that starts with
     /// `prefix`, or null. Used for prefix history search.
     pub fn searchBackward(self: *const History, before: usize, prefix: []const u8) ?usize {
@@ -392,52 +464,256 @@ pub const History = struct {
     }
 
     /// The entry to suggest for a typed `prefix`: one that starts with it and
-    /// is longer. `recent` takes the newest. `context` takes the newest from
-    /// the best tier: entered in `cwd` right after the command this shell ran
-    /// last, then entered in `cwd`, then anywhere. A command whose latest run
-    /// failed is suggested only when no successful one matches.
-    pub fn suggest(self: *const History, prefix: []const u8, cwd: []const u8, rank: Rank) ?usize {
+    /// is longer. `recent` takes the newest match. `context` scores every
+    /// match in the newest `scan_window` entries by frecency and context (see
+    /// `weights`) and takes the highest, the newest entry on a tie. A command
+    /// whose latest run failed stays below one that works. Both ranks are
+    /// linear in the entries they look at.
+    pub fn suggest(self: *History, prefix: []const u8, cwd: []const u8, rank: Rank) ?usize {
+        self.scan_count = 0;
         if (prefix.len == 0) return null;
-        // best[failed * 3 + tier]
-        var best = [_]?usize{null} ** 6;
-        // The newest occurrence of each matching text decides whether it
-        // failed; older copies follow it. The newest 64 texts are cached;
-        // past that, newer entries are searched for the text.
-        var newest: [64]usize = undefined;
-        var newest_len: usize = 0;
+        const found = self.rankedMatch(prefix, cwd, rank);
+        // Feedback credits the prefix a suggestion was last shown for, not the
+        // longer line the user has typed since.
+        if (found != null) self.prefix_fp = fingerprint(prefix);
+        return found;
+    }
+
+    fn rankedMatch(self: *History, prefix: []const u8, cwd: []const u8, rank: Rank) ?usize {
         var i = self.entries.items.len;
-        while (i > 0) {
+        if (rank == .recent) {
+            while (i > 0) {
+                i -= 1;
+                const entry = self.entries.items[i];
+                if (entry.len > prefix.len and std.mem.startsWith(u8, entry, prefix)) return i;
+            }
+            return null;
+        }
+
+        const prefix_fp = fingerprint(prefix);
+        const now = nowSeconds();
+        var candidates = [_]Candidate{.{}} ** candidate_slots;
+        var scanned: usize = 0;
+        while (i > 0 and scanned < scan_window) {
             i -= 1;
+            scanned += 1;
             const entry = self.entries.items[i];
             if (entry.len <= prefix.len or !std.mem.startsWith(u8, entry, prefix)) continue;
-            if (rank == .recent) return i;
-            const m = self.meta.items[i];
-            var failed = m.failed;
-            var seen = false;
-            for (newest[0..newest_len]) |n| {
-                if (std.mem.eql(u8, self.entries.items[n], entry)) {
-                    failed = self.meta.items[n].failed;
-                    seen = true;
-                    break;
-                }
+            const fp = fingerprint(entry);
+            const slot = candidateSlot(&candidates, entry, fp) orelse break;
+            const c = &candidates[slot];
+            if (c.count == 0) {
+                // The newest copy decides whether the command failed.
+                c.* = .{
+                    .text = entry,
+                    .fp = fp,
+                    .count = 1,
+                    .failed = self.meta.items[i].failed,
+                    .best = i,
+                    .best_points = std.math.minInt(i32),
+                };
+            } else {
+                c.count += 1;
             }
-            if (!seen) {
-                if (newest_len < newest.len) {
-                    newest[newest_len] = i;
-                    newest_len += 1;
-                } else if (self.newestCopy(i)) |n| failed = self.meta.items[n].failed;
+            const points = self.contextPoints(self.meta.items[i], cwd, now);
+            if (points > c.best_points) {
+                c.best_points = points;
+                c.best = i;
             }
-            const same_dir = m.cwd.len != 0 and std.mem.eql(u8, m.cwd, cwd);
-            const same_prev = self.last_fp != 0 and m.prev == self.last_fp;
-            const tier: usize = if (same_dir and same_prev) 0 else if (same_dir) 1 else 2;
-            const slot = @as(usize, @intFromBool(failed)) * 3 + tier;
-            if (best[slot] == null) best[slot] = i;
-            if (slot == 0) break;
         }
-        for (best) |candidate| if (candidate) |index| return index;
-        return null;
+        self.scan_count = scanned;
+
+        var best: ?usize = null;
+        var best_score: i32 = std.math.minInt(i32);
+        for (candidates) |c| {
+            if (c.count == 0) continue;
+            var score = c.best_points + frequencyPoints(c.count) + self.feedbackPoints(prefix_fp, c.fp);
+            if (!c.failed) score += weights.success;
+            // Equal scores keep the newest entry, whatever order the slots
+            // happen to come out in.
+            if (score > best_score or (score == best_score and (best == null or c.best > best.?))) {
+                best_score = score;
+                best = c.best;
+            }
+        }
+        return best;
+    }
+
+    /// What one entry scores for its context, without the factors every copy
+    /// of the same command shares.
+    fn contextPoints(self: *const History, m: Meta, cwd: []const u8, now: i64) i32 {
+        var points = recencyPoints(m.time, now);
+        if (m.cwd.len != 0 and cwd.len != 0) {
+            if (std.mem.eql(u8, m.cwd, cwd)) {
+                points += weights.same_cwd;
+                if (self.last_fp != 0 and m.prev == self.last_fp) points += weights.same_prev;
+            } else if (sameProject(m.cwd, cwd)) {
+                points += weights.same_project;
+            }
+        }
+        return points;
+    }
+
+    /// The user took the suggestion for entry `index` while the prefix it was
+    /// shown for was being typed: that command gains score there.
+    pub fn noteAccepted(self: *History, index: usize) void {
+        self.noteFeedback(index, 1);
+    }
+
+    /// The user ran something else instead of the suggestion for entry
+    /// `index`: that command loses score for the prefix it was shown for.
+    pub fn noteRejected(self: *History, index: usize) void {
+        self.noteFeedback(index, -1);
+    }
+
+    fn noteFeedback(self: *History, index: usize, delta: i32) void {
+        if (self.prefix_fp == 0 or index >= self.entries.items.len) return;
+        const text = fingerprint(self.entries.items[index]);
+        const stamp = nowSeconds();
+        const f = self.feedbackFor(self.prefix_fp, text, stamp);
+        f.net += delta;
+        f.time = stamp;
+        self.appendFeedback(self.prefix_fp, text, delta, stamp);
+    }
+
+    /// Points the net accepts of command `text` are worth for `prefix`.
+    fn feedbackPoints(self: *const History, prefix: u32, text: u32) i32 {
+        for (self.feedback[0..self.feedback_len]) |f| {
+            if (f.prefix != prefix or f.text != text) continue;
+            const points = f.net * weights.feedback;
+            return @min(@max(points, -weights.feedback_max), weights.feedback_max);
+        }
+        return 0;
+    }
+
+    /// The record for `prefix` and `text`, made when there is none, dropping
+    /// the oldest record once the table is full.
+    fn feedbackFor(self: *History, prefix: u32, text: u32, stamp: i64) *Feedback {
+        for (self.feedback[0..self.feedback_len]) |*f| {
+            if (f.prefix == prefix and f.text == text) return f;
+        }
+        var slot = self.feedback_len;
+        if (slot == feedback_slots) {
+            slot = 0;
+            for (self.feedback, 0..) |f, at| {
+                if (f.time < self.feedback[slot].time) slot = at;
+            }
+        } else {
+            self.feedback_len += 1;
+        }
+        self.feedback[slot] = .{ .prefix = prefix, .text = text, .time = stamp };
+        return &self.feedback[slot];
+    }
+
+    /// Reads the feedback sidecar at `path` and rewrites it with one line per
+    /// record, so it stays small. A missing file is no feedback. The shell
+    /// owns `path`.
+    pub fn loadFeedback(self: *History, allocator: std.mem.Allocator, path: []const u8) !void {
+        self.feedback_path = path;
+        if (path.len == 0) return;
+        // The shell's own directory; a sidecar nobody can read is no feedback.
+        makeParents(allocator, path) catch return;
+        const data = (try readFile(allocator, path)) orelse return;
+        defer allocator.free(data);
+        var lines: usize = 0;
+        var it = std.mem.splitScalar(u8, data, '\n');
+        while (it.next()) |line| {
+            const read = parseFeedback(line) orelse continue;
+            lines += 1;
+            const f = self.feedbackFor(read.prefix, read.text, read.time);
+            f.net += read.net;
+            f.time = @max(f.time, read.time);
+        }
+        if (lines > self.feedback_len) self.saveFeedback(allocator) catch {};
+    }
+
+    /// Appends one delta to the sidecar, for the next session.
+    fn appendFeedback(self: *History, prefix: u32, text: u32, delta: i32, stamp: i64) void {
+        if (self.feedback_path.len == 0) return;
+        var line_buf: [96]u8 = undefined;
+        const line = std.fmt.bufPrint(&line_buf, "+{d}\t{d}\t{x}\t{x}\n", .{ stamp, delta, prefix, text }) catch return;
+        var path_buf: [512]u8 = undefined;
+        if (self.feedback_path.len + 1 > path_buf.len) return;
+        @memcpy(path_buf[0..self.feedback_path.len], self.feedback_path);
+        path_buf[self.feedback_path.len] = 0;
+        const z: [:0]const u8 = path_buf[0..self.feedback_path.len :0];
+        // One short `O_APPEND` write: shells interleave whole lines.
+        const fd = openHistory(z, .{ .ACCMODE = .WRONLY, .CREAT = true, .APPEND = true, .CLOEXEC = true }) orelse return;
+        defer _ = linux.close(fd);
+        _ = sys.writeAll(fd, line);
+    }
+
+    /// Replaces the sidecar with one line per record; their `net` holds the
+    /// sum of the deltas the file had, so nothing is lost.
+    fn saveFeedback(self: *History, allocator: std.mem.Allocator) Error!void {
+        if (self.feedback_path.len == 0) return;
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(allocator);
+        for (self.feedback[0..self.feedback_len]) |f| {
+            try out.print(allocator, "+{d}\t{d}\t{x}\t{x}\n", .{ f.time, f.net, f.prefix, f.text });
+        }
+        try replaceFile(allocator, self.feedback_path, out.items);
     }
 };
+
+/// The candidate slot for `entry`, or a free one for it; null once every slot
+/// is taken, which ends a ranking.
+fn candidateSlot(candidates: []Candidate, entry: []const u8, fp: u32) ?usize {
+    var slot = fp & (candidate_slots - 1);
+    var probes: usize = 0;
+    while (probes < candidate_slots) : (probes += 1) {
+        const c = &candidates[slot];
+        if (c.count == 0) return slot;
+        if (c.fp == fp and std.mem.eql(u8, c.text, entry)) return slot;
+        slot = (slot + 1) % candidate_slots;
+    }
+    return null;
+}
+
+/// `weights.recency` for an entry entered at `time`, halving every
+/// `recency_half_life`. An entry with no time scores nothing.
+fn recencyPoints(time: i64, now: i64) i32 {
+    if (time <= 0) return 0;
+    const age: i64 = if (now > time) now - time else 0;
+    const halves = @divTrunc(age, recency_half_life);
+    const rest = @rem(age, recency_half_life);
+    const base: i64 = if (halves >= 10) 0 else @as(i64, weights.recency) >> @intCast(halves);
+    // Between two halvings the score falls from `base` to half of it.
+    return @intCast(base - @divTrunc(base * rest, 2 * recency_half_life));
+}
+
+/// `weights.frequency` per doubling of `count`, capped at
+/// `weights.frequency_max`.
+fn frequencyPoints(count: u32) i32 {
+    var points: i32 = 0;
+    var left = count;
+    while (left > 1 and points < weights.frequency_max) : (left >>= 1) points += weights.frequency;
+    return points;
+}
+
+/// True when one path is the other or lies under it, so the two directories
+/// are the same project as far as paths can tell.
+fn sameProject(a: []const u8, b: []const u8) bool {
+    return pathUnder(a, b) or pathUnder(b, a);
+}
+
+fn pathUnder(short: []const u8, long: []const u8) bool {
+    // The root is nobody's project.
+    if (short.len <= 1 or long.len <= short.len) return false;
+    if (!std.mem.startsWith(u8, long, short)) return false;
+    return short[short.len - 1] == '/' or long[short.len] == '/';
+}
+
+/// One `+TIME<TAB>NET<TAB>PREFIX<TAB>TEXT` line of the feedback file.
+fn parseFeedback(line: []const u8) ?Feedback {
+    if (line.len == 0 or line[0] != '+') return null;
+    var fields = std.mem.splitScalar(u8, line[1..], '\t');
+    const time = std.fmt.parseInt(i64, fields.next() orelse return null, 10) catch return null;
+    const net = std.fmt.parseInt(i32, fields.next() orelse return null, 10) catch return null;
+    const prefix = std.fmt.parseInt(u32, fields.next() orelse return null, 16) catch return null;
+    const text = std.fmt.parseInt(u32, fields.next() orelse return null, 16) catch return null;
+    return .{ .prefix = prefix, .text = text, .net = net, .time = time };
+}
 
 fn freeCwd(allocator: std.mem.Allocator, m: Meta) void {
     if (m.cwd.len != 0) allocator.free(m.cwd);
@@ -1182,4 +1458,216 @@ test "shells appending while the file is upgraded lose nothing" {
         try r.load(a, path);
         try std.testing.expectEqual(@as(usize, 2000 + shells * each), r.count());
     }
+}
+
+test "recency halves every half-life and ignores unknown times" {
+    const now: i64 = 1_700_000_000;
+    try std.testing.expectEqual(weights.recency, recencyPoints(now, now));
+    try std.testing.expectEqual(@as(i32, weights.recency / 2), recencyPoints(now - recency_half_life, now));
+    try std.testing.expectEqual(@as(i32, weights.recency / 4), recencyPoints(now - 2 * recency_half_life, now));
+    // Between two halvings the score keeps falling.
+    const a_week = recencyPoints(now - recency_half_life, now);
+    const half_a_week = recencyPoints(now - recency_half_life / 2, now);
+    try std.testing.expect(half_a_week > a_week and half_a_week < weights.recency);
+    // Ten half-lives is nothing left, and a clock that ran backwards is fresh.
+    try std.testing.expectEqual(@as(i32, 0), recencyPoints(now - 10 * recency_half_life, now));
+    try std.testing.expectEqual(@as(i32, 0), recencyPoints(0, now));
+    try std.testing.expectEqual(weights.recency, recencyPoints(now + 60, now));
+}
+
+test "frequency scores each doubling up to its cap" {
+    try std.testing.expectEqual(@as(i32, 0), frequencyPoints(0));
+    try std.testing.expectEqual(@as(i32, 0), frequencyPoints(1));
+    try std.testing.expectEqual(weights.frequency, frequencyPoints(2));
+    try std.testing.expectEqual(2 * weights.frequency, frequencyPoints(4));
+    try std.testing.expectEqual(3 * weights.frequency, frequencyPoints(8));
+    try std.testing.expectEqual(weights.frequency_max, frequencyPoints(1000));
+}
+
+test "a project and its subdirectories are one place" {
+    try std.testing.expect(sameProject("/srv/app", "/srv/app/src"));
+    try std.testing.expect(sameProject("/srv/app/src", "/srv/app"));
+    // Only whole path components count, and the root is nobody's project.
+    try std.testing.expect(!sameProject("/srv/app", "/srv/application"));
+    try std.testing.expect(!sameProject("/srv/app", ""));
+    try std.testing.expect(!sameProject("/", "/srv"));
+}
+
+test "directory, project, sequence and success each decide a suggestion" {
+    const a = std.testing.allocator;
+
+    // Here beats elsewhere, even when elsewhere is newer.
+    var dir = History{};
+    defer dir.deinit(a);
+    _ = try dir.recordEntered(a, "npm run lint", .{}, "/w");
+    _ = try dir.recordEntered(a, "npm run serve", .{}, "/elsewhere");
+    try std.testing.expectEqualStrings("npm run lint", dir.get(dir.suggest("npm run ", "/w", .context).?));
+
+    // A subdirectory of this one is closer than a stranger's directory.
+    var project = History{};
+    defer project.deinit(a);
+    _ = try project.recordEntered(a, "cargo bench", .{}, "/w/crates/core");
+    _ = try project.recordEntered(a, "cargo build", .{}, "/stranger");
+    try std.testing.expectEqualStrings("cargo bench", project.get(project.suggest("cargo b", "/w", .context).?));
+
+    // After `git commit`, the command that always followed it here wins.
+    var sequence = History{};
+    defer sequence.deinit(a);
+    _ = try sequence.recordEntered(a, "git commit -m wip", .{}, "/w");
+    _ = try sequence.recordEntered(a, "git push", .{}, "/w");
+    _ = try sequence.recordEntered(a, "git stash", .{}, "/w");
+    _ = try sequence.recordEntered(a, "git commit -m wip", .{}, "/w");
+    try std.testing.expectEqualStrings("git push", sequence.get(sequence.suggest("git ", "/w", .context).?));
+
+    // The command that works beats the one that does not.
+    var success = History{};
+    defer success.deinit(a);
+    const broken = (try success.recordEntered(a, "zig build", .{}, "/w")).?.entry;
+    try success.finishEntered(a, "", broken, 1, 1);
+    _ = try success.recordEntered(a, "zig build test", .{}, "/w");
+    try std.testing.expectEqualStrings("zig build test", success.get(success.suggest("zig bu", "/w", .context).?));
+}
+
+test "a repeated workflow outranks a one-off typed last" {
+    const a = std.testing.allocator;
+    var h = History{};
+    defer h.deinit(a);
+
+    // `zig fmt`, then `zig build test`, again and again: the shape of a
+    // session in this repository. Then a one-off, which is the newest.
+    var round: usize = 0;
+    while (round < 4) : (round += 1) {
+        _ = try h.recordEntered(a, "zig fmt src", .{}, "/w");
+        _ = try h.recordEntered(a, "zig build test", .{}, "/w");
+    }
+    _ = try h.recordEntered(a, "zig build-exe weird", .{}, "/w");
+    try std.testing.expectEqualStrings("zig build test", h.get(h.suggest("zig build", "/w", .context).?));
+    // And a sequence that is still in progress wins over both: the same
+    // command is what comes next after `zig fmt`.
+    _ = try h.recordEntered(a, "zig fmt src", .{}, "/w");
+    try std.testing.expectEqualStrings("zig build test", h.get(h.suggest("zig b", "/w", .context).?));
+}
+
+test "feedback moves a suggestion down and back up for its prefix" {
+    const a = std.testing.allocator;
+    var h = History{};
+    defer h.deinit(a);
+    _ = try h.recordEntered(a, "make test", .{}, "/w");
+    _ = try h.recordEntered(a, "make tidy", .{}, "/w");
+
+    // Nothing but recency separates them, so the newer one wins.
+    const tidy = h.suggest("make t", "/w", .context).?;
+    try std.testing.expectEqualStrings("make tidy", h.get(tidy));
+
+    // Turned down while that prefix was typed, it drops below `make test`.
+    h.noteRejected(tidy);
+    try std.testing.expectEqualStrings("make test", h.get(h.suggest("make t", "/w", .context).?));
+
+    // Taken once and again, it takes the place back, and the record stops
+    // growing there so enthusiasm cannot own the ranking.
+    h.noteAccepted(tidy);
+    try std.testing.expectEqualStrings("make tidy", h.get(h.suggest("make t", "/w", .context).?));
+    h.noteAccepted(tidy);
+    h.noteAccepted(tidy);
+    const tidy_fp = fingerprint("make tidy");
+    try std.testing.expectEqual(weights.feedback_max, h.feedbackPoints(h.prefix_fp, tidy_fp));
+
+    // Rejected as often as it was taken, it is demoted as far as it goes.
+    h.noteRejected(tidy);
+    h.noteRejected(tidy);
+    h.noteRejected(tidy);
+    h.noteRejected(tidy);
+    try std.testing.expectEqual(-weights.feedback_max, h.feedbackPoints(h.prefix_fp, tidy_fp));
+    try std.testing.expectEqualStrings("make test", h.get(h.suggest("make t", "/w", .context).?));
+
+    // Another prefix is another opinion: feedback for what was typed here
+    // says nothing about the same command elsewhere.
+    try std.testing.expectEqual(@as(i32, 0), h.feedbackPoints(fingerprint("make "), tidy_fp));
+}
+
+test "feedback outlives the session in a compacted sidecar" {
+    const a = std.testing.allocator;
+    var t = TestDir{};
+    try t.init("feedback");
+    defer t.deinit(&.{"history.feedback"});
+    const path = try a.dupe(u8, try t.file("history.feedback"));
+    defer a.free(path);
+
+    var first = History{};
+    defer first.deinit(a);
+    // No sidecar yet: nothing to read, and nothing to fail on.
+    try first.loadFeedback(a, path);
+    _ = try first.recordEntered(a, "make test", .{}, "/w");
+    _ = try first.recordEntered(a, "make tidy", .{}, "/w");
+    const tidy = first.suggest("make t", "/w", .context).?;
+    try std.testing.expectEqualStrings("make tidy", first.get(tidy));
+    first.noteRejected(tidy);
+    first.noteRejected(tidy);
+
+    const appended = (try readFile(a, path)).?;
+    defer a.free(appended);
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, appended, "\n"));
+
+    // The next session folds both lines into one record and rewrites the file.
+    var second = History{};
+    defer second.deinit(a);
+    try second.loadFeedback(a, path);
+    try std.testing.expectEqual(@as(usize, 1), second.feedback_len);
+    try std.testing.expectEqual(@as(i32, -2), second.feedback[0].net);
+    const compacted = (try readFile(a, path)).?;
+    defer a.free(compacted);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, compacted, "\n"));
+
+    // And the same entries rank the rejected command down for it.
+    _ = try second.recordEntered(a, "make test", .{}, "/w");
+    _ = try second.recordEntered(a, "make tidy", .{}, "/w");
+    try std.testing.expectEqualStrings("make test", second.get(second.suggest("make t", "/w", .context).?));
+}
+
+test "an older history file and no sidecar still rank" {
+    const a = std.testing.allocator;
+    var t = TestDir{};
+    try t.init("oldformat");
+    defer t.deinit(&.{ "history", "feedback" });
+    const path = try a.dupe(u8, try t.file("history"));
+    defer a.free(path);
+    const sidecar = try a.dupe(u8, try t.file("feedback"));
+    defer a.free(sidecar);
+    const path_z = try a.dupeZ(u8, path);
+    defer a.free(path_z);
+
+    // The plain format: one raw line per entry, no metadata and no branch.
+    try std.testing.expect(fs.writeFile(path_z, "make test\nmake tidy\nmake test\n"));
+    var h = History{};
+    defer h.deinit(a);
+    try h.load(a, path);
+    try std.testing.expectEqual(@as(usize, 3), h.count());
+    try h.loadFeedback(a, sidecar);
+    try std.testing.expectEqual(@as(usize, 0), h.feedback_len);
+
+    // What the plain format has is recency and frequency, and the command
+    // entered twice wins on those.
+    try std.testing.expectEqualStrings("make test", h.get(h.suggest("make t", "/w", .context).?));
+    // A refused suggestion still writes a sidecar for the next session.
+    h.noteRejected(h.suggest("make t", "/w", .context).?);
+    const written = (try readFile(a, sidecar)).?;
+    defer a.free(written);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, written, "\n"));
+}
+
+test "ranking looks at no more than its scan window" {
+    const a = std.testing.allocator;
+    var h = History{ .limit = 100_000 };
+    defer h.deinit(a);
+
+    var i: usize = 0;
+    while (i < 50_000) : (i += 1) {
+        var buf: [48]u8 = undefined;
+        const line = try std.fmt.bufPrint(&buf, "cmd {d} --flag", .{i});
+        _ = try h.recordEntered(a, line, .{}, "/w");
+    }
+    // 50k entries, 10k looked at: the work a suggestion does is bounded by the
+    // window, not by the history.
+    try std.testing.expectEqualStrings("cmd 49999 --flag", h.get(h.suggest("cmd 499", "/w", .context).?));
+    try std.testing.expectEqual(@as(usize, scan_window), h.scan_count);
 }
