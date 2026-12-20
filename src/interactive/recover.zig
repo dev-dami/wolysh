@@ -818,8 +818,8 @@ test "a handler that closes stdout and keeps running is killed at the deadline" 
     try testing.expect(elapsed < 1500);
     const bytes = (try fs.readFileAlloc(arena, pidfile, 64)).?;
     const child = try std.fmt.parseInt(i32, std.mem.trim(u8, bytes, " \n"), 10);
-    // A zombie counts as dead (kill(pid, 0) succeeds on one); a live process
-    // does not.
+    // `sleep` is the handler's child, not ours: it has SIGKILL pending when
+    // the run returns, but exits when next scheduled, so wait for that exit.
     try helper_proc.expectGone(child);
     try helper_proc.expectNoChildren();
 }

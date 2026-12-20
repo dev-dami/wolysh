@@ -237,30 +237,40 @@ fn scriptPath(arena: std.mem.Allocator, name: []const u8, text: []const u8) ![:0
     return path;
 }
 
-pub fn pidAlive(pid: i32) bool {
-    return linux.errno(linux.kill(pid, @enumFromInt(0))) == .SUCCESS and !isZombie(pid);
-}
-
-/// Test helper: poll until `pid` is gone (a zombie counts as gone), up to 3 s.
-/// A SIGKILLed process disappears asynchronously, and under load a one-shot
-/// check right after the kill can still see it.
+/// Test helper: fails unless `pid`, a process a killed helper started, exits.
+///
+/// `run` reaps the leader itself, so `expectNoChildren` checks it at once. A
+/// descendant is not our child and cannot be checked at once: `run` has sent
+/// it SIGKILL through the group, but the kernel only marks the signal pending
+/// and wakes it, and it exits the next time the scheduler runs it. That is
+/// often after `run` returns, idle machine or not (seen as state R, ppid 1,
+/// SIGKILL in SigPnd), and then its new parent, init, reaps it, not us. So
+/// wait for the exit itself on a pidfd, which turns readable once the process
+/// has exited (zombie or reaped), instead of sampling `kill(pid, 0)`. The
+/// bound only turns a real survivor, the `sleep 30` the tests start, into a
+/// failure.
 pub fn expectGone(pid: i32) !void {
-    var tries: usize = 0;
-    while (pidAlive(pid) and tries < 600) : (tries += 1) {
-        _ = linux.nanosleep(&.{ .sec = 0, .nsec = 5_000_000 }, null);
+    const rc = linux.pidfd_open(pid, 0);
+    switch (linux.errno(rc)) {
+        .SUCCESS => {},
+        // Already exited and reaped. EINVAL is the same for a reaped leader
+        // whose number lives on as the group id of a member still dying: the
+        // pid exists, but no process has it.
+        .SRCH, .INVAL => return,
+        else => return error.PidfdOpenFailed,
     }
-    try testing.expect(!pidAlive(pid));
-}
-
-fn isZombie(pid: i32) bool {
-    var buf: [64]u8 = undefined;
-    const path = std.fmt.bufPrintZ(&buf, "/proc/{d}/stat", .{pid}) catch return false;
-    var data: [512]u8 = undefined;
-    const fd = sys.openRead(path) orelse return true;
+    const fd: i32 = @intCast(rc);
     defer sys.closeFd(fd);
-    const n = sys.readSome(fd, &data) orelse return false;
-    const close = std.mem.lastIndexOfScalar(u8, data[0..n], ')') orelse return false;
-    return close + 2 < n and data[close + 2] == 'Z';
+    var fds = [_]linux.pollfd{.{ .fd = fd, .events = linux.POLL.IN, .revents = 0 }};
+    while (true) {
+        const ready = linux.poll(&fds, 1, 10_000);
+        switch (linux.errno(ready)) {
+            .SUCCESS => break,
+            .INTR => continue,
+            else => return error.PollFailed,
+        }
+    }
+    try testing.expect(fds[0].revents & linux.POLL.IN != 0);
 }
 
 /// Fails when the test process has any child left, running or zombie.
@@ -299,8 +309,8 @@ fn expectKilled(name: []const u8, script_text: []const u8, timeout_ms: i64) !voi
     try testing.expect(out == null);
     try testing.expect(monotonicMs() - started < timeout_ms + 1500);
     const pid = try readPid(pidfile);
-    // SIGKILL is delivered asynchronously; give the kernel a moment to tear
-    // the process down.
+    // The leader is reaped by `run`; a descendant exits on its own schedule
+    // (see `expectGone`).
     try expectGone(pid);
     try expectNoChildren();
 }
@@ -388,7 +398,9 @@ test "a failed SIGCHLD query returns null without launching or reading the saved
 }
 
 test "a helper that closes stdout and keeps running is killed at the deadline" {
-    try expectKilled("closer", "echo $$ > %s\nexec 1>&-\nsleep 30\n", 300);
+    // The `sleep` is recorded, not the leader: `expectNoChildren` already
+    // covers the leader, and the group kill must reach the descendant too.
+    try expectKilled("closer", "exec 1>&-\nsleep 30 &\necho $! > %s\nwait\n", 300);
 }
 
 test "a helper that floods its output is killed at the deadline" {
