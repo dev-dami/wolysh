@@ -623,8 +623,9 @@ pub const Lexer = struct {
             if (c == quote) break;
             if (c == '\n') self.line += 1;
             // `${...}` and `$(...)` are their own nesting level: quotes inside
-            // them belong to the inner construct, not to this string.
-            if (c == '$' and self.pos + 1 < self.src.len and
+            // them belong to the inner construct, not to this string. In
+            // single quotes nothing is special, as in Bash.
+            if (quote == '"' and c == '$' and self.pos + 1 < self.src.len and
                 (self.src[self.pos + 1] == '(' or self.src[self.pos + 1] == '{'))
             {
                 _ = self.skipExpansion();
@@ -947,6 +948,20 @@ test "quotes survive as words with quote characters" {
     try std.testing.expectEqualStrings("\"a b\"", t.text);
     const t2 = lx.next();
     try std.testing.expectEqualStrings("'c d'", t2.text);
+}
+
+test "single quotes make substitution openers literal" {
+    var lx = Lexer.init("echo 'a$(b' '${' done");
+    _ = lx.next();
+    try std.testing.expectEqualStrings("'a$(b'", lx.next().text);
+    try std.testing.expectEqualStrings("'${'", lx.next().text);
+    try std.testing.expectEqualStrings("done", lx.next().text);
+    var ex = Lexer.init("'a$(b' x");
+    ex.mode = .expr;
+    const t = ex.next();
+    try std.testing.expectEqual(Tag.squote, t.tag);
+    try std.testing.expectEqualStrings("a$(b", t.text);
+    try std.testing.expectEqualStrings("x", ex.next().text);
 }
 
 test "text adjacent to a quoted run stays in one word" {

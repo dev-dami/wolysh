@@ -135,6 +135,19 @@ class CoreCompatTests(unittest.TestCase):
                 self.assert_success(result)
                 self.assertEqual(result.stdout, expected)
 
+    def test_single_quotes_make_substitution_openers_literal_like_bash(self):
+        for script in (
+            "echo '$(' '${' 'x`'",
+            "echo 'a$(b' done",
+            "echo \"$(echo '$(')\"",
+            "let x = 'q$(r'; echo $x",
+        ):
+            with self.subTest(script=script):
+                bash_script = script.replace("let x = ", "x=")
+                expected = subprocess.run(["bash", "-c", bash_script], capture_output=True)
+                result = run_shell(script)
+                self.assertEqual((result.returncode, result.stdout, result.stderr), (expected.returncode, expected.stdout, expected.stderr))
+
     def test_oversized_brace_range_fails_loudly(self):
         result = run_shell("echo {1..99999999}; echo after")
         self.assertEqual(result.returncode, 0)

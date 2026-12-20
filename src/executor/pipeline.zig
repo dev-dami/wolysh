@@ -61,6 +61,8 @@ fn childExecute(ctx_ptr: *anyopaque) noreturn {
     payload.scope.apply() catch linux.exit(1);
     if (payload.autoload) {
         command.autoloadFunction(sh, payload.argv[0], payload.command_runtime.run_source);
+        // A file that ran `exit N` ends the stage with N; nothing else runs.
+        if (sh.should_exit) strict.exitChild(sh, sh.exit_code);
         if (!command.isInternal(sh, payload.argv[0])) {
             const arena = sh.scratch();
             const stage = launchStage(sh, arena, payload.argv, &.{}) catch linux.exit(126);
@@ -527,7 +529,12 @@ fn runSingle(
     const name = call_argv[0];
     const text = pipelineText(arena, &.{cmd}) catch name;
     strict.traceCommand(sh, call_argv);
-    command.autoloadFunction(sh, name, runtime.command.run_source);
+    // `name &` runs in a forked child, which sources the file itself (see
+    // makeStage), so the file cannot change this shell.
+    if (!background) {
+        command.autoloadFunction(sh, name, runtime.command.run_source);
+        if (sh.should_exit) return sh.exit_code;
+    }
 
     if (sh.interactive and std.mem.eql(u8, name, "cat") and !command.isInternal(sh, name) and
         catHasNothingToRead(call_argv[1..]) and sys.isTty(prepared.fds.in))

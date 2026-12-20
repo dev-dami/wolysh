@@ -1412,34 +1412,36 @@ pub const Shell = struct {
 
     /// Waits for every process in a foreground job, handing it the terminal
     /// first. Pids are zeroed as they are reaped, so a stopped job can be
-    /// resumed without losing track of the survivors.
+    /// resumed without losing track of the survivors. `wait`, `fg`,
+    /// `command NAME` and `parallel` use it.
     pub fn waitForeground(self: *Shell, job: *jobs.Job) WaitOutcome {
-        return self.waitJob(job, null, true);
+        return self.waitJob(job, null);
     }
 
     /// `waitForeground` that also records each process's status, in pipeline
     /// order, for PIPESTATUS and `set -o pipefail`.
-    ///
-    /// Without job control (a script, a subshell, a `parallel` worker) Bash
-    /// does not ask for stop reports on a foreground command: a child stopped
-    /// by the terminal's Ctrl-Z is simply waited on, because the whole group
-    /// stops with it. Reporting it would make this process SIGSTOP the shared
-    /// group on top of the job-control shell's own stop, and the job would be
-    /// stopped again right after `fg`'s SIGCONT.
     pub fn waitForegroundStages(self: *Shell, job: *jobs.Job, statuses: ?[]u8) WaitOutcome {
-        return self.waitJob(job, statuses, self.job_control);
+        return self.waitJob(job, statuses);
     }
 
-    /// Shared by `waitForeground`, which `wait` and `fg` use and which always
-    /// reports a stopped child (`wait %1` returns 128+SIGSTOP as in Bash), and
-    /// `waitForegroundStages`.
-    fn waitJob(self: *Shell, job: *jobs.Job, statuses: ?[]u8, untraced: bool) WaitOutcome {
+    /// The `waitpid` flags that ask for stop reports. Only a shell with job
+    /// control asks, as in Bash: without it (a script, `-c`, a subshell, a
+    /// `parallel` worker) a stopped child just stays stopped and is waited
+    /// on until it exits, so `kill -CONT` lets it finish with its own status.
+    /// Reporting the stop would also make this process SIGSTOP a group it
+    /// shares with an interactive shell, stopping the job again right after
+    /// that shell's `fg` sent SIGCONT.
+    fn stopReports(self: *const Shell) u32 {
+        return if (self.job_control) linux.W.UNTRACED else 0;
+    }
+
+    fn waitJob(self: *Shell, job: *jobs.Job, statuses: ?[]u8) WaitOutcome {
         self.giveTerminal(job.pgid);
 
         var last_status: u8 = job.status;
         var last_signal: ?u32 = job.signal;
         var stopped_signal: ?u32 = null;
-        const wait_flags: u32 = if (untraced) linux.W.UNTRACED else 0;
+        const wait_flags = self.stopReports();
 
         while (true) {
             var reaped_any = false;
@@ -1626,7 +1628,7 @@ pub const Shell = struct {
 
             for (job.pids, 0..) |*pid, idx| {
                 if (pid.* == 0) continue;
-                const st = proc.waitPid(pid.*, linux.W.NOHANG | linux.W.UNTRACED) orelse continue;
+                const st = proc.waitPid(pid.*, linux.W.NOHANG | self.stopReports()) orelse continue;
                 switch (st.kind) {
                     .exited, .signaled => {
                         if (idx + 1 == job.pids.len) {
@@ -1705,7 +1707,8 @@ pub const Shell = struct {
     /// Block in the kernel until a child changes state, preserving statuses
     /// for jobs other than the one a caller is waiting for.
     pub fn waitJobEvent(self: *Shell) bool {
-        const event = proc.waitAny(linux.W.UNTRACED | linux.W.CONTINUED) orelse return false;
+        const continued: u32 = if (self.job_control) linux.W.CONTINUED else 0;
+        const event = proc.waitAny(self.stopReports() | continued) orelse return false;
         for (self.jobs.jobs.items) |*job| {
             for (job.pids, 0..) |*pid, index| {
                 if (pid.* != event.pid) continue;
