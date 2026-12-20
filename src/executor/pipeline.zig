@@ -80,7 +80,10 @@ fn childExecute(ctx_ptr: *anyopaque) noreturn {
 pub fn runChain(sh: *Shell, chain: ast.Pipeline, runtime: Runtime) u8 {
     // `a && b &` runs the whole list in the background, as Bash does, and
     // a backgrounded list is never exec'd in place.
-    if (chain.links.len != 0 and chain.links[chain.links.len - 1].pipeline.background) {
+    // A backgrounded `time cmd &` does too: the child prints the report when
+    // the job ends, not the parent at once.
+    const timed_background = chain.links.len == 0 and chain.background and chain.time != .none and chain.commands.len != 0;
+    if (timed_background or (chain.links.len != 0 and chain.links[chain.links.len - 1].pipeline.background)) {
         sh.exec_candidate = false;
         return startBackgroundChain(sh, chain, runtime);
     }
@@ -124,8 +127,8 @@ fn runLink(sh: *Shell, link: ast.Pipeline, more_follow: bool, runtime: Runtime) 
 fn startBackgroundChain(sh: *Shell, chain: ast.Pipeline, runtime: Runtime) u8 {
     const arena = sh.scratch();
     const links = arena.dupe(ast.ChainLink, chain.links) catch return runtime.expression_error(sh, error.OutOfMemory);
-    links[links.len - 1].pipeline.background = false;
     var whole = chain;
+    if (links.len != 0) links[links.len - 1].pipeline.background = false else whole.background = false;
     whole.links = links;
     const stmts = arena.alloc(ast.Stmt, 1) catch return runtime.expression_error(sh, error.OutOfMemory);
     stmts[0] = .{ .pipeline = whole };
