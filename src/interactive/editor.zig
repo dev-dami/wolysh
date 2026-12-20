@@ -563,6 +563,17 @@ pub const Editor = struct {
     hint_line: std.ArrayList(u8) = .empty,
     hint_text: std.ArrayList(u8) = .empty,
     hint_known: bool = false,
+    /// The one prediction an edit gets: the history suggestion and the
+    /// confidence tier, worked out once for `pred_line` and read by both the
+    /// inline hint and the live list.
+    pred_line: std.ArrayList(u8) = .empty,
+    pred_known: bool = false,
+    pred_hist: ?usize = null,
+    /// The tier was low, so completion may not extend the line inline.
+    pred_low: bool = false,
+    /// Test hooks: how many times history ranking and candidate building ran.
+    hist_ranks: usize = 0,
+    candidate_builds: usize = 0,
     /// The glob preview for the word it was worked out for, so a redraw of
     /// the same word lists no directory again.
     glob_word: std.ArrayList(u8) = .empty,
@@ -603,6 +614,7 @@ pub const Editor = struct {
         self.glob_text.deinit(gpa);
         self.before.deinit(gpa);
         self.hint_line.deinit(gpa);
+        self.pred_line.deinit(gpa);
         self.hint_text.deinit(gpa);
         self.vi.deinit(gpa);
         self.closeMenu();
@@ -629,6 +641,7 @@ pub const Editor = struct {
         self.clearUndo();
         self.vi.reset();
         self.hint_known = false;
+        self.pred_known = false;
         self.glob_known = false;
         self.recall_used = false;
         self.hint_hist = null;
@@ -2154,7 +2167,7 @@ pub const Editor = struct {
             return null;
         }
 
-        if (self.sh.hist.suggest(self.buf.items, self.sh.cwd, self.sh.config.suggest)) |index| {
+        if (self.prediction()) |index| {
             if (self.hint_hist != index) {
                 self.hint_hist = index;
                 self.hint_taken = false;
@@ -2164,11 +2177,28 @@ pub const Editor = struct {
         return self.completionHint();
     }
 
+    /// The history suggestion for the line as it stands, ranked once per
+    /// edit: the inline hint and the live list share it.
+    fn prediction(self: *Editor) ?usize {
+        if (self.pred_known and std.mem.eql(u8, self.pred_line.items, self.buf.items)) return self.pred_hist;
+        self.pred_known = false;
+        self.pred_line.clearRetainingCapacity();
+        self.pred_line.appendSlice(self.sh.gpa, self.buf.items) catch return null;
+        self.pred_known = true;
+        self.pred_low = false;
+        self.hint_known = false;
+        self.hist_ranks += 1;
+        self.pred_hist = self.sh.hist.suggest(self.buf.items, self.sh.cwd, self.sh.config.suggest);
+        return self.pred_hist;
+    }
+
     /// What Tab would insert when that is unambiguous, as the hint when
-    /// history has none, as fish shows it.
+    /// history has none, as fish shows it. The low tier shows none.
     fn completionHint(self: *Editor) ?[]const u8 {
         // The open menu already shows what Tab offers.
         if (!self.sh.config.completion or self.menu != null) return null;
+        _ = self.prediction();
+        if (self.pred_low) return null;
         const gpa = self.sh.gpa;
         if (self.hint_known and std.mem.eql(u8, self.hint_line.items, self.buf.items)) {
             return if (self.hint_text.items.len > 0) self.hint_text.items else null;
@@ -2180,6 +2210,7 @@ pub const Editor = struct {
 
         var arena_state = std.heap.ArenaAllocator.init(gpa);
         defer arena_state.deinit();
+        self.candidate_builds += 1;
         const hint = (complete.suggest(self.sh, arena_state.allocator(), self.buf.items) catch return null) orelse "";
         self.hint_text.appendSlice(gpa, hint) catch return null;
         self.hint_known = true;
@@ -2326,17 +2357,24 @@ pub const Editor = struct {
         var arena_state = std.heap.ArenaAllocator.init(self.sh.gpa);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
+        const hist_index = self.prediction();
+        self.candidate_builds += 1;
         var result = complete.live(self.sh, arena, self.buf.items) catch return;
+        self.keepHint(complete.hintOf(result, self.buf.items) orelse "");
         if (result.items.len == 0) return;
         const typed = self.buf.items[result.start..];
         if (result.items.len == 1 and std.mem.startsWith(u8, result.items[0], typed)) return;
         if (self.sh.config.autocomplete == .auto) {
             const ranked = self.sh.config.autosuggest and blk: {
-                const index = self.sh.hist.suggest(self.buf.items, self.sh.cwd, self.sh.config.suggest) orelse break :blk false;
+                const index = hist_index orelse break :blk false;
                 break :blk confidence.historyDominates(result.items, self.buf.items, result.start, self.sh.hist.get(index));
             };
             const shown = was_shown and self.live_start == result.start;
-            if (confidence.classify(result.items, typed, ranked, self.sh.config.autocomplete_rows, shown) != .medium) return;
+            const tier = confidence.classify(result.items, typed, ranked, self.sh.config.autocomplete_rows, shown);
+            // Too many candidates to list also means none to extend the line
+            // with; a history suggestion is unaffected.
+            self.pred_low = tier == .low;
+            if (tier != .medium) return;
         }
         self.live_shown = true;
         self.live_start = result.start;
@@ -2349,6 +2387,18 @@ pub const Editor = struct {
         self.menu_live = true;
         self.menu.?.hidden = total - result.items.len;
         self.decorateMenu(arena, result);
+    }
+
+    /// Keeps the inline completion hint worked out from the live candidates,
+    /// so the redraw builds none of its own.
+    fn keepHint(self: *Editor, hint: []const u8) void {
+        const gpa = self.sh.gpa;
+        self.hint_line.clearRetainingCapacity();
+        self.hint_text.clearRetainingCapacity();
+        self.hint_known = false;
+        self.hint_line.appendSlice(gpa, self.buf.items) catch return;
+        self.hint_text.appendSlice(gpa, hint) catch return;
+        self.hint_known = true;
     }
 
     fn wantsLive(self: *Editor) bool {
@@ -3259,4 +3309,68 @@ test "frame diff falls back near the margin and across rows" {
     // The changed part holds a line break (a multi-line buffer).
     try testing.expect(diffOutput(&buf, "$ a", "$ a\r\n> b", 3, 3, 80) == null);
     try testing.expect(diffOutput(&buf, "$ a\r\n> b", "$ a\r\n> bc", 3, 3, 80) != null);
+}
+
+fn lowTierFixture(sh: *Shell) !void {
+    const names = [_][]const u8{ "ZQ_01", "ZQ_02", "ZQ_03", "ZQ_04", "ZQ_05", "ZQ_06", "ZQ_07", "ZQ_08", "ZQ_09", "ZQ_10", "ZQ_11", "ZQ_12" };
+    for (names) |name| try sh.setVar(name, .{ .string = "x" });
+}
+
+test "the low confidence tier shows no inline completion extension" {
+    var sh = try Shell.initBare(testing.allocator);
+    defer sh.deinit();
+    try lowTierFixture(&sh);
+    sh.config.autocomplete = .auto;
+
+    var ed = Editor.init(&sh, -1, -1);
+    defer ed.deinit();
+
+    ed.setLine("echo $Z");
+    ed.refreshLive(true);
+    try testing.expect(ed.menu == null);
+    try testing.expect(ed.currentSuggestion() == null);
+
+    // The same line with the list switched off keeps the inline extension.
+    sh.config.autocomplete = .tab;
+    var plain = Editor.init(&sh, -1, -1);
+    defer plain.deinit();
+    plain.setLine("echo $Z");
+    plain.refreshLive(true);
+    try testing.expectEqualStrings("Q_", plain.currentSuggestion().?);
+}
+
+test "a history suggestion still shows inline in the low tier" {
+    var sh = try Shell.initBare(testing.allocator);
+    defer sh.deinit();
+    try lowTierFixture(&sh);
+    try sh.hist.add(sh.gpa, "echo $ZQ_07 done");
+    sh.config.autocomplete = .auto;
+
+    var ed = Editor.init(&sh, -1, -1);
+    defer ed.deinit();
+    ed.setLine("echo $Z");
+    ed.refreshLive(true);
+    try testing.expectEqualStrings("Q_07 done", ed.currentSuggestion().?);
+}
+
+test "one edit ranks history and builds candidates once" {
+    var sh = try Shell.initBare(testing.allocator);
+    defer sh.deinit();
+    try lowTierFixture(&sh);
+    sh.config.autocomplete = .auto;
+
+    var ed = Editor.init(&sh, -1, -1);
+    defer ed.deinit();
+    ed.setLine("echo $Z");
+    ed.refreshLive(true);
+    _ = ed.currentSuggestion();
+    _ = ed.currentSuggestion();
+    try testing.expectEqual(@as(usize, 1), ed.hist_ranks);
+    try testing.expectEqual(@as(usize, 1), ed.candidate_builds);
+    // Another edit is another prediction.
+    ed.setLine("echo $ZQ_0");
+    ed.refreshLive(true);
+    _ = ed.currentSuggestion();
+    try testing.expectEqual(@as(usize, 2), ed.hist_ranks);
+    try testing.expectEqual(@as(usize, 2), ed.candidate_builds);
 }
