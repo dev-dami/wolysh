@@ -19,6 +19,7 @@ const login = @import("login.zig");
 const universal = @import("universal.zig");
 const stdin_script = @import("stdin_script.zig");
 const histexpand = @import("interactive/histexpand.zig");
+const recover = @import("interactive/recover.zig");
 const agent = @import("agent/cli.zig");
 const update = @import("update.zig");
 const config_cmd = @import("config_cmd.zig");
@@ -536,6 +537,8 @@ fn runRepl(sh: *Shell, gpa: std.mem.Allocator, no_config: bool) u8 {
         }
         if (entry) |stored| finishHistory(sh, stored, status, monotonicMillis() -| started, &history_error_reported);
         session.afterCommand(status);
+        // Before the next prompt: what to try after a failure, on stderr.
+        recover.report(sh, 2, line, status);
         // `let prompt = ...` or `let autosuggest = false` should take effect
         // on the very next prompt.
         sh.applyConfig();

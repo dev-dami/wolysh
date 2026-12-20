@@ -224,6 +224,8 @@ pub fn commandNotFoundMessage(sh: *Shell, arena: std.mem.Allocator, name: []cons
         break :blk found;
     };
     if (matches.len > 0) {
+        // The failure hints skip a name this line already corrected.
+        command_suggest.noteInlineSuggestion(name);
         try message.appendSlice(arena, "wsh: did you mean: ");
         for (matches, 0..) |match, index| {
             if (index != 0) try message.appendSlice(arena, ", ");

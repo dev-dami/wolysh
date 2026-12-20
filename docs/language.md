@@ -342,6 +342,36 @@ once per session.
 | `cargo`, `zig` | Subcommands from `cargo --list` / `zig help`, the options of a subcommand, and `zig build` steps |
 | `systemctl` | Subcommands, and units with their descriptions (`--user` is honoured) |
 
+### Failure hints
+
+When an interactive command fails, wsh prints at most two dim lines between
+its output and the next prompt, naming the next step. Hints never run
+anything: they only say what you could type.
+
+| When | Hint |
+| --- | --- |
+| Exit 127, and the distribution's `command-not-found` handler is installed | `<name> is not installed — apt install <package>` |
+| Exit 127, with no inline correction | `did you mean <command>?` |
+| Exit 126, or a command word naming a file without an executable bit | `./x is not executable — chmod +x ./x` |
+| A failed `cd` or `pushd` | `no directory srcc — did you mean src?`, the closest existing sibling directory |
+| A failure while a port in the arguments or in `$PORT` is listening | `port 3000 is used by node (pid 2841) — ports 3000 for details` |
+| `git ...` with exit 128 where the directory has no `.git` above it | `not a git repository — git init starts one` |
+
+The rows are in the order the rules are considered, and nothing is printed
+when none applies. A name the shell already corrected inline is not repeated, and
+the package lookup only runs when there is nothing to suggest. The port rule
+reads the arguments themselves (`PORT=3000`, `-p 3000`, `--port 3000`,
+`--port=3000` and `:3000` anywhere) and the shell's `$PORT`; `ports` shows
+the full table. `let recovery_hints = false` turns hints off.
+
+`ports [PORT...]` lists the TCP sockets in LISTEN state, from `/proc`, as
+port, pid and command, in port order; with operands it shows only those
+ports and exits 1 when nothing listens on them:
+
+```sh
+ports 3000
+```
+
 `jobs`, `fg`, `bg`, and `wait` support `%1`, `%+`, and command prefixes.
 Foreground jobs receive the terminal and run in their own process groups.
 `wait -n` blocks until a job completes; optional operands limit which jobs it
@@ -366,7 +396,7 @@ abbreviation in command position as a valid command. Scripts and `wsh -c`
 accept the builtin, but nothing expands there.
 
 Builtins include `cd`, `pwd`, `echo`, `print`, `printf`, `exit`, `export`,
-`unset`, `alias`, `unalias`, `abbr`, `jobs`, `fg`, `bg`, `wait`, `parallel`, `out`, `history`, `read`,
+`unset`, `alias`, `unalias`, `abbr`, `jobs`, `fg`, `bg`, `wait`, `parallel`, `out`, `ports`, `history`, `read`,
 `test`, `source`, `eval`, `shift`, `type`, `command`, `builtin`, `local`,
 `readonly`, `trap`, `umask`, `kill`, `exec`, `pushd`, `popd`, `dirs`, `fc`,
 `enable`, `bind`, `caller`, `compopt`, `suspend`, and `:`.

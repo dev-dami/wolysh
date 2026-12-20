@@ -51,6 +51,9 @@ pub const Config = struct {
     /// (`let node_switch = false` turns it off).
     node_switch: bool = true,
     git_prompt: bool = true,
+    /// Print up to two dim lines naming the next step after an interactive
+    /// command fails (`let recovery_hints = false` turns it off).
+    recovery_hints: bool = true,
     history_limit: usize = 5000,
 };
 
@@ -1517,6 +1520,7 @@ pub const Shell = struct {
             },
             .node_bin => self.config.node_bin = v.truthy(),
             .node_switch => self.config.node_switch = v.truthy(),
+            .recovery_hints => self.config.recovery_hints = v.truthy(),
             .history_limit => {
                 if (v.asInt()) |n| {
                     if (n > 0) {

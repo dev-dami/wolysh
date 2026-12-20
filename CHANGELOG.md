@@ -50,6 +50,18 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
   like fish's `fish_add_path`. `path add` skips directories already on PATH
   and, without `--session`, keeps them in the universal variable
   `wsh_user_paths`, which every interactive shell puts on PATH at startup.
+- Failure hints: after an interactive command fails, up to two dim lines name
+  the next step before the prompt. A missing command gets the package the
+  distribution's `command-not-found` handler names, or the closest known
+  command when the shell has not corrected it inline; a file without an
+  executable bit gets the `chmod +x` it needs; a failed `cd` gets the closest
+  sibling directory; a failure while a port in the arguments or in `$PORT` is
+  listening gets the process holding it; `git` outside a repository gets
+  `git init`. Nothing is ever run for a hint, and `let recovery_hints = false`
+  turns them off.
+- `ports [PORT...]` lists the TCP sockets in LISTEN state with their port, pid
+  and command, read from `/proc`. With operands it shows only those ports and
+  exits 1 when none of them is listening.
 
 ## [0.7.0] - 2026-12-01
 
