@@ -494,12 +494,27 @@ fn runHandler(arena: std.mem.Allocator, sh: *Shell, handler: []const u8, name: [
         out.appendSlice(arena, buf[0..n]) catch break;
     }
     sys.closeFd(fds[0]);
-    // A handler that stalled, or that wrote too much and kept running, would
-    // block the wait below.
-    if (timed_out or out.items.len >= max_output) _ = linux.kill(launched.pids[0], .KILL);
-    _ = proc.waitPid(launched.pids[0], 0);
-    if (timed_out) return null;
+    // The deadline is enforced on the process, not the pipe: a handler that
+    // closed stdout, or wrote too much, may still be running. Wait for it
+    // without blocking, then kill and reap.
+    const exited = reapBy(launched.pids[0], deadline);
+    if (timed_out or !exited) return null;
     return out.items;
+}
+
+/// Waits for `pid` with `WNOHANG` until `deadline` (monotonic ms). A child
+/// still running then is killed with SIGKILL and reaped. True when it exited
+/// on its own in time. Never makes a blocking wait before the kill.
+fn reapBy(pid: i32, deadline: u64) bool {
+    while (true) {
+        if (proc.waitPid(pid, linux.W.NOHANG) != null) return true;
+        if (monotonicMs() >= deadline) break;
+        const nap = linux.timespec{ .sec = 0, .nsec = 2_000_000 };
+        _ = linux.nanosleep(&nap, null);
+    }
+    _ = linux.kill(pid, .KILL);
+    _ = proc.waitPid(pid, 0);
+    return false;
 }
 
 /// The package named in a `command-not-found` report. Ubuntu says
@@ -752,6 +767,39 @@ test "a handler that stalls is killed after the timeout" {
     // A handler that answers in time is still read.
     const quick = runHandler(arena, &fixture.sh, "/bin/echo", "apt install sl", 2000).?;
     try testing.expectEqualStrings("apt install sl\n", quick);
+}
+
+/// Writes `text` as a script under /tmp and returns its path.
+fn scriptFile(arena: std.mem.Allocator, name: []const u8, text: []const u8) ![:0]const u8 {
+    const path = try std.fmt.allocPrintSentinel(arena, "/tmp/wsh-rec-{d}-{s}", .{ linux.getpid(), name }, 0);
+    if (!fs.writeFile(path, text)) return error.WriteFailed;
+    return path;
+}
+
+test "a handler that closes stdout and keeps running is killed at the deadline" {
+    var fixture = try Fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena();
+    const script = try scriptFile(arena, "closer.sh", "exec 1>&-\nsleep 30\n");
+    defer _ = linux.unlink(script.ptr);
+    const started = monotonicMs();
+    const output = runHandler(arena, &fixture.sh, "/bin/sh", script, 300);
+    const elapsed = monotonicMs() - started;
+    try testing.expect(output == null);
+    try testing.expect(elapsed < 1500);
+}
+
+test "a handler that floods its output is killed at the deadline" {
+    var fixture = try Fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena();
+    const script = try scriptFile(arena, "flood.sh", "trap '' PIPE\nwhile :; do echo xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx 2>/dev/null; done\n");
+    defer _ = linux.unlink(script.ptr);
+    const started = monotonicMs();
+    const output = runHandler(arena, &fixture.sh, "/bin/sh", script, 300);
+    const elapsed = monotonicMs() - started;
+    try testing.expect(output == null);
+    try testing.expect(elapsed < 1500);
 }
 
 test "the package lookup reads the name the handler prints" {
