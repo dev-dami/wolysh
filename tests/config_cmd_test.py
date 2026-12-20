@@ -123,6 +123,24 @@ class ConfigCommandTests(unittest.TestCase):
         self.assertFalse(mark.exists(), "a config value was executed")
         self.assertIn(f"$(touch {mark})|`touch {mark}`|it's $(touch {mark})", r.stdout, r.stderr)
 
+    def test_set_refuses_to_replace_an_unreadable_config(self):
+        self.config.parent.mkdir(parents=True)
+        self.config.mkdir()  # a directory where the file should be: open or read fails
+        r = self.wsh("set", "git_prompt", "false")
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("cannot read", r.stderr)
+        self.assertTrue(self.config.is_dir())
+        self.assertEqual(self.wsh("unset", "git_prompt").returncode, 1)
+
+    def test_set_refuses_to_truncate_an_oversized_config(self):
+        self.config.parent.mkdir(parents=True)
+        big = "# pad\n" * (3 << 20) + "alias keep = ls\n"  # about 21 MiB
+        self.config.write_text(big)
+        r = self.wsh("set", "git_prompt", "false")
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("too large", r.stderr)
+        self.assertEqual(self.config.read_text(), big)
+
     def test_help_lists_the_subcommand(self):
         r = subprocess.run([str(SHELL), "--help"], capture_output=True, text=True, timeout=20)
         self.assertIn("wsh config", r.stdout)

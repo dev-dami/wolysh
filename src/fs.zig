@@ -168,6 +168,34 @@ pub fn readFileAlloc(allocator: std.mem.Allocator, path: [:0]const u8, max: usiz
     return try out.toOwnedSlice(allocator);
 }
 
+pub const ReadError = error{ OutOfMemory, Unreadable, TooLarge };
+
+/// Reads a whole file that a caller is about to rewrite. A missing file is an
+/// empty one; any other open or read failure (a directory, no permission, an
+/// I/O error) or a file over `max` is an error, so the caller never replaces
+/// content it could not see in full.
+pub fn readFileChecked(allocator: std.mem.Allocator, path: [:0]const u8, max: usize) ReadError![]u8 {
+    const rc = linux.openat(linux.AT.FDCWD, path.ptr, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
+    switch (linux.errno(rc)) {
+        .SUCCESS => {},
+        .NOENT => return allocator.alloc(u8, 0),
+        else => return error.Unreadable,
+    }
+    const fd: sys.fd_t = @intCast(rc);
+    defer _ = linux.close(fd);
+
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    var buf: [8192]u8 = undefined;
+    while (true) {
+        const n = sys.readSome(fd, &buf) orelse return error.Unreadable;
+        if (n == 0) break;
+        if (out.items.len + n > max) return error.TooLarge;
+        try out.appendSlice(allocator, buf[0..n]);
+    }
+    return out.toOwnedSlice(allocator);
+}
+
 pub fn writeFile(path: [:0]const u8, bytes: []const u8) bool {
     const fd = sys.openWrite(path.ptr, false) orelse return false;
     defer _ = linux.close(fd);

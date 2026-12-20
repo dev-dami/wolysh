@@ -126,13 +126,26 @@ pub fn configPath(arena: Allocator, envp: Envp) Allocator.Error!?[]const u8 {
     return try std.fmt.allocPrint(arena, "{s}/.config/wsh/config", .{home});
 }
 
-fn readConfig(arena: Allocator, path: []const u8) Allocator.Error![]const u8 {
+/// The config's text; empty when it does not exist. Null, after saying why,
+/// when it exists but cannot be read in full: a `set` must not then replace
+/// it with one line.
+fn readConfig(arena: Allocator, path: []const u8) Allocator.Error!?[]const u8 {
     const z = try arena.dupeZ(u8, path);
-    return (fs.readFileAlloc(arena, z, 16 << 20) catch return error.OutOfMemory) orelse "";
+    return fs.readFileChecked(arena, z, 16 << 20) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.Unreadable => {
+            _ = fail(try std.fmt.allocPrint(arena, "cannot read {s}; left untouched", .{path}));
+            return null;
+        },
+        error.TooLarge => {
+            _ = fail(try std.fmt.allocPrint(arena, "{s} is too large to rewrite (over 16 MiB); left untouched", .{path}));
+            return null;
+        },
+    };
 }
 
 fn list(arena: Allocator, path: []const u8) Allocator.Error!u8 {
-    const content = try readConfig(arena, path);
+    const content = (try readConfig(arena, path)) orelse return 1;
     var out: std.ArrayList(u8) = .empty;
     try out.print(arena, "{s:<14} {s:<10} {s:<9} {s}\n", .{ "NAME", "VALUE", "DEFAULT", "DESCRIPTION" });
     var any_computed = false;
@@ -159,7 +172,7 @@ fn list(arena: Allocator, path: []const u8) Allocator.Error!u8 {
 }
 
 fn get(arena: Allocator, path: []const u8, setting: settings.Setting) Allocator.Error!u8 {
-    const content = try readConfig(arena, path);
+    const content = (try readConfig(arena, path)) orelse return 1;
     var text: []const u8 = setting.default;
     if (settings.find(content, setting.name())) |found| {
         text = if (found.literal) try settings.unescape(arena, found) else found.raw;
@@ -171,7 +184,7 @@ fn get(arena: Allocator, path: []const u8, setting: settings.Setting) Allocator.
 }
 
 fn setValue(arena: Allocator, path: []const u8, setting: settings.Setting, value: []const u8) Allocator.Error!u8 {
-    const content = try readConfig(arena, path);
+    const content = (try readConfig(arena, path)) orelse return 1;
     const line = try settings.formatLine(arena, setting, value);
     const updated = try settings.set(arena, content, setting.name(), line);
     if (!try writeConfig(arena, path, updated)) return fail("cannot write the configuration file");
@@ -180,7 +193,7 @@ fn setValue(arena: Allocator, path: []const u8, setting: settings.Setting, value
 }
 
 fn unsetValue(arena: Allocator, path: []const u8, setting: settings.Setting) Allocator.Error!u8 {
-    const content = try readConfig(arena, path);
+    const content = (try readConfig(arena, path)) orelse return 1;
     const updated = try settings.unset(arena, content, setting.name()) orelse {
         sys.writeStr(1, try std.fmt.allocPrint(arena, "{s} is not set in {s}\n", .{ setting.name(), path }));
         return 0;

@@ -228,6 +228,27 @@ class CrossSession(UniversalCase):
             two.close()
 
 
+class UniversalUnreadableStore(UniversalCase):
+    def test_a_store_that_cannot_be_read_is_not_replaced(self):
+        self.store.parent.mkdir(parents=True)
+        self.store.mkdir()  # a directory where the file should be
+        r = self.wsh("universal A=1")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertTrue(self.store.is_dir())
+        r = self.wsh("universal -e A")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertTrue(self.store.is_dir())
+
+    def test_an_oversized_store_is_not_truncated(self):
+        self.store.parent.mkdir(parents=True)
+        pad = "KEEP\tx\n" * 1300000  # about 8.7 MiB, over the read limit
+        self.store.write_text(pad)
+        before = self.store.stat().st_size
+        r = self.wsh("universal A=1")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(self.store.stat().st_size, before)
+
+
 if __name__ == "__main__":
     if not SHELL.exists():
         print(f"error: {SHELL} does not exist - run `zig build -Doptimize=ReleaseFast` first")

@@ -128,11 +128,18 @@ pub fn serialize(arena: Allocator, entries: []Entry) Allocator.Error![]const u8 
     return out.items;
 }
 
-/// The stored variables; none when the file is missing.
-pub fn readEntries(sh: *const Shell, arena: Allocator) Allocator.Error![]Entry {
+pub const ReadError = error{ OutOfMemory, StoreUnreadable };
+
+/// The stored variables; none when the file is missing. A file that exists
+/// but cannot be read in full is an error, so a write never replaces a store
+/// it could not see.
+pub fn readEntries(sh: *const Shell, arena: Allocator) ReadError![]Entry {
     const path = storePath(sh, arena) orelse return &.{};
     const z = try arena.dupeZ(u8, path);
-    const data = (fs.readFileAlloc(arena, z, 8 << 20) catch return &.{}) orelse return &.{};
+    const data = fs.readFileChecked(arena, z, 8 << 20) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.Unreadable, error.TooLarge => return error.StoreUnreadable,
+    };
     return parse(arena, data);
 }
 
@@ -257,7 +264,14 @@ pub fn refresh(sh: *Shell) void {
     sync(sh);
 }
 
-pub const StoreError = error{ ReadonlyVariable, CannotWrite };
+pub const StoreError = error{ ReadonlyVariable, CannotWrite, StoreUnreadable };
+
+fn readFailure(err: ReadError) StoreError {
+    return switch (err) {
+        error.OutOfMemory => error.CannotWrite,
+        error.StoreUnreadable => error.StoreUnreadable,
+    };
+}
 
 /// Sets a stored variable and the shell's copy. `exported` null keeps the
 /// variable's present export state. `to_path` false skips the PATH update
@@ -267,7 +281,7 @@ pub fn set(sh: *Shell, name: []const u8, value: []const u8, exported: ?bool, to_
     var arena_state = std.heap.ArenaAllocator.init(sh.gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const entries = readEntries(sh, arena) catch return error.CannotWrite;
+    const entries = readEntries(sh, arena) catch |err| return readFailure(err);
     var list: std.ArrayList(Entry) = .fromOwnedSlice(entries);
     var export_now = exported orelse false;
     if (indexOf(list.items, name)) |i| {
@@ -294,7 +308,7 @@ pub fn erase(sh: *Shell, name: []const u8, to_path: bool) StoreError!bool {
     var arena_state = std.heap.ArenaAllocator.init(sh.gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const entries = readEntries(sh, arena) catch return error.CannotWrite;
+    const entries = readEntries(sh, arena) catch |err| return readFailure(err);
     var list: std.ArrayList(Entry) = .empty;
     var found = false;
     for (entries) |e| {

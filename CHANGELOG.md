@@ -112,6 +112,10 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
   `$(cmd)` or a backtick ran the next time the config was read. Values are now
   written single-quoted and never run; a `prompt` still expands its variables
   when it is drawn.
+- `wsh config set|unset` and `universal` no longer replace a config file or
+  universal store they could not read in full (a permission error, or over
+  16 MiB and 8 MiB). They exit 1 and leave the file untouched; a missing file
+  still counts as empty.
 
 ## [0.7.0] - 2026-12-01
 

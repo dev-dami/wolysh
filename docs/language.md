@@ -561,7 +561,10 @@ the file is never half written. A mistyped name suggests the closest one and
 exits with status 2, as does an invalid value. Text values are written
 single-quoted (a `'` inside becomes `' + "'" + '`), so the config never runs
 `$(...)`, backticks or `$variables` in them; a custom `prompt` still expands
-those when the prompt is drawn.
+those when the prompt is drawn. If the file exists but cannot be read in
+full (a permission error, or over 16 MiB), `set` and `unset` exit with
+status 1 and leave it untouched. The universal-variable store is guarded the
+same way (over 8 MiB).
 
 Values are read from top-level `let NAME = value` lines only; the file is not
 run. A value set inside an `if`, a function or a sourced file, or one computed
