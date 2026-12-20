@@ -46,19 +46,39 @@ pub fn run(
     // the moment it exits, so its pid, and the group id, would stop being
     // ours before the kill. Keep it a zombie for the whole call.
     var saved: linux.Sigaction = undefined;
-    var swapped = false;
-    if (linux.errno(linux.sigaction(.CHLD, null, &saved)) == .SUCCESS) {
-        const ignored = saved.handler.handler == linux.SIG.IGN;
-        if (ignored or saved.flags & linux.SA.NOCLDWAIT != 0) {
-            var dfl = std.mem.zeroes(linux.Sigaction);
-            dfl.handler = .{ .handler = linux.SIG.DFL };
-            swapped = linux.errno(linux.sigaction(.CHLD, &dfl, null)) == .SUCCESS;
-        }
-    }
+    const swapped = switch (prepareChld(
+        linux.errno(linux.sigaction(.CHLD, null, &saved)) == .SUCCESS,
+        saved.handler.handler == linux.SIG.IGN or saved.flags & linux.SA.NOCLDWAIT != 0,
+        setChldDefault,
+    )) {
+        // Auto-reaping cannot be ruled out or switched off: launching would
+        // let the kernel reap the leader before the kill, so the helper is
+        // unavailable instead.
+        .unavailable => return null,
+        .unchanged => false,
+        .swapped => true,
+    };
     defer if (swapped) {
         _ = linux.sigaction(.CHLD, &saved, null);
     };
     return runLeader(arena, path, argv, envp, options);
+}
+
+const ChldPlan = enum { unchanged, swapped, unavailable };
+
+/// Decides what to do about the SIGCHLD disposition: leave it when it is
+/// known not to auto-reap, switch it to the default when it does, and give up
+/// when it cannot be read or cannot be switched.
+fn prepareChld(query_ok: bool, auto_reaps: bool, set_default: *const fn () bool) ChldPlan {
+    if (!query_ok) return .unavailable;
+    if (!auto_reaps) return .unchanged;
+    return if (set_default()) .swapped else .unavailable;
+}
+
+fn setChldDefault() bool {
+    var dfl = std.mem.zeroes(linux.Sigaction);
+    dfl.handler = .{ .handler = linux.SIG.DFL };
+    return linux.errno(linux.sigaction(.CHLD, &dfl, null)) == .SUCCESS;
 }
 
 fn runLeader(
@@ -309,14 +329,27 @@ test "with SIGCHLD ignored the leader is still ours and the group is killed" {
     while (pidAlive(pid) and tries < 100) : (tries += 1) {
         _ = linux.nanosleep(&.{ .sec = 0, .nsec = 5_000_000 }, null);
     }
-    const alive = pidAlive(pid);
-    _ = linux.kill(pid, .KILL);
-    try testing.expect(!alive);
+    try testing.expect(!pidAlive(pid));
     // The leader was reaped by us, and the ignore is back.
     try expectNoChildren();
     var now: linux.Sigaction = undefined;
     _ = linux.sigaction(.CHLD, null, &now);
     try testing.expect(now.handler.handler == linux.SIG.IGN);
+}
+
+fn failSet() bool {
+    return false;
+}
+
+fn okSet() bool {
+    return true;
+}
+
+test "an unreadable or unswitchable SIGCHLD disposition makes the helper unavailable" {
+    try testing.expectEqual(ChldPlan.unavailable, prepareChld(false, false, okSet));
+    try testing.expectEqual(ChldPlan.unavailable, prepareChld(true, true, failSet));
+    try testing.expectEqual(ChldPlan.swapped, prepareChld(true, true, okSet));
+    try testing.expectEqual(ChldPlan.unchanged, prepareChld(true, false, failSet));
 }
 
 test "a helper that closes stdout and keeps running is killed at the deadline" {
