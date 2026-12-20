@@ -159,12 +159,15 @@ class AutoloadEditorTests(unittest.TestCase):
         s.buf = b""
         s.send("zzlazy")
         s.drain(0.5)
-        self.assertIn(b"\x1b[1m\x1b[36mzzlazy", s.buf)
+        # The editor writes only what changed, so look for the colour that
+        # the finished word ends in rather than the whole word at once.
+        self.assertIn(b"\x1b[36mzzlazy", s.buf)
         s.send(b"\x15")
         s.buf = b""
         s.send("zznope")
         s.drain(0.5)
-        self.assertIn(b"\x1b[1m\x1b[31mzznope", s.buf)
+        self.assertIn(b"\x1b[31m", s.buf)
+        self.assertNotIn(b"\x1b[36m", s.buf)
         s.send(b"\x15")
         s.buf = b""
         s.send("zzla\t")

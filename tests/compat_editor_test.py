@@ -15,7 +15,11 @@ import subprocess
 import tempfile
 import termios
 import time
+import sys
 import unittest
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from editor_render_test import Screen  # noqa: E402
 
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -54,13 +58,26 @@ class Session:
             os.execve(str(SHELL), ["wsh"], full_env)
             os._exit(127)
         self.buf = b""
+        # Everything wsh wrote, never cleared, for `screen_text`.
+        self.stream = b""
         if not self.read_until(PROMPT):
             raise AssertionError(f"no prompt: {self.buf!r}")
 
-    def read_until(self, needle, timeout=TIMEOUT, plain=False):
+    def screen_text(self):
+        """What the terminal shows: the whole stream replayed on a screen.
+        The editor redraws only the cells that changed, so a line is never
+        written in one piece and the output cannot be searched as text."""
+        screen = Screen(80, 24)
+        screen.feed(self.stream)
+        return "\n".join("".join(row) for row in screen.grid).encode()
+
+    def read_until(self, needle, timeout=TIMEOUT, plain=False, screen=False):
         deadline = time.time() + timeout
         while True:
-            haystack = strip_ansi(self.buf).replace(b"\r", b"") if plain else self.buf
+            if screen:
+                haystack = self.screen_text()
+            else:
+                haystack = strip_ansi(self.buf).replace(b"\r", b"") if plain else self.buf
             if needle in haystack:
                 return True
             remaining = deadline - time.time()
@@ -75,6 +92,7 @@ class Session:
                 if not chunk:
                     return False
                 self.buf += chunk
+                self.stream += chunk
 
     def drain(self, duration=0.4):
         deadline = time.time() + duration
@@ -89,6 +107,7 @@ class Session:
             if not chunk:
                 return
             self.buf += chunk
+            self.stream += chunk
 
     def send(self, data):
         os.write(self.fd, data if isinstance(data, bytes) else data.encode())
@@ -214,7 +233,7 @@ class EditorTests(unittest.TestCase):
         self.assertTrue(s.run("complete -W 'zebra zulu' mycmd", PROMPT))
         s.buf = b""
         s.send(b"mycmd zeb\t")
-        self.assertTrue(s.read_until(b"mycmd zebra ", plain=True), s.plain()[-300:])
+        self.assertTrue(s.read_until(b"mycmd zebra ", screen=True), s.screen_text()[-300:])
         s.send(b"\x15")
         self.assertTrue(s.run("complete -p mycmd", b"complete -W 'zebra zulu' mycmd\n"))
 
@@ -232,7 +251,7 @@ class EditorTests(unittest.TestCase):
         s = self.session(cwd=directory)
         s.buf = b""
         s.send(b"make dep\t")
-        self.assertTrue(s.read_until(b"make deploy-prod ", plain=True), s.plain()[-300:])
+        self.assertTrue(s.read_until(b"make deploy-prod ", screen=True), s.screen_text()[-300:])
 
     @unittest.skipUnless(shutil.which("git"), "git is not installed")
     def test_git_subcommands_and_branches(self):
@@ -309,7 +328,7 @@ class EditorTests(unittest.TestCase):
         s = self.session(config=self.ABBR_CONFIG)
         s.buf = b""
         s.send(b"echo hi | ee ")
-        self.assertTrue(s.read_until(b"echo hi | echo expanded-ok ", plain=True), s.plain()[-300:])
+        self.assertTrue(s.read_until(b"echo hi | echo expanded-ok ", screen=True), s.screen_text()[-300:])
         s.send(b"\x15")
         s.buf = b""
         s.send(b"echo ee ")

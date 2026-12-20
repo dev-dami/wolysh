@@ -98,6 +98,11 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
   before, and success, and takes the highest score, the newest entry on a tie,
   so a workflow repeated in a repository outranks a one-off. The newest 10000
   entries are looked at at most, and the history file format is unchanged.
+- The line editor redraws only the cells that changed while you type: a
+  printable character at the end of the line writes itself (and its colour)
+  with no erase sequence, instead of clearing and repainting the whole line,
+  so typing no longer flickers. Wrapped, multi-line, menu and resized frames
+  still repaint in full.
 
 ## [0.7.0] - 2026-12-01
 
