@@ -625,6 +625,19 @@ fn finishJob(ctx: Ctx, job: *jobs.Job) u8 {
     return outcome.status;
 }
 
+/// `wait` for one job. A finished job it reports a second time (`wait %1;
+/// wait %1`, or `jobs; wait %1`) leaves the table, as Bash's
+/// `wait_for_job` deletes a job already marked notified, so a third
+/// `wait %1` finds nothing. `wait $pid` still has the remembered status.
+fn waitJob(ctx: Ctx, job: *jobs.Job) u8 {
+    const reported = job.state == .done and job.notified;
+    const status = finishJob(ctx, job);
+    if (reported) {
+        if (ctx.sh.jobs.indexOf(job)) |index| ctx.sh.jobs.removeAt(ctx.sh.gpa, index);
+    }
+    return status;
+}
+
 fn builtinWait(ctx: Ctx) u8 {
     ctx.sh.reapJobs();
     // A finished job stays until something forks or a `wait` reports it, as
@@ -742,11 +755,11 @@ fn builtinWait(ctx: Ctx) u8 {
             }
             if (pid_var) |name| ctx.sh.setVar(name, .{ .int = number }) catch {};
             if (ctx.sh.jobs.findById(@intCast(number))) |job| {
-                status = finishJob(ctx, job);
+                status = waitJob(ctx, job);
                 continue;
             }
             if (jobForPid(ctx, number)) |job| {
-                status = finishJob(ctx, job);
+                status = waitJob(ctx, job);
                 continue;
             }
             if (ctx.sh.jobs.finishedStatus(number)) |remembered| {
@@ -766,7 +779,7 @@ fn builtinWait(ctx: Ctx) u8 {
             continue;
         };
         if (pid_var) |name| ctx.sh.setVar(name, .{ .int = job.last_pid }) catch {};
-        status = finishJob(ctx, job);
+        status = waitJob(ctx, job);
     }
     // A script keeps the jobs it waited for until the line ends (`runList`
     // sweeps them there), as Bash does; with `-c` or interactively they go now.
@@ -811,19 +824,26 @@ fn builtinKill(ctx: Ctx) u8 {
     }
 
     var delivered = false;
-    // With `-c`, a job already reaped is gone, as in Bash: `kill %1` fails.
-    ctx.sh.reapForCommandString();
+    // Nothing is reaped or dropped first: with `-c` a job reaped earlier is
+    // gone already (`(exit 3) & sleep 0.1; kill %1` fails), while one reaped
+    // during `wait -n %1` is still there for `kill %2`, as in Bash.
     for (ctx.argv[index..]) |target| {
         if (target.len != 0 and target[0] == '%') {
             const job = resolveJob(ctx, target) orelse {
                 ctx.errFmt("wsh: kill: {s}: no such job\n", .{target});
                 continue;
             };
+            // Bash's `kill_pid` marks the job unreported, so a script's
+            // `jobs; kill %1; jobs` lists a finished job twice.
+            job.notified = false;
             const err = proc.sendSignal(-job.pgid, sig);
             // A job whose exits were collected but not yet applied is, to
             // Bash, still in the table with its processes; signalling it
-            // succeeds there, as it did while they were zombies.
-            if (err == .SUCCESS or (err == .SRCH and exitsCollected(job))) {
+            // succeeds there, as it did while they were zombies. Without job
+            // control Bash signals only the processes still running, so a
+            // finished job succeeds too.
+            const gone = exitsCollected(job) or (job.state == .done and !ctx.sh.job_control);
+            if (err == .SUCCESS or (err == .SRCH and gone)) {
                 delivered = true;
             } else {
                 ctx.errFmt("wsh: kill: {s}: {s}\n", .{ target, proc.errorText(err) });
@@ -1359,10 +1379,11 @@ test "wait blocks on a named job and reports its status" {
                 try testing.expectEqual(@as(usize, 0), sh.jobs.count());
                 continue;
             }
-            try testing.expectEqual(@as(u8, 7), builtinWait(ctx));
+            // A script keeps the job after the first `wait %1`; the second
+            // reports it again and drops it, as Bash does.
             try testing.expectEqual(@as(u8, 7), builtinWait(ctx));
             try testing.expectEqual(@as(usize, 1), sh.jobs.count());
-            sh.reapCoprocs();
+            try testing.expectEqual(@as(u8, 7), builtinWait(ctx));
             try testing.expectEqual(@as(usize, 0), sh.jobs.count());
             try testing.expectEqual(@as(u8, 127), builtinWait(ctx));
         }

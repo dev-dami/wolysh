@@ -391,6 +391,25 @@ class JobTableTests(unittest.TestCase):
     def test_current_and_previous_specs(self):
         self.check("sleep 5 & sleep 6 & sleep 7 & sleep 0.1; jobs %+; jobs %-; jobs %%; jobs %1; kill %1 %2 %3")
 
+    def test_a_finished_job_stays_until_bash_drops_it(self):
+        # A plain `jobs` drops reported jobs before listing, `jobs %N` after;
+        # `kill` marks a job unreported; `wait` drops a job it reports twice.
+        self.check("/bin/sh -c 'exit 3' & sleep 0.1; wait %1; jobs; echo end")
+        self.check("/bin/sh -c 'exit 3' & sleep 0.1; jobs; jobs; jobs %1; echo $?")
+        self.check("/bin/sh -c 'exit 3' & sleep 0.1; jobs; wait %1; echo $?; wait %1; echo $?")
+        self.check("/bin/sh -c 'exit 3' & sleep 0.1; jobs; jobs %1; echo $?; jobs %1; echo $?")
+        self.check("/bin/sh -c 'exit 3' & sleep 0.1; jobs; kill %1; echo $?; jobs; jobs; echo end")
+        self.check("/bin/sh -c 'exit 3' & sleep 0.1; jobs; disown %1; echo $?; jobs; echo end")
+        self.check("/bin/sh -c 'exit 3' & sleep 0.1; wait %1; echo $?; wait %1; echo $?; wait %1; echo $?")
+        self.check("/bin/sh -c 'exit 3' & sleep 0.1; wait %1; jobs %1; kill %1; echo $?")
+
+    def test_a_job_reaped_during_wait_next_stays_for_the_job_builtins(self):
+        start = "/bin/sh -c 'sleep 0.05; exit 5' & /bin/sh -c 'exit 7' & wait -n %1; "
+        self.check(start + "kill %2; echo $?")
+        self.check(start + "disown %2; echo $?")
+        self.check(start + "jobs %2; echo $?; jobs %2; echo $?")
+        self.check(start + "jobs; echo $?")
+
     def test_fg_and_bg_without_job_control(self):
         self.check("fg; echo rc=$?; bg; echo rc=$?; sleep 5 & sleep 0.1; fg %1; echo rc=$?; bg %1; echo rc=$?; kill %1")
 

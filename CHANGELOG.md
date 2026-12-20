@@ -170,6 +170,11 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
   in Bash: a stopped job keeps the mark, a finished job is reaped before the
   next background job is added, and `fg`, `bg` and `%+`/`%-` use them.
   Without job control `fg` and `bg` report `no job control`.
+- `jobs %N`, `kill` and `disown` no longer drop finished jobs before they
+  look one up, so a job reaped during `wait -n %1` is still there for
+  `kill %2`. A script's `jobs; wait %1` gets the job's status, `kill` on a
+  finished job succeeds and lists it again, and `wait %1` drops a job it
+  reports a second time, as in Bash.
 - With `workspace_exec` on, Tab after `zig build ` or `zig build -` no longer
   blocks while `zig build -l` or `zig build --help` compiles `build.zig`
   (5 to 45 s on a cold cache). The run goes to the background, Tab waits at

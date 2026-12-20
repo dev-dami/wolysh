@@ -68,13 +68,17 @@ pub fn jobsBuiltin(ctx: Ctx) u8 {
     }
 
     ctx.sh.reapJobs();
-    // With `-c`, `jobs` never lists a finished job (a script file lists it
-    // once, and not after `wait %N` reported it), as in Bash.
-    ctx.sh.jobs.sweep(ctx.sh.gpa);
-    ctx.sh.reapForCommandString();
     var status: u8 = 0;
     const specs = parser.rest();
+    // A plain `jobs` first drops the finished jobs already reported, as
+    // Bash's does: with `-c` that is every reaped one, so it never lists a
+    // finished job; a script file lists one once, and not after `wait %N`
+    // reported it. `jobs %N` drops nothing first (`wait -n %1; jobs %2`
+    // still shows job 2), but drops the reported jobs after listing, as
+    // Bash's `list_one_job` does.
     if (specs.len == 0) {
+        ctx.sh.jobs.sweep(ctx.sh.gpa);
+        ctx.sh.reapForCommandString();
         for (ctx.sh.jobs.jobs.items) |*job| {
             if (select.wants(job)) show(ctx, job, format);
         }
@@ -87,7 +91,9 @@ pub fn jobsBuiltin(ctx: Ctx) u8 {
             if (select.wants(job)) show(ctx, job, format);
         }
     }
-    ctx.sh.jobs.sweep(ctx.sh.gpa);
+    // After a plain `jobs`, a script keeps what it listed until the line
+    // ends (`jobs; wait %1` still finds the job), as in Bash.
+    if (specs.len != 0 or ctx.sh.interactive) ctx.sh.jobs.sweep(ctx.sh.gpa);
     return status;
 }
 
@@ -138,8 +144,9 @@ pub fn disownBuiltin(ctx: Ctx) u8 {
         }
     }
 
+    // A finished job stays findable until something drops it, as in Bash:
+    // `wait -n %1; disown %2` succeeds for a job reaped during the wait.
     ctx.sh.reapJobs();
-    ctx.sh.reapForCommandString();
     const specs = parser.rest();
     var targets: std.ArrayList(u32) = .empty;
     defer targets.deinit(ctx.sh.gpa);
