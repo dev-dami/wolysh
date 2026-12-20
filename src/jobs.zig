@@ -34,6 +34,8 @@ pub const Job = struct {
     status: u8 = 0,
     /// Signal that killed or stopped the job, when applicable.
     signal: ?u32 = null,
+    /// The signal that killed the last process left a core dump.
+    core: bool = false,
     /// Original command text, shown by `jobs`.
     command: []const u8,
     foreground: bool = false,
@@ -43,10 +45,12 @@ pub const Job = struct {
     owns_terminal: bool = false,
     /// Set by `disown -h`: the shell does not forward SIGHUP to this job.
     no_hup: bool = false,
-    /// Per process (parallel to `pids`): an exit the shell has already
-    /// collected from the kernel, so the zombie is gone, but has not yet
-    /// applied to the job. Bash reaps in its SIGCHLD handler yet changes the
-    /// job only at its notification points; this is the space between.
+    /// Per process (parallel to `pids`). While the pid is still set: an exit
+    /// the shell has already collected from the kernel, so the zombie is
+    /// gone, but has not yet applied to the job. Bash reaps in its SIGCHLD
+    /// handler yet changes the job only at its notification points; this is
+    /// the space between. Once the pid is zeroed: how that process ended,
+    /// which the long job listings show per process.
     exits: []?Exit = &.{},
 };
 
@@ -54,6 +58,7 @@ pub const Job = struct {
 pub const Exit = struct {
     status: u8,
     signal: ?u32,
+    core: bool = false,
 };
 
 /// What `strsignal` says for a signal, which Bash prints for a job a
@@ -102,13 +107,15 @@ pub fn statusText(job: *const Job, long: bool, buf: []u8) []const u8 {
     return switch (job.state) {
         .running => "Running",
         .stopped => if (long and job.signal != null) signalDescription(job.signal.?) else "Stopped",
-        .done => if (job.signal) |sig|
-            signalDescription(sig)
-        else if (job.status == 0)
-            "Done"
-        else
-            std.fmt.bufPrint(buf, "Exit {d}", .{job.status}) catch "Exit",
+        .done => exitText(.{ .status = job.status, .signal = job.signal }, buf),
     };
+}
+
+/// How one finished process ended: `Done`, `Exit N` or its signal.
+pub fn exitText(exit: Exit, buf: []u8) []const u8 {
+    if (exit.signal) |sig| return signalDescription(sig);
+    if (exit.status == 0) return "Done";
+    return std.fmt.bufPrint(buf, "Exit {d}", .{exit.status}) catch "Exit";
 }
 
 /// Bash pads the state column to the width of its longest signal name.
@@ -122,12 +129,16 @@ pub const Format = enum { short, long, notice };
 
 /// Formats `job` the way Bash's `jobs` and its job notices do:
 /// `[1]+  Running                 sleep 5 &`. The long forms list each
-/// process of a pipeline on its own line, `     4242                       | cat`.
+/// process of a pipeline on its own line, `     4242                       | cat`;
+/// once the pipeline has finished, each line names how its own process
+/// ended when that differs from the one before, as Bash's `print_pipeline`
+/// does (`4242 Done    sleep 5` then `     4243 Killed    | cat`).
 pub fn formatJob(buf: []u8, job: *const Job, mark: u8, format: Format) []const u8 {
     var w: std.Io.Writer = .fixed(buf);
     var status_buf: [32]u8 = undefined;
     const long = format != .short;
     const status = statusText(job, long, &status_buf);
+    const core = job.state == .done and job.signal != null and job.core;
     const amp: []const u8 = if (job.state == .running and !job.foreground) " &" else "";
     // wsh keeps one command text, joined with ` | `, so split it back into
     // the processes when there is one part per pid.
@@ -140,21 +151,51 @@ pub fn formatJob(buf: []u8, job: *const Job, mark: u8, format: Format) []const u
         .long => w.print("[{d}]{c} {d:>5} ", .{ job.id, mark, unsigned(leader) }) catch {},
         .notice => w.print("{d:>5} ", .{unsigned(leader)}) catch {},
     }
-    w.writeAll(status) catch {};
-    w.splatByteAll(' ', state_width -| status.len) catch {};
     if (!per_process) {
+        writeStatus(&w, status, core);
         w.print("{s}{s}\n", .{ job.command, amp }) catch {};
         return w.buffered();
+    }
+    const ends = job.state == .done and allEnded(job);
+    if (ends) {
+        writeStatus(&w, exitText(job.exits[0].?, &status_buf), job.exits[0].?.core);
+    } else {
+        writeStatus(&w, status, core);
     }
     w.print("{s}\n", .{parts.next().?}) catch {};
     var index: usize = 1;
     while (parts.next()) |part| : (index += 1) {
         const last = index + 1 == job.pid_list.len;
         w.print("     {d:>5} ", .{unsigned(job.pid_list[index])}) catch {};
-        w.splatByteAll(' ', state_width - 2) catch {};
+        var this_buf: [32]u8 = undefined;
+        var before_buf: [32]u8 = undefined;
+        const this_text = if (ends) exitText(job.exits[index].?, &this_buf) else "";
+        const before_text = if (ends) exitText(job.exits[index - 1].?, &before_buf) else "";
+        if (ends and !std.mem.eql(u8, this_text, before_text)) {
+            writeStatus(&w, this_text, job.exits[index].?.core);
+        } else {
+            w.splatByteAll(' ', state_width - 2) catch {};
+        }
         w.print("| {s}{s}\n", .{ part, if (last) amp else "" }) catch {};
     }
     return w.buffered();
+}
+
+/// The state column, padded, then Bash's `(core dumped) ` when the signal
+/// left a core.
+fn writeStatus(w: *std.Io.Writer, text: []const u8, core: bool) void {
+    w.writeAll(text) catch {};
+    w.splatByteAll(' ', state_width -| text.len) catch {};
+    if (core) w.writeAll("(core dumped) ") catch {};
+}
+
+/// True when every process of `job` has its end recorded in `exits`.
+fn allEnded(job: *const Job) bool {
+    if (job.exits.len != job.pids.len or job.exits.len != job.pid_list.len) return false;
+    for (job.pids, job.exits) |pid, exit| {
+        if (pid != 0 or exit == null) return false;
+    }
+    return true;
 }
 
 /// A pid as an unsigned number, so a padded field prints no `+` sign.
@@ -185,6 +226,16 @@ pub const Table = struct {
             if (entry.pid == pid) return entry.status;
         }
         return null;
+    }
+
+    /// Empties the table in a forked subshell, which has no jobs of its own
+    /// yet, as Bash's subshells start with none. The parent still owns the
+    /// memory, so nothing is freed.
+    pub fn forgetAll(self: *Table) void {
+        self.jobs.clearRetainingCapacity();
+        self.current_id = 0;
+        self.previous_id = 0;
+        self.forgetFinished();
     }
 
     /// Forgets every remembered status, as a bare `wait` does.
@@ -475,6 +526,27 @@ test "table add and lookup" {
     try std.testing.expectEqual(@as(usize, 0), table.count());
 }
 
+test "a subshell's table starts without the parent's jobs" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var table = Table{};
+
+    const done = try table.add(a, 10, &.{10}, "sleep 1", false);
+    done.state = .done;
+    done.notified = true;
+    table.sweep(a);
+    _ = try table.add(a, 20, &.{20}, "sleep 5", false);
+    try std.testing.expect(table.finishedStatus(10) != null);
+
+    table.forgetAll();
+    try std.testing.expectEqual(@as(usize, 0), table.count());
+    try std.testing.expect(table.lookup("%+") == .none);
+    try std.testing.expect(table.finishedStatus(10) == null);
+    // New jobs number from 1 again.
+    try std.testing.expectEqual(@as(u32, 1), (try table.add(a, 30, &.{30}, "sleep 2", false)).id);
+}
+
 test "job specs resolve current, previous, prefixes and substrings" {
     const a = std.testing.allocator;
     var table = Table{};
@@ -559,5 +631,28 @@ test "job lines follow Bash's layout" {
     try std.testing.expectEqualStrings(
         " 4242 Killed                  sleep 1\n      4243                       | cat\n",
         formatJob(&buf, job, ' ', .notice),
+    );
+    // With each process's end known, a line names its own when it differs.
+    job.exits[0] = .{ .status = 0, .signal = null };
+    job.exits[1] = .{ .status = 137, .signal = 9 };
+    try std.testing.expectEqualStrings(
+        " 4242 Done                    sleep 1\n      4243 Killed                  | cat\n",
+        formatJob(&buf, job, ' ', .notice),
+    );
+    try std.testing.expectEqualStrings(
+        "[1]+  Killed                  sleep 1 | cat\n",
+        formatJob(&buf, job, '+', .short),
+    );
+    job.exits[0] = job.exits[1];
+    try std.testing.expectEqualStrings(
+        " 4242 Killed                  sleep 1\n      4243                       | cat\n",
+        formatJob(&buf, job, ' ', .notice),
+    );
+    // A core dump follows the padded state column, as in Bash.
+    job.signal = 11;
+    job.core = true;
+    try std.testing.expectEqualStrings(
+        "[1]+  Segmentation fault      (core dumped) sleep 1 | cat\n",
+        formatJob(&buf, job, '+', .short),
     );
 }

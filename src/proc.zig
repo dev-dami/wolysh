@@ -376,6 +376,8 @@ pub const Status = struct {
     kind: StatusKind,
     code: u8 = 0,
     sig: u32 = 0,
+    /// The signal that killed the process left a core dump (`WCOREDUMP`).
+    core: bool = false,
 
     pub fn exitCode(self: Status) u8 {
         return switch (self.kind) {
@@ -389,7 +391,7 @@ pub const Status = struct {
 
 pub fn decode(wstatus: u32) Status {
     if (linux.W.IFEXITED(wstatus)) return .{ .kind = .exited, .code = linux.W.EXITSTATUS(wstatus) };
-    if (linux.W.IFSIGNALED(wstatus)) return .{ .kind = .signaled, .sig = @intFromEnum(linux.W.TERMSIG(wstatus)) };
+    if (linux.W.IFSIGNALED(wstatus)) return .{ .kind = .signaled, .sig = @intFromEnum(linux.W.TERMSIG(wstatus)), .core = wstatus & 0x80 != 0 };
     if (linux.W.IFSTOPPED(wstatus)) return .{ .kind = .stopped, .sig = @intFromEnum(linux.W.STOPSIG(wstatus)) };
     return .{ .kind = .continued };
 }

@@ -152,6 +152,16 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ### Fixed
 
+- A background job killed by a signal is reported as Bash reports it. A
+  shell without a terminal prints `NAME: line N: 4242 Killed  cmd` at the
+  next line it reads (or at the end of the text), for `jobs`, `wait` and
+  `wait %N`, and nothing for SIGINT, SIGPIPE, SIGTERM or a trapped signal. A
+  foreground job killed by a signal prints a bare `Killed` interactively, and
+  nothing follows a last `-c` command that Bash would exec. Inside a function
+  a `-c` text defines, the notice is named `environment`, as Bash names it.
+- A subshell (`( jobs )`, `{ jobs; } | cat`, `$( (jobs) )`) starts without
+  the parent's jobs, as in Bash, while `jobs | cat` and `$(jobs)` still list
+  them.
 - A foreground job under job control now takes the terminal in the child
   itself (`tcsetpgrp` after `setpgid`, with SIGTTOU ignored first), as Bash
   does, as well as from the shell. Before, the shell handed the terminal over

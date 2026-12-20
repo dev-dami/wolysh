@@ -366,7 +366,7 @@ class JobTableTests(unittest.TestCase):
     """The `jobs` listing, `jobs -l`, the `+` and `-` marks and fg/bg without
     job control must match bash, under -c and as a script file."""
 
-    def check(self, script):
+    def check(self, script, keep_line=False):
         with tempfile.TemporaryDirectory() as workdir:
             path = pathlib.Path(workdir) / "case.sh"
             path.write_text(script + "\n")
@@ -378,7 +378,8 @@ class JobTableTests(unittest.TestCase):
                     done = subprocess.run(command, env=ENV, capture_output=True, stdin=subprocess.DEVNULL,
                                           cwd=workdir, timeout=20, check=False)
                     stdout = re.sub(rb"\b\d{3,}\b", b"PID", done.stdout)
-                    stderr = re.sub(rb"(?m)^[^\n]*?: (line \d+: )?", b"sh: ", done.stderr)
+                    stderr = re.sub(rb"(?m)^[^\n]*?: (line \d+: )?", rb"sh: \1" if keep_line else b"sh: ", done.stderr)
+                    stderr = re.sub(rb"\b\d{3,}\b", b"PID", stderr)
                     out.append((done.returncode, stdout, stderr))
                 self.assertEqual(out[1], out[0], (mode, script))
 
@@ -409,6 +410,32 @@ class JobTableTests(unittest.TestCase):
         self.check(start + "disown %2; echo $?")
         self.check(start + "jobs %2; echo $?; jobs %2; echo $?")
         self.check(start + "jobs; echo $?")
+
+    def test_a_job_killed_by_a_signal_is_reported_as_bash_reports_it(self):
+        for sig in ("-9", "-1", "-15", "-SEGV"):
+            start = f"sleep 5 & kill {sig} $!; sleep 0.1; "
+            self.check(start + "echo a; echo b", keep_line=True)
+            self.check(start + "jobs; echo a", keep_line=True)
+            self.check(start + "wait; echo a", keep_line=True)
+            self.check(f"sleep 5 & kill {sig} $!; wait %1; echo $?", keep_line=True)
+            self.check(start + "jobs | cat; echo a", keep_line=True)
+        self.check("sleep 5 & kill -9 $!; sleep 0.1; exit 3", keep_line=True)
+        self.check("sleep 5 &\nkill -9 $!\nsleep 0.1\necho a\necho b", keep_line=True)
+        for sig in ("-9", "-15", "-INT", "-SEGV"):
+            self.check(f'sh -c "kill {sig} \\$\\$"; echo a', keep_line=True)
+
+    def test_a_function_defined_in_a_command_string_is_named_environment(self):
+        self.check("f() { sleep 0.3 & kill -9 $!; sleep 0.1; echo in; }; f; echo out", keep_line=True)
+
+    def test_a_subshell_starts_without_the_parents_jobs(self):
+        start = "sleep 0.3 & "
+        self.check(start + "( jobs )", keep_line=True)
+        self.check(start + "{ jobs; } | cat", keep_line=True)
+        self.check(start + "(jobs) | cat", keep_line=True)
+        self.check(start + 'x=$( (jobs) ); echo "[$x]"', keep_line=True)
+        self.check(start + "jobs | cat", keep_line=True)
+        self.check(start + 'x=$(jobs); echo "[$x]"', keep_line=True)
+        self.check(start + "( jobs; echo in ); echo out", keep_line=True)
 
     def test_fg_and_bg_without_job_control(self):
         self.check("fg; echo rc=$?; bg; echo rc=$?; sleep 5 & sleep 0.1; fg %1; echo rc=$?; bg %1; echo rc=$?; kill %1")

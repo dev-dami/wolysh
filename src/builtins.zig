@@ -575,6 +575,7 @@ fn resumeJob(ctx: Ctx, job: *jobs.Job, foreground: bool) u8 {
         ctx.sh.reportStopped(job);
         return outcome.status;
     }
+    ctx.sh.reportForegroundSignal(job);
     if (ctx.sh.jobs.indexOf(job)) |index| ctx.sh.jobs.removeAt(ctx.sh.gpa, index);
     return outcome.status;
 }
@@ -614,13 +615,17 @@ fn exitsCollected(job: *const jobs.Job) bool {
 }
 
 fn finishJob(ctx: Ctx, job: *jobs.Job) u8 {
+    // A script tells about a job a signal killed when `wait` reports it,
+    // as Bash does.
     if (job.state == .done) {
+        if (!job.notified) ctx.sh.reportKilled(job);
         job.notified = true;
         return job.status;
     }
     const outcome = ctx.sh.waitForeground(job);
     if (outcome.stopped) ctx.sh.jobs.markStopped(job) else job.state = .done;
     job.status = outcome.status;
+    if (!outcome.stopped and !job.notified) ctx.sh.reportKilled(job);
     job.notified = !outcome.stopped;
     return outcome.status;
 }
@@ -730,7 +735,8 @@ fn builtinWait(ctx: Ctx) u8 {
             const reported = job.notified;
             _ = finishJob(ctx, job);
             if (job.state != .done) continue;
-            job.notified = ctx.sh.interactive or reported or job.last_pid != ctx.sh.last_bg_pid;
+            // A job a signal killed has had its notice and goes, as in Bash.
+            job.notified = ctx.sh.interactive or reported or job.signal != null or job.last_pid != ctx.sh.last_bg_pid;
         }
         ctx.sh.jobs.sweep(ctx.sh.gpa);
         ctx.sh.jobs.forgetFinished();

@@ -288,8 +288,9 @@ fn runLastInShell(
     if (launched) |started| {
         const job = sh.jobs.add(sh.gpa, started.pgid, started.pids, text, true) catch return 1;
         const waited = sh.waitForegroundStages(job, statuses[0..stages.len]);
+        sh.reportForegroundSignal(job);
         if (sh.jobs.indexOf(job)) |index| sh.jobs.removeAt(sh.gpa, index);
-        if (waited.signal) |signal| reportSignal(sh, signal);
+        sh.reapCoprocs();
         strict.foregroundDone(waited.signal, interrupted_before);
     }
     outcome.statuses = statuses;
@@ -669,6 +670,8 @@ fn waitStages(
         return status;
     };
     @memset(statuses, 0);
+    // Bash execs the last command of `-c` when it is an external one.
+    if (sh.exec_candidate and stages.len == 1 and stages[0].exec != null) sh.final_exec = true;
     const job = sh.jobs.add(sh.gpa, launched.pgid, launched.pids, text, true) catch return 1;
     const outcome = sh.waitForegroundStages(job, statuses);
 
@@ -677,11 +680,12 @@ fn waitStages(
         return outcome.status;
     }
 
+    sh.reportForegroundSignal(job);
     if (sh.jobs.indexOf(job)) |index| sh.jobs.removeAt(sh.gpa, index);
+    sh.reapCoprocs();
     // Background jobs that finished while the child ran were reaped by
     // Bash's SIGCHLD handler, which drops them with `-c`.
     sh.reapForCommandString();
-    if (outcome.signal) |signal| reportSignal(sh, signal);
     strict.foregroundDone(outcome.signal, interrupted_before);
     if (!sh.options.pipefail) return outcome.status;
     var status: u8 = 0;
@@ -689,20 +693,6 @@ fn waitStages(
         if (stage_status != 0) status = stage_status;
     }
     return status;
-}
-
-fn reportSignal(sh: *Shell, signal: u32) void {
-    const name: []const u8 = switch (signal) {
-        2, 13, 17 => return,
-        3 => "Quit",
-        9 => "Killed",
-        11 => "Segmentation fault",
-        15 => "Terminated",
-        else => "Signal",
-    };
-    var buf: [64]u8 = undefined;
-    const line = std.fmt.bufPrint(&buf, "{s}\n", .{name}) catch return;
-    sys.writeStr(sh.default_err, line);
 }
 
 fn pipelineText(arena: std.mem.Allocator, commands: []const ast.Command) ![]const u8 {

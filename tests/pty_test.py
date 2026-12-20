@@ -801,6 +801,27 @@ def main():
     check("a background job's output is shown", j.read_until(b"bg-out-42"))
     j.close()
 
+    # 11b. a job a signal killed is reported the way Bash reports it
+    k = Session()
+    k.read_until(b"\xe2\x9d\xaf")
+    k.send("sleep 10 &\r")
+    k.read_until(b"\xe2\x9d\xaf")
+    k.clear()
+    k.send("kill -9 %1\r")
+    k.read_until(b"\xe2\x9d\xaf")
+    k.send("echo after\r")
+    check("a background job killed by a signal is reported before the next prompt",
+          k.read_until(rb"\[1\]\+ {2}Killed {18}sleep 10", regex=True))
+    k.read_until(b"\xe2\x9d\xaf")
+    k.clear()
+    k.send('sh -c "kill -9 \\$\\$"\r')
+    check("a foreground job killed by a signal prints a bare Killed", k.read_until(b"Killed"))
+    k.read_until(b"\xe2\x9d\xaf")
+    k.clear()
+    k.send('sh -c "kill -15 \\$\\$"\r')
+    check("a foreground job ended by SIGTERM prints a bare Terminated", k.read_until(b"Terminated"))
+    k.close()
+
     # 12. exit
     s.clear()
     s.send("exit\r")

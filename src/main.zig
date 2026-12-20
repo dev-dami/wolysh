@@ -171,7 +171,10 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         sh.command_string = true;
         if (options.check) return exec.checkSource(&sh, command);
         if (sh.interactive) loadInteractiveConfig(&sh, gpa, options.no_config);
-        return strict.finish(&sh, exec.runSource(&sh, command));
+        sh.exec_last = !sh.interactive;
+        const status = exec.runSource(&sh, command);
+        sh.notifyAtEnd(command);
+        return strict.finish(&sh, status);
     }
 
     if (options.script) |script| {
@@ -205,7 +208,9 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         }
         if (options.check) return exec.checkSource(&sh, data);
         if (sh.interactive) loadInteractiveConfig(&sh, gpa, options.no_config);
-        return strict.finish(&sh, exec.runSource(&sh, data));
+        const status = exec.runSource(&sh, data);
+        sh.notifyAtEnd(data);
+        return strict.finish(&sh, status);
     }
 
     if (options.check) {
