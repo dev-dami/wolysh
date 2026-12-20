@@ -424,10 +424,9 @@ Job lines follow Bash: `[1]+  Stopped                 sleep 10`, with the state 
 24 columns, `+` for the current job, `-` for the previous one and a blank mark for the
 others. `jobs -l` adds the process id and puts each further process of a pipeline on its
 own line. A job that finished before the next background job started shows `Done` without
-a mark, as in Bash. `fg` and `bg` print `no job control` in a shell without it. One
-difference: a subshell or group command is shown as `(subshell)` or `{group}`
-where Bash prints its normalised text such as `( exit 3 )`, because the syntax tree keeps
-no source text for them.
+a mark, as in Bash. `fg` and `bg` print `no job control` in a shell without it. A
+subshell, group or compound command is shown as Bash prints it: `( sleep 1; echo x )`,
+`{ sleep 1; }`, and `if`, `while`, `for` and `case` spread over lines.
 
 Interactive shells define `la` as `ls -A` and `lh` as `ls -lh` by default;
 configuration can override either alias.

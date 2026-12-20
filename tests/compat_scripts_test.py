@@ -410,6 +410,40 @@ class JobTableTests(unittest.TestCase):
         self.check(start + "jobs %2; echo $?; jobs %2; echo $?")
         self.check(start + "jobs; echo $?")
 
+    def test_subshell_group_and_compound_job_text(self):
+        # Bash prints its normalised command text for a subshell, a group and
+        # a compound command: `( a; b )`, `{ a; }`, `if` over several lines.
+        forms = [
+            "( sleep 1; echo x )",
+            "( sleep 1 && echo a || echo b )",
+            "( sleep 1; )",
+            "{ sleep 1; echo \"a b\"; }",
+            "{ sleep 1 | cat; }",
+            "( ( sleep 1 ) )",
+            "{ { sleep 1; }; }",
+            "( sleep 1 ) | cat",
+            "{ sleep 1; } | { cat; }",
+            "( sleep 1 ) 2>&1",
+            "( sleep 1 ) >> /dev/null 2>&1",
+            "{ sleep 1; } 3>&1 >&2",
+            "( sleep 1; sleep 2 & )",
+            "( a=1 sleep 1 )",
+            "while true; do sleep 1; done",
+            "until false; do sleep 1; done",
+            "for i in 1 2; do sleep 1; done",
+            "for ((i=0;i<1;i++)); do sleep 1; done",
+            "if true; then sleep 1; else sleep 2; fi",
+            "if true; then sleep 1; elif false; then :; fi",
+            "case x in x|y) sleep 1;; z) :;; esac",
+            "( if true; then sleep 1; fi )",
+            "{ if true; then sleep 1; fi; sleep 2; }",
+            "while true; do if true; then sleep 1; fi; done",
+            "( for i in a; do while true; do sleep 1; done; done )",
+            "f() { sleep 1; }; f | cat",
+        ]
+        for form in forms:
+            self.check(form + " & sleep 0.1; jobs; kill %1")
+
     def test_fg_and_bg_without_job_control(self):
         self.check("fg; echo rc=$?; bg; echo rc=$?; sleep 5 & sleep 0.1; fg %1; echo rc=$?; bg %1; echo rc=$?; kill %1")
 

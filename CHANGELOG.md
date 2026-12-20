@@ -170,6 +170,10 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
   in Bash: a stopped job keeps the mark, a finished job is reaped before the
   next background job is added, and `fg`, `bg` and `%+`/`%-` use them.
   Without job control `fg` and `bg` report `no job control`.
+- Job lines name a background subshell, group or compound command the way
+  Bash prints it (`( sleep 1; echo x )`, `{ sleep 1; }`, `if` and loops over
+  several lines, redirections such as `1>&2`) instead of `(subshell)` and
+  `{group}`.
 - `jobs %N`, `kill` and `disown` no longer drop finished jobs before they
   look one up, so a job reaped during `wait -n %1` is still there for
   `kill %2`. A script's `jobs; wait %1` gets the job's status, `kill` on a

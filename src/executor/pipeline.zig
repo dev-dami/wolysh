@@ -16,6 +16,9 @@ const timing = @import("timing.zig");
 const session = @import("../interactive/session.zig");
 const strict = @import("../strict.zig");
 const node = @import("../node.zig");
+const cmdtext = @import("cmdtext.zig");
+
+const pipelineText = cmdtext.pipelineText;
 
 const Shell = shellmod.Shell;
 
@@ -703,43 +706,4 @@ fn reportSignal(sh: *Shell, signal: u32) void {
     var buf: [64]u8 = undefined;
     const line = std.fmt.bufPrint(&buf, "{s}\n", .{name}) catch return;
     sys.writeStr(sh.default_err, line);
-}
-
-fn pipelineText(arena: std.mem.Allocator, commands: []const ast.Command) ![]const u8 {
-    var out = std.ArrayList(u8).empty;
-    for (commands, 0..) |cmd, command_index| {
-        if (command_index != 0) try out.appendSlice(arena, " | ");
-        for (cmd.words, 0..) |word, word_index| {
-            if (word_index != 0) try out.append(arena, ' ');
-            try out.appendSlice(arena, word);
-        }
-        if (cmd.subshell != null) try out.appendSlice(arena, "(subshell)");
-        if (cmd.group != null) try out.appendSlice(arena, "{group}");
-        if (cmd.compound) |compound| try out.appendSlice(arena, compound.text);
-        for (cmd.assigns) |assignment| {
-            try out.appendSlice(arena, assignment.name);
-            try out.append(arena, '=');
-            try out.appendSlice(arena, assignment.value);
-            try out.append(arena, ' ');
-        }
-        for (cmd.redirects) |item| {
-            const operator = switch (item.kind) {
-                .in => " < ",
-                .here_doc => " << ",
-                .here_string => " <<< ",
-                .out_append => " >> ",
-                .err_out => " 2> ",
-                .err_append => " 2>> ",
-                .out_dup => " >&",
-                .err_dup => " 2>&",
-                .in_dup => " <&",
-                .clobber => " >| ",
-                .read_write => " <> ",
-                else => " > ",
-            };
-            try out.appendSlice(arena, operator);
-            try out.appendSlice(arena, item.target);
-        }
-    }
-    return out.toOwnedSlice(arena);
 }
