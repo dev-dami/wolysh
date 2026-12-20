@@ -37,7 +37,15 @@ pub const Entry = struct {
 };
 
 /// Where the store lives, or null when neither XDG_CONFIG_HOME nor HOME is set.
+/// An interactive shell pins the location when it loads the store, so
+/// `universal -x XDG_CONFIG_HOME=...` cannot make later reads, writes, locks
+/// and refreshes look at another file.
 pub fn storePath(sh: *const Shell, arena: Allocator) ?[]const u8 {
+    if (pinned) |path| return path;
+    return resolvePath(sh, arena);
+}
+
+fn resolvePath(sh: *const Shell, arena: Allocator) ?[]const u8 {
     if (sh.getEnv("XDG_CONFIG_HOME")) |dir| {
         if (dir.len != 0) return std.fmt.allocPrint(arena, "{s}/wsh/universal", .{dir}) catch null;
     }
@@ -142,9 +150,10 @@ pub const ReadError = error{ OutOfMemory, StoreUnreadable };
 pub fn readEntries(sh: *const Shell, arena: Allocator) ReadError![]Entry {
     const path = storePath(sh, arena) orelse return &.{};
     const z = try arena.dupeZ(u8, path);
-    const data = fs.readFileChecked(arena, z, max_store_bytes) catch |err| switch (err) {
+    // A FIFO or device must not stall the prompt: refuse it unread.
+    const data = fs.readRegularChecked(arena, z, max_store_bytes) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        error.Unreadable, error.TooLarge => return error.StoreUnreadable,
+        error.Unreadable, error.TooLarge, error.NotRegular => return error.StoreUnreadable,
     };
     return parse(arena, data);
 }
@@ -168,6 +177,7 @@ var loaded: std.StringHashMapUnmanaged(Loaded) = .empty;
 const Stamp = struct { present: bool = false, ino: u64 = 0, size: u64 = 0, sec: i64 = 0, nsec: u32 = 0 };
 var stamp: Stamp = .{};
 var have_stamp = false;
+var pinned: ?[]u8 = null;
 
 /// Frees the bookkeeping; tests call it, a shell never needs to.
 pub fn reset(gpa: Allocator) void {
@@ -180,6 +190,8 @@ pub fn reset(gpa: Allocator) void {
     loaded = .empty;
     stamp = .{};
     have_stamp = false;
+    if (pinned) |path| gpa.free(path);
+    pinned = null;
 }
 
 fn currentStamp(sh: *const Shell, arena: Allocator) Stamp {
@@ -191,12 +203,14 @@ fn currentStamp(sh: *const Shell, arena: Allocator) Stamp {
     return .{ .present = true, .ino = st.ino, .size = st.size, .sec = st.mtime.sec, .nsec = st.mtime.nsec };
 }
 
-fn applyEntry(sh: *Shell, e: Entry, was_exported: bool) void {
+fn applyEntry(sh: *Shell, e: Entry) void {
     if (sh.isReadonly(e.name)) return;
     sh.setVar(e.name, .{ .string = e.value }) catch return;
     if (e.exported) {
         sh.setEnv(e.name, e.value) catch {};
-    } else if (was_exported) {
+    } else {
+        // Also an entry inherited from the parent's environment: the store
+        // says this variable is not exported.
         _ = sh.unsetEnv(e.name);
     }
 }
@@ -231,6 +245,9 @@ pub fn sync(sh: *Shell) void {
     var arena_state = std.heap.ArenaAllocator.init(sh.gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
+    if (!have_stamp and pinned == null) {
+        if (resolvePath(sh, arena)) |path| pinned = sh.gpa.dupe(u8, path) catch null;
+    }
     // Taken first: a write racing with the read below is seen next time.
     const seen = currentStamp(sh, arena);
     const entries = readEntries(sh, arena) catch return;
@@ -241,7 +258,7 @@ pub fn sync(sh: *Shell) void {
         const old = loaded.get(e.name);
         if (old) |o| if (o.exported == e.exported and std.mem.eql(u8, o.value, e.value)) continue;
         const old_value = if (old) |o| arena.dupe(u8, o.value) catch "" else "";
-        applyEntry(sh, e, if (old) |o| o.exported else false);
+        applyEntry(sh, e);
         remember(sh, e) catch continue;
         if (std.mem.eql(u8, e.name, user_paths_name)) applyUserPaths(sh, arena, old_value, e.value);
     }
@@ -266,7 +283,7 @@ pub fn sync(sh: *Shell) void {
 /// when it already loaded the store (an interactive shell). A script that runs
 /// `universal` must not import every other stored variable and
 /// `wsh_user_paths` into itself.
-fn resyncIfLoaded(sh: *Shell) void {
+pub fn resyncIfLoaded(sh: *Shell) void {
     if (have_stamp) sync(sh);
 }
 
@@ -397,7 +414,7 @@ pub fn set(sh: *Shell, name: []const u8, value: []const u8, exported: ?bool, to_
     const entry: Entry = .{ .name = name, .value = value, .exported = export_now };
     const old = loaded.get(name);
     const old_value = if (old) |o| arena.dupe(u8, o.value) catch "" else "";
-    applyEntry(sh, entry, (if (old) |o| o.exported else false) or sh.getEnv(name) != null);
+    applyEntry(sh, entry);
     remember(sh, entry) catch {};
     if (to_path and std.mem.eql(u8, name, user_paths_name)) applyUserPaths(sh, arena, old_value, value);
     resyncIfLoaded(sh);
@@ -445,6 +462,15 @@ pub fn splitList(arena: Allocator, text: []const u8) Allocator.Error![]const []c
     return out.items;
 }
 
+/// Splits a PATH value, keeping empty parts (they mean the working directory).
+pub fn splitPath(arena: Allocator, text: []const u8) Allocator.Error![]const []const u8 {
+    var out: std.ArrayList([]const u8) = .empty;
+    if (text.len == 0) return out.items;
+    var it = std.mem.splitScalar(u8, text, ':');
+    while (it.next()) |part| try out.append(arena, part);
+    return out.items;
+}
+
 pub fn joinList(arena: Allocator, parts: []const []const u8) Allocator.Error![]const u8 {
     return std.mem.join(arena, ":", parts);
 }
@@ -454,7 +480,7 @@ pub fn joinList(arena: Allocator, parts: []const []const u8) Allocator.Error![]c
 pub fn applyUserPaths(sh: *Shell, arena: Allocator, old: []const u8, new: []const u8) void {
     const old_dirs = splitList(arena, old) catch return;
     const new_dirs = splitList(arena, new) catch return;
-    const current = splitList(arena, sh.pathEnv()) catch return;
+    const current = splitPath(arena, sh.pathEnv()) catch return;
     var result: std.ArrayList([]const u8) = .empty;
     for (new_dirs) |d| {
         if (contains(result.items, d) or contains(current, d)) continue;
@@ -575,4 +601,43 @@ test "set, reload from another shell, refresh and erase" {
     const left = try readEntries(&sh, arena_state.allocator());
     try testing.expectEqual(@as(usize, 1), left.len);
     try testing.expectEqualStrings("QUIET", left[0].name);
+}
+
+test "the store location stays where the shell first found it" {
+    var home_buf: [128]u8 = undefined;
+    const home = try testHome(&home_buf);
+    defer cleanHome(home);
+    defer reset(testing.allocator);
+
+    var sh = try Shell.initBare(testing.allocator);
+    defer sh.deinit();
+    try sh.setEnv("XDG_CONFIG_HOME", home);
+    sync(&sh); // an interactive shell loads the store at startup
+    try set(&sh, "KEPT", "1", false, true);
+    // Moving XDG_CONFIG_HOME afterwards must not read as "everything erased".
+    try set(&sh, "XDG_CONFIG_HOME", "/nonexistent-wsh-dir", true, true);
+    try testing.expectEqualStrings("/nonexistent-wsh-dir", sh.getVar("XDG_CONFIG_HOME").?.string);
+    try testing.expectEqualStrings("1", sh.getVar("KEPT").?.string);
+    try testing.expect(sh.getEnv("XDG_CONFIG_HOME") != null);
+}
+
+test "an inherited exported variable is unexported by a non-exported store entry" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    var sh = try Shell.initBare(testing.allocator);
+    defer sh.deinit();
+    try sh.setEnv("PLAIN", "old");
+    applyEntry(&sh, .{ .name = "PLAIN", .value = "new", .exported = false });
+    try testing.expect(sh.getEnv("PLAIN") == null);
+    try testing.expectEqualStrings("new", sh.getVar("PLAIN").?.string);
+}
+
+test "PATH editing keeps empty components" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const parts = try splitPath(arena, ":/usr/bin:");
+    try testing.expectEqual(@as(usize, 3), parts.len);
+    try testing.expectEqualStrings(":/usr/bin:", try joinList(arena, parts));
+    try testing.expectEqual(@as(usize, 0), (try splitPath(arena, "")).len);
 }
