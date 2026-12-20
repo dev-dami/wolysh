@@ -268,6 +268,35 @@ fn cutPoint(frame: []const u8, limit: usize, width: usize) struct { at: usize, p
     return .{ .at = i, .pos = pos };
 }
 
+/// The SGR sequences still in force after `frame[0..upto]`, collected into
+/// `buf`: everything since the last reset. Null when they do not fit, which
+/// makes the caller redraw the whole frame instead.
+fn activeSgr(frame: []const u8, upto: usize, buf: []u8) ?[]const u8 {
+    var len: usize = 0;
+    var i: usize = 0;
+    while (i < upto) {
+        if (frame[i] != 0x1b) {
+            i += 1;
+            continue;
+        }
+        const end = escapeEnd(frame, i);
+        const seq = frame[i..@min(end, upto)];
+        i = end;
+        if (seq.len < 3 or seq[1] != '[' or seq[seq.len - 1] != 'm') continue;
+        const params = seq[2 .. seq.len - 1];
+        const first = params[0 .. std.mem.indexOfScalar(u8, params, ';') orelse params.len];
+        // `ESC[m` and `ESC[0m` clear every attribute; `ESC[0;31m` clears them
+        // and sets more, so it is kept as it is.
+        const resets = first.len == 0 or std.mem.eql(u8, first, "0") or std.mem.eql(u8, first, "00");
+        if (resets) len = 0;
+        if (resets and (params.len == 0 or std.mem.eql(u8, params, "0") or std.mem.eql(u8, params, "00"))) continue;
+        if (len + seq.len > buf.len) return null;
+        @memcpy(buf[len..][0..seq.len], seq);
+        len += seq.len;
+    }
+    return buf[0..len];
+}
+
 /// Moves the terminal cursor from one cell of a frame to another with
 /// relative sequences; both cells are on rows the frame already drew.
 fn moveCursor(out: *std.Io.Writer, from: Pos, to: Pos) void {
@@ -309,7 +338,13 @@ fn diffFrames(out: *std.Io.Writer, old: []const u8, new: []const u8, old_cursor:
     if (old_tail.len + new_tail.len > 0) {
         if (old_end.row != start.row or new_end.row != start.row) return false;
         if (old_end.col >= width or new_end.col >= width) return false;
+        // The terminal holds the colours and attributes the common prefix set
+        // (the old tail's own resets are not written), so say them again
+        // before drawing the new tail.
+        var sgr_buf: [128]u8 = undefined;
+        const sgr = activeSgr(new, b, &sgr_buf) orelse return false;
         moveCursor(out, old_cursor, start);
+        out.writeAll(sgr) catch return false;
         out.writeAll(new_tail) catch return false;
         if (old_end.col > new_end.col) out.writeAll("\x1b[K") catch return false;
         moveCursor(out, new_end, new_cursor);
@@ -3183,6 +3218,21 @@ test "frame diff recolours from the start of the word when its class changes" {
     // The common prefix ends inside the colour sequence, so the cut backs up
     // to its start (column 2) and the whole word is drawn again.
     try testing.expectEqualStrings("\x1b[2D\x1b[32mgit\x1b[0m", diffOutput(&buf, old, new, 4, 5, 80).?);
+}
+
+test "frame diff keeps the colour the common prefix set" {
+    var buf: [128]u8 = undefined;
+    // Red `zz` becomes red `zzz`: the prefix holds the red, the cut falls
+    // after it, and the new `z` must be drawn red too.
+    const old = "\x1b[31mzz\x1b[0m";
+    const new = "\x1b[31mzzz\x1b[0m";
+    try testing.expectEqualStrings("\x1b[31mz\x1b[0m", diffOutput(&buf, old, new, 2, 3, 80).?);
+    // Two attributes in the prefix both stay.
+    const bold_red_old = "\x1b[1m\x1b[31mzz\x1b[0m";
+    const bold_red_new = "\x1b[1m\x1b[31mzzz\x1b[0m";
+    try testing.expectEqualStrings("\x1b[1m\x1b[31mz\x1b[0m", diffOutput(&buf, bold_red_old, bold_red_new, 2, 3, 80).?);
+    // Text after a reset is plain, so nothing is re-emitted.
+    try testing.expectEqualStrings("y", diffOutput(&buf, "\x1b[31mz\x1b[0mx", "\x1b[31mz\x1b[0mxy", 2, 3, 80).?);
 }
 
 test "frame diff draws and removes a suggestion" {
