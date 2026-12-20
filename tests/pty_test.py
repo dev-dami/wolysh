@@ -431,7 +431,7 @@ def main():
 
     s.clear()
     s.send("fg\r")
-    s.drain(0.4)
+    s.wait_for_job_terminal()
     s.clear()
     s.send(b"\x03")  # Ctrl-C kills the foreground job
     check("fg returns the job to the foreground",
@@ -452,11 +452,51 @@ def main():
     check("jobs lists the stopped parallel scheduler", s.read_until(b"Stopped  parallel"))
     s.clear()
     s.send("fg\r")
-    s.drain(0.4)
+    s.wait_for_job_terminal()
     s.clear()
     s.send(b"\x03")
     check("Ctrl-C cancels parallel workers and restores the prompt",
           s.read_until(b"\xe2\x9d\xaf", timeout=TIMEOUT))
+
+    # 10b. fg on a stopped multi-process job must resume it, not report the
+    # stop reports queued by the first Ctrl-Z. Repeated: the race is flaky.
+    def stop_then_fg_rounds(label, command, marker, count, rounds=10):
+        bad = []
+        for n in range(rounds):
+            s.clear()
+            s.send(command + "\r")
+            ok = s.wait_for_foreground_job(marker, count=count)
+            s.clear()
+            s.send(b"\x1a")
+            ok = ok and s.read_until(b"\xe2\x9d\xaf", timeout=TIMEOUT)
+            s.clear()
+            s.send("fg\r")
+            # After fg the job, not the shell, must own the terminal.
+            resumed = ok and s.wait_for_job_terminal(3.0)
+            # A stale stop report makes fg give the terminal back at once.
+            s.drain(0.4)
+            if not (resumed and os.tcgetpgrp(s.fd) != os.getpgid(s.pid)):
+                bad.append(n)
+            s.send(b"\x03")
+            s.read_until(b"\xe2\x9d\xaf", timeout=TIMEOUT)
+            s.clear()
+            s.send("jobs\r")
+            s.drain(0.3)
+            if b"Stopped" in s.buf:
+                bad.append(n)
+                s.send("kill -9 %%\r")
+                s.drain(0.3)
+        check(label, not bad, f"rounds that did not resume: {bad}")
+
+    stop_then_fg_rounds(
+        "fg resumes a stopped parallel job (10 rounds)",
+        "parallel -j 3 '/bin/echo pf-$((40 + 2)); /bin/sleep 30' "
+        "'/bin/echo pf-$((40 + 2)); /bin/sleep 30' '/bin/echo pf-$((40 + 2)); /bin/sleep 30'",
+        b"pf-42", 3)
+    stop_then_fg_rounds(
+        "fg resumes a stopped pipeline (10 rounds)",
+        "/bin/sh -c 'echo pl-$((40 + 2)) >&2; exec sleep 30' | /bin/sh -c 'exec sleep 30'",
+        b"pl-42", 1)
 
     # 11. rendering geometry: a wrapped line must keep the cursor inside the
     # terminal, and the prompt must land on the line right after the output.
