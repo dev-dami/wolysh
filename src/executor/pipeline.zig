@@ -207,6 +207,10 @@ fn runStages(
 
     var opened: std.ArrayList(i32) = .empty;
     defer for (opened.items) |fd| sys.closeFd(fd);
+    // `{name}` descriptors of forked stages: Bash opens them in the child, so
+    // the shell drops them once the pipeline is done.
+    var named: std.ArrayList(redirect.Named) = .empty;
+    defer redirect.releaseNamed(sh, named.items);
     const substitutions = procsub.mark();
     defer procsub.release(substitutions);
 
@@ -253,6 +257,7 @@ fn runStages(
         const body = stageBody(arena, cmd) catch |err| return runtime.expression_error(sh, err);
         if (body) |statements| {
             const prepared = redirect.apply(sh, arena, cmd, &opened, true) catch |err| return runtime.expression_error(sh, err);
+            named.appendSlice(arena, prepared.named) catch return 1;
             const stage = subshell.makeStage(sh, arena, statements, prepared.redirects, scope, runtime.run_statements) catch |err| {
                 return runtime.expression_error(sh, err);
             };
@@ -275,6 +280,7 @@ fn runStages(
         if (argv.items.len == 0) continue;
 
         const prepared = redirect.apply(sh, arena, cmd, &opened, true) catch |err| return runtime.expression_error(sh, err);
+        named.appendSlice(arena, prepared.named) catch return 1;
         const call_argv = argv.toOwnedSlice(arena) catch return 1;
         strict.traceCommand(sh, call_argv);
         const stage = makeStage(sh, arena, call_argv, prepared.redirects, scope, runtime) catch |err| {
@@ -426,6 +432,7 @@ fn launchCoproc(
     const scope = assign.enter(sh, arena, cmd) catch |err| return runtime.expression_error(sh, err);
     defer scope.restore();
     const prepared = redirect.apply(sh, arena, cmd, opened, true) catch |err| return runtime.expression_error(sh, err);
+    defer redirect.releaseNamed(sh, prepared.named);
 
     // The coprocess reads the shell's pipe, so an asynchronous command inside
     // it keeps that input (`coproc { cat & wait; }`), as in Bash.
@@ -611,6 +618,7 @@ fn runSingle(
             return runtime.expression_error(sh, err);
         };
         const text = pipelineText(arena, &.{cmd}, outcome.header) catch "subshell";
+        defer redirect.releaseNamed(sh, prepared.named);
         if (background) return startBackground(sh, arena, &.{stage}, text, runtime.expression_error);
         return runForeground(sh, arena, &.{stage}, text, runtime.expression_error);
     }
@@ -653,6 +661,8 @@ fn runSingle(
     const stage = makeStage(sh, arena, call_argv, prepared.redirects, scope, runtime) catch |err| {
         return runtime.expression_error(sh, err);
     };
+    // The child holds its own copy; Bash never allocates `{name}` in the shell.
+    defer redirect.releaseNamed(sh, prepared.named);
     if (background) return startBackground(sh, arena, &.{stage}, text, runtime.expression_error);
     return runForeground(sh, arena, &.{stage}, text, runtime.expression_error);
 }

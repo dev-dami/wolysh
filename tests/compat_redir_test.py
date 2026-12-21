@@ -191,6 +191,27 @@ class RedirectCompatibilityTests(unittest.TestCase):
             "exec 3>y\n/bin/echo Z 4>&3 >/dev/fd/4 {v}>&3- | cat\ncat y\n"
         )
 
+    def test_named_descriptor_on_an_external_command_does_not_leak(self):
+        # Bash opens `{v}` in the forked child, so the shell keeps neither the
+        # descriptor nor the variable.
+        self.same_as_bash(
+            "for i in 1 2 3; do /bin/true {v}>/dev/null; done\n"
+            "ls /proc/$$/fd | grep -c '^1[0-9]$'\n"
+            "/bin/true {v}>/dev/null; echo \"v=[$v]\"\n"
+            "/bin/true {v}>/dev/null | cat; echo \"v=[$v]\"\n"
+            "v=5; /bin/true {v}>/dev/null; echo \"v=$v\"\n"
+            "/bin/sh -c 'echo hi >&4' 4>f {w}>&4-\n/bin/true {x}>/dev/null; echo \"x=$x\"\n"
+            "ls /proc/$$/fd | grep -c '^1[0-9]$'\n"
+        )
+
+    def test_named_descriptor_stays_for_builtins_and_exec(self):
+        self.same_as_bash(
+            ": {v}>f; echo $v; ls /proc/$$/fd | grep -c '^1[0-9]$'\n"
+            "{ echo g; } {w}>/dev/null; echo $w\n"
+            "exec {e}>f2; echo $e; echo hi >&$e; cat f2\n"
+            "ls /proc/$$/fd | grep -c '^1[0-9]$'\n"
+        )
+
     # --- exec ----------------------------------------------------------------
 
     def test_exec_keeps_a_numbered_descriptor_open(self):

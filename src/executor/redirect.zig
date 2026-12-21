@@ -30,10 +30,40 @@ pub const High = struct {
     actual: i32,
 };
 
+/// A `{name}>file` descriptor allocated in the shell, and what `name` held
+/// before (null when it was unset).
+pub const Named = struct {
+    fd: i32,
+    name: []const u8,
+    previous: ?[]const u8,
+
+    /// Bash performs the redirection in the forked child, so the shell keeps
+    /// neither the descriptor nor the variable once the child has started.
+    pub fn release(self: Named, sh: *Shell) void {
+        _ = linux.close(self.fd);
+        if (self.previous) |text| {
+            sh.assignVar(self.name, .{ .string = text }) catch {};
+        } else {
+            _ = sh.unsetVar(self.name);
+        }
+    }
+};
+
+pub fn releaseNamed(sh: *Shell, named: []const Named) void {
+    var index = named.len;
+    while (index > 0) {
+        index -= 1;
+        named[index].release(sh);
+    }
+}
+
 pub const Prepared = struct {
     fds: Fds,
     redirects: []const proc.Redirection,
     high: []const High = &.{},
+    /// `{name}` descriptors this command allocated in the shell, for the
+    /// caller to release when the command runs in a forked child.
+    named: []const Named = &.{},
 
     /// Puts the descriptors above 2 in place for a builtin, function or group
     /// that runs in the shell itself. Standard descriptors travel through
@@ -157,12 +187,16 @@ pub fn apply(
 
     const floor = tempFloor(cmd.redirects);
     var actions: std.ArrayList(proc.Redirection) = .empty;
+    var named: std.ArrayList(Named) = .empty;
 
     for (cmd.redirects) |redirect| {
         if (redirect.fd_var.len != 0) {
-            // `{v}>&4-` moves 4: the command runs without it, as in Bash.
-            if (try openNamed(sh, arena, redirect, &map)) |moved| {
-                try closeLogical(sh, arena, moved, floor, &map, opened, &actions);
+            const previous: ?[]const u8 = if (sh.getVar(redirect.fd_var)) |v| v.renderAlloc(arena) catch null else null;
+            var allocated: i32 = -1;
+            const moved = try openNamed(sh, arena, redirect, &map, &allocated);
+            if (allocated >= 0) try named.append(arena, .{ .fd = allocated, .name = redirect.fd_var, .previous = previous });
+            if (moved) |source| {
+                try closeLogical(sh, arena, source, floor, &map, opened, &actions);
             }
             continue;
         }
@@ -180,7 +214,7 @@ pub fn apply(
         try bind(arena, &map, &actions, target_fd, source, reopen);
     }
 
-    return .{ .fds = current(&map), .redirects = try actions.toOwnedSlice(arena), .high = try map.high(arena) };
+    return .{ .fds = current(&map), .redirects = try actions.toOwnedSlice(arena), .high = try map.high(arena), .named = try named.toOwnedSlice(arena) };
 }
 
 /// Dups `source` onto `target_fd` in the child, then releases the temporary
@@ -551,7 +585,7 @@ pub fn applyPersistent(sh: *Shell, arena: std.mem.Allocator, redirects: []const 
 fn persistOne(sh: *Shell, arena: std.mem.Allocator, redirect: ast.Redirect) Error!void {
     if (redirect.fd_var.len != 0) {
         // `exec {v}>&4-` leaves the shell without 4, as Bash does.
-        if (try openNamed(sh, arena, redirect, null)) |moved| _ = linux.close(shellFd(sh, moved));
+        if (try openNamed(sh, arena, redirect, null, null)) |moved| _ = linux.close(shellFd(sh, moved));
         return;
     }
     const target_fd = redirect.targetFd();
@@ -598,7 +632,7 @@ fn install(sh: *Shell, source: i32, target_fd: i32) Error!void {
 /// left open after the command. `{name}>&-` closes the one `name` holds.
 /// Returns the source descriptor of a move (`{name}>&N-`), which the caller
 /// must close.
-fn openNamed(sh: *Shell, arena: std.mem.Allocator, redirect: ast.Redirect, map: ?*const Map) Error!?i32 {
+fn openNamed(sh: *Shell, arena: std.mem.Allocator, redirect: ast.Redirect, map: ?*const Map, allocated: ?*i32) Error!?i32 {
     var source: i32 = -1;
     var owned = false;
     var moved: ?i32 = null;
@@ -642,6 +676,7 @@ fn openNamed(sh: *Shell, arena: std.mem.Allocator, redirect: ast.Redirect, map: 
         reportPath(sh, redirect.fd_var, "readonly variable");
         return error.ExecutionFailed;
     };
+    if (allocated) |out| out.* = fd;
     return moved;
 }
 
