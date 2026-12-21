@@ -261,6 +261,7 @@ case("trap_chld_two_background_children", "trap 'echo chld' CHLD; (exit 1) & (ex
 case("trap_chld_two_children_set_m", "set -m; trap 'echo chld' CHLD; (exit 1) & (exit 2) & wait", stderr=False)
 case("trap_chld_background_then_foreground", "trap 'echo chld' CHLD; (exit 1) & sleep 0.3; echo x")
 case("trap_chld_foreground_once", "trap 'echo chld' CHLD; /bin/true; echo x")
+case("trap_chld_counts_a_disowned_exit", "trap 'echo chld' CHLD; (exit 0) & disown; (exit 0) & sleep 0.3; echo end", stderr=False)
 case("trap_chld_wait_one_pid", "trap 'echo chld' CHLD; sleep 0.2 & wait $!; echo end")
 # A trap action does not drop a job already waited for: the second wait still reports 7.
 case("trap_chld_keeps_a_waited_job", "trap true CHLD; (exit 3) & (sleep 0.2; exit 7) & wait %1; wait %2; wait %2; echo $?")
@@ -583,8 +584,8 @@ class JobTableTests(unittest.TestCase):
         # inside the wait, however slowly the forks run, and no delay has to
         # outlast them. Each run starts by removing the earlier shell's file.
         waiter = (
-            "until [ -s pid ]; do sleep 0.01; done; read p < pid; "
-            "while kill -0 $p 2>/dev/null; do sleep 0.01; done; exit 5"
+            "n=0; until [ -s pid ] || [ $n -ge 1000 ]; do n=$((n+1)); sleep 0.01; done; read p < pid; "
+            "n=0; while kill -0 $p 2>/dev/null && [ $n -lt 1000 ]; do n=$((n+1)); sleep 0.01; done; exit 5"
         )
         start = f"rm -f pid; /bin/sh -c '{waiter}' & /bin/sh -c 'echo $$ > pid; exit 7' & wait -n %1; "
         self.check(start + "kill %2; echo $?")

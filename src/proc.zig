@@ -418,7 +418,7 @@ pub fn decode(wstatus: u32) Status {
 /// SIGCHLD, which the kernel coalesces.
 var reaped_children: u32 = 0;
 
-fn countReaped(status: Status) void {
+pub fn countReaped(status: Status) void {
     if (status.kind == .exited or status.kind == .signaled) reaped_children +|= 1;
 }
 
@@ -719,6 +719,12 @@ pub fn launchSupervised(stage: Stage, alive: i32, limit_ms: u64) error{ForkFaile
         const child: i32 = @intCast(inner);
         // Both set the group, so neither has to win the race.
         _ = linux.setpgid(child, child);
+        // Neither call took (a seccomp filter, say): the supervisor would
+        // share the shell's group and a descendant of the program could
+        // outlive every cleanup. Report no pid, so the shell refuses to run.
+        if (linux.getpgid(child) != child) {
+            linux.exit(0);
+        }
         _ = linux.write(report[1], std.mem.asBytes(&child), @sizeOf(i32));
         linux.exit(0);
     }

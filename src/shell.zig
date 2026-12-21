@@ -1742,6 +1742,8 @@ pub const Shell = struct {
                         i += 1;
                         continue;
                     }
+                    // Bash runs the CHLD trap for this exit too.
+                    proc.countReaped(proc.decode(wstatus));
                     // Bash keeps no status for a disowned job: `wait $pid`
                     // reports 0, as it does while the process still runs.
                     self.jobs.rememberPid(pid, 0);
