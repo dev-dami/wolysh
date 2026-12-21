@@ -163,6 +163,11 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ### Fixed
 
+- `read x <&-` no longer panics (or misbehaves in release builds): it prints
+  `read error: 0: Bad file descriptor` and returns 1, as Bash does. Terminal
+  mode checks treat any error as "not a terminal".
+- One Tab no longer runs the same timing-out `tool --help` twice (option
+  discovery and the subcommand fallback share one failure record).
 - A `{varname}` redirection on an external command no longer leaks a
   descriptor in the shell.
 - A redirection that fails (`cmd {v}>file <missing`) now closes the
