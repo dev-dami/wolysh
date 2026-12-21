@@ -660,8 +660,20 @@ fn runSingle(
     strict.traceCommand(sh, call_argv);
     // `name &` runs in a forked child, which sources the file itself (see
     // makeStage), so the file cannot change this shell.
-    if (!background) {
+    if (!background and command.isAutoloadable(sh, name)) {
+        // Inside the command's own redirections, so `f >out` sends what the
+        // file prints while loading to `out`, as it would the body's output.
+        // The scope is left again before the command itself runs below.
+        const high = prepared.enter(arena) catch |err| return runtime.expression_error(sh, err);
+        const saved = redirect.Fds{ .in = sh.default_in, .out = sh.default_out, .err = sh.default_err };
+        sh.default_in = prepared.fds.in;
+        sh.default_out = prepared.fds.out;
+        sh.default_err = prepared.fds.err;
         command.autoloadFunction(sh, name, runtime.command.run_source);
+        sh.default_in = saved.in;
+        sh.default_out = saved.out;
+        sh.default_err = saved.err;
+        high.restore();
         if (sh.should_exit) return sh.exit_code;
     }
 
