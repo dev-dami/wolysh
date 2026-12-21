@@ -476,13 +476,26 @@ class AbbrTests(unittest.TestCase):
         out = run_shell(script).stdout.decode()
         self.assertEqual(
             out,
-            "abbr -a gco 'git checkout'\nabbr -a gp 'git push'\nabbr -a q 'it'\\''s ok'\n"
+            "abbr -a -- gco 'git checkout'\nabbr -a -- gp 'git push'\nabbr -a -- q 'it'\\''s ok'\n"
             "q=0\nq=1\ne=0\nq=1\ne=1\n",
         )
 
     def test_list_output_can_be_run_again(self):
         script = "abbr -a a 'x y'; abbr --show > /tmp/wsh-abbr-$$; abbr -e a; . /tmp/wsh-abbr-$$; rm /tmp/wsh-abbr-$$; abbr"
-        self.assertEqual(run_shell(script).stdout.decode(), "abbr -a a 'x y'\n")
+        self.assertEqual(run_shell(script).stdout.decode(), "abbr -a -- a 'x y'\n")
+
+    def test_list_replays_option_like_and_glob_names(self):
+        script = (
+            "abbr -a -- -g 'git status'; abbr -a -- 'a*b' 'x y'; abbr -a -- 'q?' z; "
+            "abbr > /tmp/wsh-abbr1-$$; eval \"$(cat /tmp/wsh-abbr1-$$)\"; "
+            "abbr > /tmp/wsh-abbr2-$$; cmp /tmp/wsh-abbr1-$$ /tmp/wsh-abbr2-$$ && echo same; "
+            "cat /tmp/wsh-abbr2-$$; rm /tmp/wsh-abbr1-$$ /tmp/wsh-abbr2-$$"
+        )
+        out = run_shell(script).stdout.decode()
+        self.assertEqual(
+            out,
+            "same\nabbr -a -- -g 'git status'\nabbr -a -- 'a*b' 'x y'\nabbr -a -- 'q?' z\n",
+        )
 
     def test_nothing_expands_outside_the_editor(self):
         result = run_shell("abbr -a gco echo expanded; gco hi")

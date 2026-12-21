@@ -61,6 +61,48 @@ fn keepsCommandPosition(word: []const u8) bool {
     return isAssignment(word);
 }
 
+const max_docs = 8;
+const max_depth = 32;
+
+const HereDoc = struct {
+    word: [64]u8 = undefined,
+    len: usize = 0,
+    dash: bool = false,
+};
+
+const Group = struct { subst: bool, command: bool };
+
+/// Writes `word` without its quotes and backslashes (the delimiter a
+/// here-document body is compared with) and returns the length.
+fn unquoteInto(dest: *[64]u8, word: []const u8) usize {
+    var n: usize = 0;
+    for (word) |c| {
+        if (c == '\'' or c == '"' or c == '\\') continue;
+        if (n == dest.len) break;
+        dest[n] = c;
+        n += 1;
+    }
+    return n;
+}
+
+/// Index just past the here-document bodies that start at `i`, or
+/// `text.len` when the text ends inside one (the cursor is in a body).
+fn skipBodies(text: []const u8, start: usize, docs: []const HereDoc) usize {
+    var i = start;
+    for (docs) |doc| {
+        const delim = doc.word[0..doc.len];
+        while (true) {
+            if (i >= text.len) return text.len;
+            const eol = std.mem.indexOfScalarPos(u8, text, i, '\n') orelse return text.len;
+            var line = text[i..eol];
+            if (doc.dash) line = std.mem.trimStart(u8, line, "\t");
+            i = eol + 1;
+            if (std.mem.eql(u8, line, delim)) break;
+        }
+    }
+    return i;
+}
+
 /// The abbreviation ending exactly at `cursor`, if the word there is in
 /// command position, unquoted, and defined.
 pub fn find(sh: *const Shell, buf: []const u8, cursor: usize) ?Match {
@@ -75,6 +117,17 @@ pub fn find(sh: *const Shell, buf: []const u8, cursor: usize) ?Match {
     // never a command and does not change command position (`> out cmd` is
     // parsed by Bash as a redirection followed by the command `cmd`).
     var redir_target = false;
+    // Here-documents opened on the current line. Their bodies start after the
+    // next newline and run to a line equal to the delimiter, and nothing in a
+    // body is a command, as in Bash.
+    var docs: [max_docs]HereDoc = undefined;
+    var ndocs: usize = 0;
+    var heredoc_op: ?bool = null; // set while the next word is a delimiter; true for `<<-`
+    // Open `(` groups, so a `)` closing `$(` can restore the command position
+    // of the surrounding word. Plain `( ... )` subshells restore nothing.
+    var stack: [max_depth]Group = undefined;
+    var depth: usize = 0;
+    var subst_next = false;
     while (i < text.len) {
         const c = text[i];
         if (isBlank(c)) {
@@ -85,17 +138,41 @@ pub fn find(sh: *const Shell, buf: []const u8, cursor: usize) ?Match {
             // `<`, `>`, `&>` and friends start a redirection, whose target is
             // not a command.
             if (c == '&') i += 1;
+            const op_start = i;
             while (i < text.len and (text[i] == '<' or text[i] == '>' or text[i] == '&' or text[i] == '|')) : (i += 1) {
                 // `>&` and `>|` belong to the operator, but `>` after `&`
                 // already did.
+            }
+            heredoc_op = null;
+            if (std.mem.eql(u8, text[op_start..i], "<<")) {
+                heredoc_op = false;
+                if (i < text.len and text[i] == '-') {
+                    heredoc_op = true;
+                    i += 1;
+                }
             }
             redir_target = true;
             continue;
         }
         if (isOperator(c)) {
-            command = true;
-            redir_target = false;
             i += 1;
+            if (c == '(') {
+                if (depth < max_depth) stack[depth] = .{ .subst = subst_next, .command = command };
+                depth += 1;
+                command = true;
+            } else if (c == ')') {
+                if (depth > 0) {
+                    depth -= 1;
+                    command = if (depth < max_depth and stack[depth].subst) stack[depth].command else true;
+                } else command = true;
+            } else command = true;
+            subst_next = false;
+            redir_target = false;
+            heredoc_op = null;
+            if (c == '\n' and ndocs > 0) {
+                i = skipBodies(text, i, docs[0..ndocs]);
+                ndocs = 0;
+            }
             continue;
         }
         const start = i;
@@ -123,9 +200,20 @@ pub fn find(sh: *const Shell, buf: []const u8, cursor: usize) ?Match {
         }
         if (i > text.len) i = text.len;
         const word = text[start..i];
+        subst_next = i < text.len and text[i] == '(' and word[word.len - 1] == '$' and
+            !(word.len >= 2 and word[word.len - 2] == '\\');
         if (redir_target) {
             if (i == text.len) return null;
             redir_target = false;
+            if (heredoc_op) |dash| {
+                if (ndocs < max_docs) {
+                    const len = unquoteInto(&docs[ndocs].word, word);
+                    docs[ndocs].len = len;
+                    docs[ndocs].dash = dash;
+                    ndocs += 1;
+                }
+                heredoc_op = null;
+            }
             continue;
         }
         // A file descriptor number in front of a redirection (`2> err`).
@@ -142,6 +230,10 @@ pub fn find(sh: *const Shell, buf: []const u8, cursor: usize) ?Match {
         }
     }
     return null;
+}
+
+fn findEnd(sh: *const Shell, buf: []const u8) ?Match {
+    return find(sh, buf, buf.len);
 }
 
 fn testShell() !Shell {
@@ -196,4 +288,39 @@ test "quoted or escaped words and mid-word cursors do not expand" {
     try std.testing.expect(find(&sh, "\\gco", 4) == null);
     try std.testing.expect(find(&sh, "gco", 2) == null);
     try std.testing.expect(find(&sh, "echo 'a | gco", 13) == null);
+}
+
+test "here-document bodies are not command position" {
+    var sh = try testShell();
+    defer sh.deinit();
+    try std.testing.expect(findEnd(&sh, "cat <<EOF\ngco") == null);
+    try std.testing.expect(findEnd(&sh, "cat <<EOF\nfoo\ngco") == null);
+    try std.testing.expect(findEnd(&sh, "cat <<-EOF\n\tEOF\ngco") != null);
+    try std.testing.expect(findEnd(&sh, "cat <<'EOF'\ngco") == null);
+    try std.testing.expect(findEnd(&sh, "cat <<\"E O\"\nE O\ngco") != null);
+    try std.testing.expect(findEnd(&sh, "cat <<EOF\nx\nEOF\ngco") != null);
+    try std.testing.expect(findEnd(&sh, "cat <<EOF\nEOF\ngco") != null);
+    // Two here-documents on one line, and a partial delimiter line.
+    try std.testing.expect(findEnd(&sh, "cat <<A <<B\na\nA\ngco") == null);
+    try std.testing.expect(findEnd(&sh, "cat <<A <<B\na\nA\nb\nB\ngco") != null);
+    try std.testing.expect(findEnd(&sh, "cat <<EOF\nEOFX\ngco") == null);
+    // `<<<` is a here-string, not a here-document.
+    try std.testing.expect(findEnd(&sh, "cat <<< x\ngco") != null);
+    // Same line: the command before the heredoc operator still counts.
+    try std.testing.expect(findEnd(&sh, "cat <<EOF; gco") != null);
+}
+
+test "a parenthesis closing a substitution restores command position" {
+    var sh = try testShell();
+    defer sh.deinit();
+    try std.testing.expect(findEnd(&sh, "echo $(pwd) gco") == null);
+    try std.testing.expect(findEnd(&sh, "echo $(echo $(pwd) x) gco") == null);
+    try std.testing.expect(findEnd(&sh, "echo $(gco") != null);
+    try std.testing.expect(findEnd(&sh, "echo x$(pwd) gco") == null);
+    try std.testing.expect(findEnd(&sh, "X=$(pwd) gco") != null);
+    try std.testing.expect(findEnd(&sh, "echo > $(pwd) gco") == null);
+    // A plain subshell keeps its behaviour.
+    try std.testing.expect(findEnd(&sh, "(pwd) gco") != null);
+    try std.testing.expect(findEnd(&sh, "(gco") != null);
+    try std.testing.expect(findEnd(&sh, "echo $(pwd); gco") != null);
 }

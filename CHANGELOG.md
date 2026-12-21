@@ -166,6 +166,10 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 - `wsh run wait --timeout` could return up to 1 ms before the full duration had
   passed, because the deadline came from a millisecond reading that rounds
   down. The deadline now rounds up.
+- `abbr` lists `abbr -a -- NAME 'EXPANSION'` with a quoted name, so a listing
+  with a name such as `-g` or `a*b` replays. The editor no longer expands an
+  abbreviation at the start of a here-document body line, or after a `)` that
+  closes `$(...)`.
 - `read x <&-` no longer panics (or misbehaves in release builds): it prints
   `read error: 0: Bad file descriptor` and returns 1, as Bash does. Terminal
   mode checks treat any error as "not a terminal".
