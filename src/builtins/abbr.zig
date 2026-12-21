@@ -104,7 +104,7 @@ fn validName(name: []const u8) bool {
     return true;
 }
 
-/// One re-runnable `abbr -a NAME EXPANSION` line per abbreviation, sorted.
+/// One re-runnable `abbr -a -- NAME EXPANSION` line per abbreviation, sorted.
 fn list(ctx: Ctx) u8 {
     var arena_state = std.heap.ArenaAllocator.init(ctx.sh.gpa);
     defer arena_state.deinit();
@@ -115,7 +115,10 @@ fn list(ctx: Ctx) u8 {
     std.mem.sort([]const u8, names.items, {}, lessThan);
     var out: std.ArrayList(u8) = .empty;
     for (names.items) |name| {
-        out.print(arena, "abbr -a {s} ", .{name}) catch return 1;
+        // `--` so a name such as `-g` replays as a name, not an option.
+        out.appendSlice(arena, "abbr -a -- ") catch return 1;
+        quote.appendWord(&out, arena, name) catch return 1;
+        out.append(arena, ' ') catch return 1;
         quote.appendWord(&out, arena, ctx.sh.getAbbr(name).?) catch return 1;
         out.append(arena, '\n') catch return 1;
     }
