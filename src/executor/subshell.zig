@@ -27,6 +27,9 @@ fn child(ctx_ptr: *anyopaque) noreturn {
     sh.job_control = false;
     sh.tty_fd = -1;
     sh.should_exit = false;
+    sh.quiet_notices = false;
+    sh.subshell_exec = true;
+    sh.subshell_process = true;
     sh.return_pending = false;
     sh.break_pending = false;
     sh.continue_pending = false;

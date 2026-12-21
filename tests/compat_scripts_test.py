@@ -482,6 +482,29 @@ class JobTableTests(unittest.TestCase):
         self.check("/bin/sh -c 'exit 3' & sleep 0.1; wait %1; echo $?; wait %1; echo $?; wait %1; echo $?")
         self.check("/bin/sh -c 'exit 3' & sleep 0.1; wait %1; jobs %1; kill %1; echo $?")
 
+    def test_kill_notices_name_a_subshell_or_coproc_and_substitutions_stay_quiet(self):
+        # A forked `( )` execs its last external command as Bash does, so the
+        # parent's notice shows the `( ... )` text; a nested `( ( K ) )` runs in
+        # place, and command and process substitutions print no notice.
+        k = "sh -c 'kill -9 $$'"
+        for script in (
+            f"( {k} )",
+            f"( true; {k} )",
+            f"( {k} ) >/dev/null",
+            f"( {k} ) 2>&1",
+            f"( ( {k} ) )",
+            f"( ( true; {k} ) )",
+            f"( {k}; )",
+            f"( {k} ) | cat",
+            f"( {k} ) &\nwait",
+            f"( {k} ) && echo no",
+            f"x=$( {k} ); echo x",
+            f"cat <( {k} )\nsleep 0.2",
+            f"coproc {k}\nsleep 0.3\nwait",
+            f"coproc {{ {k}; echo hi; }}\nsleep 0.3\nwait",
+        ):
+            self.check(script)
+
     def test_a_job_reaped_during_wait_next_stays_for_the_job_builtins(self):
         start = "/bin/sh -c 'sleep 0.05; exit 5' & /bin/sh -c 'exit 7' & wait -n %1; "
         self.check(start + "kill %2; echo $?")

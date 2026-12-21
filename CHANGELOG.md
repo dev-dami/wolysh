@@ -152,6 +152,11 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ### Fixed
 
+- A killed `( ... )` subshell or coproc now shows in the kill notice as Bash
+  prints it: a forked subshell execs its last external command, so the
+  parent's notice carries the `( ... )` text, a nested `( ( K ) )` runs in
+  place, a coproc reads `coproc NAME cmd`, and command and process
+  substitutions print no notice.
 - `wsh -c` (and `-i -c`) now execs its last simple external command, as
   Bash does when nothing is left to do after it: the parent sees the
   program's own exit or signal (not `128+n`), and the program's `$PPID` is

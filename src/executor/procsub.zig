@@ -93,6 +93,7 @@ fn child(ctx_ptr: *anyopaque) noreturn {
     sh.job_control = false;
     sh.tty_fd = -1;
     sh.should_exit = false;
+    sh.quiet_notices = true;
     linux.exit(payload.run_source(sh, payload.src));
 }
 

@@ -432,7 +432,11 @@ fn launchCoproc(
     stage.stdio.out = from_child[1];
     stage.close_in_child = arena.dupe(i32, &.{ to_child[1], from_child[0] }) catch return 1;
 
-    const text = std.fmt.allocPrint(arena, "coproc {s}", .{name}) catch "coproc";
+    // Bash's job text is `coproc NAME cmd`, the command as written.
+    const text = blk: {
+        const cmd_text = pipelineText(arena, &.{cmd}, .{}) catch break :blk "coproc";
+        break :blk std.fmt.allocPrint(arena, "coproc {s} {s}", .{ name, cmd_text }) catch "coproc";
+    };
     sh.collectExits();
     const launched = proc.launch(arena, &.{stage}, .{}) catch |err| return runtime.expression_error(sh, err);
     const pid = launched.pids[launched.pids.len - 1];
@@ -554,6 +558,16 @@ fn runSingle(
         }
         if (cmd.compound) |compound| return runtime.run_compound(sh, compound);
         return runtime.run_statements(sh, cmd.group.?);
+    }
+
+    // The last command of a subshell is a subshell too: Bash runs it in the
+    // same process, so one process is killed and the notice shows the whole
+    // text, `( ( cmd ) )`.
+    if (sh.exec_candidate and sh.subshell_process and !background and cmd.redirects.len == 0) {
+        if (cmd.subshell) |statements| {
+            sh.subshell_exec = true;
+            return runtime.run_statements(sh, statements);
+        }
     }
 
     const body = stageBody(arena, cmd) catch |err| return runtime.expression_error(sh, err);

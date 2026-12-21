@@ -516,6 +516,11 @@ pub fn execReplace(e: *const Exec) noreturn {
 /// status a child would have exited with, after reporting why.
 pub fn execInPlace(stage: Stage) u8 {
     for (stage.close_in_child) |fd| _ = linux.close(fd);
+    // Only a subshell's last command has any: the shell is a forked child.
+    for (stage.redirects) |redirect| {
+        sys.dup2(redirect.source, redirect.target);
+        if (redirect.close_source) sys.closeFd(redirect.source);
+    }
     resetSignals();
     return tryExec(stage.exec.?);
 }
