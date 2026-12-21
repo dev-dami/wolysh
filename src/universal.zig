@@ -179,6 +179,10 @@ var loaded: std.StringHashMapUnmanaged(Loaded) = .empty;
 const Stamp = struct { present: bool = false, ino: u64 = 0, size: u64 = 0, sec: i64 = 0, nsec: u32 = 0 };
 var stamp: Stamp = .{};
 var have_stamp = false;
+/// The shell keeps itself in line with the store (an interactive one). Set
+/// before the first read, so a store that could not be read at startup is
+/// tried again before a later prompt.
+var syncing = false;
 var pinned: ?[]u8 = null;
 
 /// Frees the bookkeeping; tests call it, a shell never needs to.
@@ -192,6 +196,7 @@ pub fn reset(gpa: Allocator) void {
     loaded = .empty;
     stamp = .{};
     have_stamp = false;
+    syncing = false;
     if (pinned) |path| gpa.free(path);
     pinned = null;
 }
@@ -247,6 +252,7 @@ pub fn sync(sh: *Shell) void {
     var arena_state = std.heap.ArenaAllocator.init(sh.gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
+    syncing = true;
     if (!have_stamp and pinned == null) {
         if (resolvePath(sh, arena)) |path| pinned = sh.gpa.dupe(u8, path) catch null;
     }
@@ -286,12 +292,14 @@ pub fn sync(sh: *Shell) void {
 /// `universal` must not import every other stored variable and
 /// `wsh_user_paths` into itself.
 pub fn resyncIfLoaded(sh: *Shell) void {
-    if (have_stamp) sync(sh);
+    if (syncing) sync(sh);
 }
 
 /// Before a prompt: one `statx`, and a reload only when the store changed.
+/// Until a first read succeeds, every prompt tries again.
 pub fn refresh(sh: *Shell) void {
-    if (!have_stamp) return;
+    if (!syncing) return;
+    if (!have_stamp) return sync(sh);
     var arena_state = std.heap.ArenaAllocator.init(sh.gpa);
     defer arena_state.deinit();
     const now = currentStamp(sh, arena_state.allocator());
@@ -625,6 +633,36 @@ test "the store location stays where the shell first found it" {
     try testing.expectEqualStrings("/nonexistent-wsh-dir", sh.getVar("XDG_CONFIG_HOME").?.string);
     try testing.expectEqualStrings("1", sh.getVar("KEPT").?.string);
     try testing.expect(sh.getEnv("XDG_CONFIG_HOME") != null);
+}
+
+test "a store unreadable at startup is loaded by a later refresh" {
+    var home_buf: [128]u8 = undefined;
+    const home = try testHome(&home_buf);
+    defer cleanHome(home);
+    defer reset(testing.allocator);
+
+    var sh = try Shell.initBare(testing.allocator);
+    defer sh.deinit();
+    try sh.setEnv("XDG_CONFIG_HOME", home);
+    var dir_buf: [256]u8 = undefined;
+    const dir = try std.fmt.bufPrintZ(&dir_buf, "{s}/wsh", .{home});
+    _ = linux.mkdir(dir.ptr, 0o700);
+    var buf: [256]u8 = undefined;
+    const store = try std.fmt.bufPrintZ(&buf, "{s}/wsh/universal", .{home});
+    // A directory in the store's place cannot be read.
+    try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.mkdir(store.ptr, 0o700)));
+    sync(&sh);
+    try testing.expect(!have_stamp);
+    try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.rmdir(store.ptr)));
+    // Another shell writes the store; this one picks it up before a prompt.
+    var entries = [_]Entry{.{ .name = "LATER", .value = "yes", .exported = false }};
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    try writeEntries(&sh, arena_state.allocator(), &entries);
+    try testing.expect(sh.getVar("LATER") == null);
+    refresh(&sh);
+    try testing.expect(have_stamp);
+    try testing.expectEqualStrings("yes", sh.getVar("LATER").?.string);
 }
 
 test "an inherited exported variable is unexported by a non-exported store entry" {
