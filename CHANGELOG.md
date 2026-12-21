@@ -168,6 +168,13 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 - The highlighter reads `$'...'` strings with `\'` escapes, so a `$(` inside
   one no longer opens a substitution and hides a stray `)`.
 
+- A detached run's command now waits until its meta data is published. When
+  publishing fails and `wsh run -d` reports that the run did not start, the
+  command has not run, so a retry does not repeat its work.
+- Two sweeps that both find a run with no recorded end (for example two
+  `run status` calls) no longer overwrite each other: the end is set only if
+  the meta data reread under the run's lock still has none, so the first
+  stamp is kept.
 - A run sweep or `run rm` no longer deletes or rewrites a different run
   that took over a run's name after it was loaded: the act now locks the
   run directory and rechecks its start time and supervisor first.
