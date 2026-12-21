@@ -1873,6 +1873,10 @@ pub const Shell = struct {
     /// line, so a pending notice names the line after it.
     /// `exit` ends the shell without reading on, so it reports nothing.
     pub fn notifyAtEnd(self: *Shell, text: []const u8) void {
+        // Bash execs even with background jobs still running, which leaves
+        // them to a program that will never reap them: they stay zombies
+        // once they exit. Keeping the fork lets this shell reap them.
+        if (self.jobs.hasLiveProcesses()) return false;
         if (self.should_exit) return;
         var lines: usize = std.mem.count(u8, text, "\n");
         if (text.len != 0 and text[text.len - 1] != '\n') lines += 1;
