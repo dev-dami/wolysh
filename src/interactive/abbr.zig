@@ -4,8 +4,10 @@
 //! Only a bare word in command position qualifies: the first word of the
 //! line, or the first after `|`, `&&`, `||`, `;`, `&`, `(`, a newline, or a
 //! leading keyword such as `then` and `do`. A word with any quote or
-//! backslash in it never expands, as in fish. The scan is a light lexer, not
-//! the real parser, because the line is usually unfinished when you type it.
+//! backslash in it never expands, as in fish. An extended glob group such as
+//! `@(a|b)` stays inside its word, so its parentheses are not separators. The
+//! scan is a light lexer, not the real parser, because the line is usually
+//! unfinished when you type it.
 
 const std = @import("std");
 const shellmod = @import("../shell.zig");
@@ -27,6 +29,39 @@ fn isOperator(c: u8) bool {
         '|', '&', ';', '(', ')', '\n', '<', '>' => true,
         else => false,
     };
+}
+
+/// True when `c` opens an extended glob group when it directly precedes a
+/// `(`: `@(a|b)`, `!(x)`, `?(a)`, `*(a)`, `+(a)`.
+fn isExtglobOpener(c: u8) bool {
+    return c == '?' or c == '*' or c == '+' or c == '@' or c == '!';
+}
+
+/// Index just past the `)` closing the extended glob group that opens at
+/// `open`, or `text.len` when the group is unfinished. The group nests, and
+/// quotes and escapes inside it stay literal, as in the lexer.
+fn extglobEnd(text: []const u8, open: usize) usize {
+    var depth: usize = 0;
+    var i = open;
+    while (i < text.len) : (i += 1) {
+        switch (text[i]) {
+            '\\' => i += 1,
+            '\'' => i = std.mem.indexOfScalarPos(u8, text, i + 1, '\'') orelse return text.len,
+            '"' => {
+                i += 1;
+                while (i < text.len and text[i] != '"') : (i += 1) {
+                    if (text[i] == '\\') i += 1;
+                }
+            },
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if (depth == 0) return i + 1;
+            },
+            else => {},
+        }
+    }
+    return text.len;
 }
 
 fn allDigits(word: []const u8) bool {
@@ -213,7 +248,15 @@ pub fn find(sh: *const Shell, buf: []const u8, cursor: usize) ?Match {
         }
         const start = i;
         var quoted = false;
-        while (i < text.len and !isBlank(text[i]) and !isOperator(text[i])) : (i += 1) {
+        while (i < text.len) {
+            // An extended glob group belongs to its word, so its `(` and `)`
+            // are not operators: `@(a|b)`, `!(x)` and `*.@(c|h)` are one word
+            // each. A `(` with no such prefix still starts a subshell.
+            if (text[i] == '(' and i > start and isExtglobOpener(text[i - 1])) {
+                i = extglobEnd(text, i);
+                continue;
+            }
+            if (isBlank(text[i]) or isOperator(text[i])) break;
             switch (text[i]) {
                 '\\' => {
                     quoted = true;
@@ -233,6 +276,7 @@ pub fn find(sh: *const Shell, buf: []const u8, cursor: usize) ?Match {
                 },
                 else => {},
             }
+            i += 1;
         }
         if (i > text.len) i = text.len;
         const word = text[start..i];
@@ -384,6 +428,23 @@ test "a parenthesis closing a substitution restores command position" {
     try std.testing.expect(findEnd(&sh, "(pwd) gco") != null);
     try std.testing.expect(findEnd(&sh, "(gco") != null);
     try std.testing.expect(findEnd(&sh, "echo $(pwd); gco") != null);
+}
+
+test "an extended glob group stays part of its word" {
+    var sh = try testShell();
+    defer sh.deinit();
+    // The parentheses of `@(a|b)` are not separators, so `gco` is an argument.
+    try std.testing.expect(findEnd(&sh, "echo @(a|b) gco") == null);
+    try std.testing.expect(findEnd(&sh, "echo !(x)#y gco") == null);
+    try std.testing.expect(findEnd(&sh, "ls *.@(c|h) gco") == null);
+    // The group nests, and an unfinished one runs to the end of the line.
+    try std.testing.expect(findEnd(&sh, "echo @(a|@(b|c)) gco") == null);
+    try std.testing.expect(findEnd(&sh, "echo @(a|b gco") == null);
+    // A `#` after a substitution followed by a group is still one word.
+    try std.testing.expect(findEnd(&sh, "echo $(pwd)#@(x) gco") == null);
+    // A real separator still restores command position.
+    try std.testing.expect(findEnd(&sh, "echo @(a|b); gco") != null);
+    try std.testing.expect(findEnd(&sh, "echo $(pwd)#x; gco") != null);
 }
 
 test "a # right after a substitution continues the word, not a comment" {

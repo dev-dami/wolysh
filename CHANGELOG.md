@@ -163,6 +163,10 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ### Fixed
 
+- Abbreviation expansion keeps an extended glob group (`@(a|b)`, `!(x)`,
+  `*.@(c|h)`) inside its word, so its parentheses no longer look like
+  separators and an argument such as `gco` is no longer expanded:
+  `echo @(a|b) gco` stays put while `echo @(a|b); gco` still expands.
 - Abbreviation expansion treats a `#` right after a `$(...)` as part of
   the word, not a comment, so `echo $(pwd)#x; gco` still expands `gco`.
 - The highlighter reads `$'...'` strings with `\'` escapes, so a `$(` inside
