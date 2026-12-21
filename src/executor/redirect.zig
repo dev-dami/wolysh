@@ -160,7 +160,10 @@ pub fn apply(
 
     for (cmd.redirects) |redirect| {
         if (redirect.fd_var.len != 0) {
-            try openNamed(sh, arena, redirect, &map);
+            // `{v}>&4-` moves 4: the command runs without it, as in Bash.
+            if (try openNamed(sh, arena, redirect, &map)) |moved| {
+                try closeLogical(sh, arena, moved, floor, &map, opened, &actions);
+            }
             continue;
         }
         const target_fd = redirect.targetFd();
@@ -228,7 +231,11 @@ fn duplicate(
             // The child applies this after its own descriptors are wired
             // (pipeline pipes, earlier in this list), so it names the logical
             // descriptor rather than the concrete one the parent resolved.
-            try actions.append(arena, .{ .target = target_fd, .source = source_fd });
+            // A script descriptor this command never touched is the same in
+            // both, and a later `{v}>&N-` may close the shell's copy before
+            // the child starts, so the child takes the snapshot instead.
+            const child_source = if (source_fd > 2 and map.get(source_fd) == null) snapshot else source_fd;
+            try actions.append(arena, .{ .target = target_fd, .source = child_source });
             if (spec == .move and source_fd != target_fd) {
                 try closeLogical(sh, arena, source_fd, floor, map, opened, actions);
             }
@@ -533,7 +540,11 @@ pub fn applyPersistent(sh: *Shell, arena: std.mem.Allocator, redirects: []const 
 }
 
 fn persistOne(sh: *Shell, arena: std.mem.Allocator, redirect: ast.Redirect) Error!void {
-    if (redirect.fd_var.len != 0) return openNamed(sh, arena, redirect, null);
+    if (redirect.fd_var.len != 0) {
+        // `exec {v}>&4-` leaves the shell without 4, as Bash does.
+        if (try openNamed(sh, arena, redirect, null)) |moved| _ = linux.close(shellFd(sh, moved));
+        return;
+    }
     const target_fd = redirect.targetFd();
     try checkTarget(sh, target_fd);
 
@@ -576,9 +587,12 @@ fn install(sh: *Shell, source: i32, target_fd: i32) Error!void {
 
 /// `{name}>file`: a fresh descriptor at 10 or above, recorded in `name` and
 /// left open after the command. `{name}>&-` closes the one `name` holds.
-fn openNamed(sh: *Shell, arena: std.mem.Allocator, redirect: ast.Redirect, map: ?*const Map) Error!void {
+/// Returns the source descriptor of a move (`{name}>&N-`), which the caller
+/// must close.
+fn openNamed(sh: *Shell, arena: std.mem.Allocator, redirect: ast.Redirect, map: ?*const Map) Error!?i32 {
     var source: i32 = -1;
     var owned = false;
+    var moved: ?i32 = null;
     if (redirect.kind.duplicates()) {
         const text = try expand_mod.expandLiteral(sh, arena, redirect.target);
         const spec = parseDupTarget(text) orelse return reportAmbiguous(sh, text);
@@ -586,9 +600,10 @@ fn openNamed(sh: *Shell, arena: std.mem.Allocator, redirect: ast.Redirect, map: 
             .close => {
                 const fd = namedFd(sh, arena, redirect.fd_var) orelse return reportAmbiguous(sh, redirect.fd_var);
                 _ = linux.close(fd);
-                return;
+                return null;
             },
             .fd, .move => |source_fd| {
+                if (spec == .move) moved = source_fd;
                 if (map) |m| {
                     // What an earlier redirection of this command made of it.
                     source = m.resolve(source_fd) orelse return reportFd(sh, source_fd, "Bad file descriptor");
@@ -618,6 +633,7 @@ fn openNamed(sh: *Shell, arena: std.mem.Allocator, redirect: ast.Redirect, map: 
         reportPath(sh, redirect.fd_var, "readonly variable");
         return error.ExecutionFailed;
     };
+    return moved;
 }
 
 fn namedFd(sh: *Shell, arena: std.mem.Allocator, name: []const u8) ?i32 {

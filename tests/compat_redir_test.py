@@ -172,6 +172,16 @@ class RedirectCompatibilityTests(unittest.TestCase):
     def test_dev_fd_a_stage_cannot_open_fails_the_stage(self):
         self.same_as_bash("{ echo s; true | /bin/echo e >/dev/fd/9; echo rc=$?; } >o\ncat o\necho hi | cat >/dev/fd/7\necho rc=$?\n")
 
+    def test_named_move_closes_the_source_descriptor(self):
+        self.same_as_bash(
+            "/bin/sh -c 'echo hi >&4' 4>f {v}>&4-\necho rc=$?\ncat f\n"
+            "echo in >f\n/bin/sh -c 'cat <&4' 4<f {v}<&4-\necho rc=$?\n"
+            "exec 5>g\n: {v}>&5-\necho kept >&5\ncat g\n"
+            "fn(){ echo fn >&6; }\nexec 6>g\nfn {v}>&6- 2>/dev/null\necho rc=$?\n"
+            "exec 4>g\nexec {u}>&4-\necho x >&4\necho rc=$?\n"
+            "true 4>f {v}>&4\n/bin/sh -c 'echo dup >&4' 4>f {v}>&4\ncat f\n"
+        )
+
     # --- exec ----------------------------------------------------------------
 
     def test_exec_keeps_a_numbered_descriptor_open(self):
