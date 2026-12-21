@@ -172,6 +172,8 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 - `wsh config get` and `wsh config list` report a setting stored as a
   universal variable (`universal workspace_exec=true`) with its value and
   `universal` as the source, instead of the default.
+- An interactive shell whose universal store could not be read at startup
+  tries again before each prompt, instead of never syncing with it.
 - `read x <&-` no longer panics (or misbehaves in release builds): it prints
   `read error: 0: Bad file descriptor` and returns 1, as Bash does. Terminal
   mode checks treat any error as "not a terminal".
