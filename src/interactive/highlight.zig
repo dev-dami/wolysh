@@ -274,12 +274,24 @@ pub fn renderCarry(out: *std.Io.Writer, sh: *Shell, src: []const u8, checks_left
 /// before closing stays open for the lines after it.
 fn subOpen(word: []const u8, open: u8) u8 {
     var n: i32 = open;
+    var quote: u8 = 0;
     var i: usize = 0;
     while (i < word.len) : (i += 1) {
-        if (word[i] == '$' and i + 1 < word.len and word[i + 1] == '(') {
+        const c = word[i];
+        if (quote == '\'') {
+            if (c == '\'') quote = 0;
+            continue;
+        }
+        if (c == '\\') {
+            i += 1;
+        } else if (c == '"') {
+            quote = if (quote == '"') 0 else '"';
+        } else if (c == '\'' and quote == 0) {
+            quote = '\'';
+        } else if (c == '$' and i + 1 < word.len and word[i + 1] == '(') {
             n += 1;
             i += 1;
-        } else if (word[i] == ')' and n > 0) n -= 1;
+        } else if (c == ')' and n > 0) n -= 1;
     }
     return @intCast(@min(n, 255));
 }
@@ -712,4 +724,24 @@ test "the path-check budget is shared by the lines of one frame" {
     }
     try std.testing.expectEqual(@as(usize, 3), count);
     try std.testing.expectEqual(@as(u8, 0), budget);
+}
+
+test "a $( in single quotes, escaped or literal does not open a group" {
+    var sh = try Shell.initBare(std.testing.allocator);
+    defer sh.deinit();
+    // The stray `)` after a quoted `$(` is flagged again.
+    const cases = [_][]const u8{ "echo '$(' )", "echo \\$( )" };
+    for (cases) |line| {
+        const out = try renderLines(&sh, &.{line});
+        defer std.testing.allocator.free(out);
+        try std.testing.expect(std.mem.indexOf(u8, out, red ++ ")") != null);
+    }
+    try std.testing.expectEqual(@as(u8, 0), subOpen("'$('", 0));
+    try std.testing.expectEqual(@as(u8, 0), subOpen("\\$(", 0));
+    try std.testing.expectEqual(@as(u8, 1), subOpen("\"$(\"", 0));
+    try std.testing.expectEqual(@as(u8, 1), subOpen("x$(", 0));
+    // A real unfinished group still carries across lines.
+    const out = try renderLines(&sh, &.{ "echo $(", ")" });
+    defer std.testing.allocator.free(out);
+    try std.testing.expect(std.mem.indexOf(u8, out, red ++ ")") == null);
 }
