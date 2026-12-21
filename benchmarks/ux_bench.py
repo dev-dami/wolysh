@@ -282,6 +282,11 @@ def measure_keystrokes(session):
         if elapsed is None:
             return None
         latencies.append(elapsed)
+        # The editor can finish the frame in a later read than the one that
+        # carried the character, so take the rest of the response before
+        # counting: otherwise both counts follow the pty read boundaries.
+        rest, _ = session.settle(quiet=0.005)
+        output += rest
         drawn.append(len(output))
         clears.append(len(FULL_CLEAR.findall(output)))
     return {
