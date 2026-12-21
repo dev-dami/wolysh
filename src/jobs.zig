@@ -216,6 +216,11 @@ pub const Table = struct {
     /// remembers them too). Oldest entries are overwritten.
     finished: [64]Finished = [_]Finished{.{}} ** 64,
     finished_next: usize = 0,
+    /// Above 0 while a trap action runs: `sweep` keeps the jobs then, so a
+    /// handler (`trap true CHLD`) does not drop a job the script has waited
+    /// for and will wait for again. Bash drops them at its own points, not
+    /// when a trap runs.
+    sweep_held: u32 = 0,
 
     pub const Finished = struct { pid: i32 = 0, status: u8 = 0 };
 
@@ -432,6 +437,7 @@ pub const Table = struct {
 
     /// Drops jobs that finished and have already been reported.
     pub fn sweep(self: *Table, allocator: std.mem.Allocator) void {
+        if (self.sweep_held != 0) return;
         var i: usize = 0;
         while (i < self.jobs.items.len) {
             const job = &self.jobs.items[i];

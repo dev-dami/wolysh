@@ -76,6 +76,8 @@ pub fn universal(ctx: Ctx) u8 {
             }
             _ = store.erase(ctx.sh, name, true) catch |err| {
                 status = storeFailure(ctx, name, err);
+                // Ctrl-C ends the command: the remaining names are left alone.
+                if (err == error.Interrupted) return status;
             };
         }
         return status;
@@ -229,6 +231,16 @@ fn pathAdd(ctx: Ctx, arena: Allocator) u8 {
         return 2;
     }
 
+    // Diagnostics are written only after the store lock is released: a
+    // stalled stderr reader would otherwise keep the lock held and make
+    // every other shell fail with StoreBusy.
+    var diags: std.ArrayList(u8) = .empty;
+    const status = pathAddLocked(ctx, arena, append, session, dirs, &diags);
+    if (diags.items.len > 0) ctx.err(diags.items);
+    return status;
+}
+
+fn pathAddLocked(ctx: Ctx, arena: Allocator, append: bool, session: bool, dirs: []const []const u8, diags: *std.ArrayList(u8)) u8 {
     // A persistent change reads the stored list, so take the lock and catch
     // up with other shells' changes first: PATH is then built from what the
     // store holds now, and no change made elsewhere is overwritten.
@@ -240,12 +252,12 @@ fn pathAdd(ctx: Ctx, arena: Allocator) u8 {
     var status: u8 = 0;
     for (dirs) |raw| {
         const dir = normalise(ctx, arena, raw) orelse {
-            ctx.errFmt("wsh: path: `{s}': not a usable directory name\n", .{raw});
+            diags.print(arena, "wsh: path: `{s}': not a usable directory name\n", .{raw}) catch {};
             status = 1;
             continue;
         };
         if (inList(current, dir) or inList(added.items, dir)) continue;
-        if (!isDir(arena, dir)) ctx.errFmt("wsh: path: warning: {s}: no such directory\n", .{dir});
+        if (!isDir(arena, dir)) diags.print(arena, "wsh: path: warning: {s}: no such directory\n", .{dir}) catch {};
         added.append(arena, dir) catch return 1;
     }
     if (added.items.len == 0) return status;
@@ -267,7 +279,7 @@ fn pathAdd(ctx: Ctx, arena: Allocator) u8 {
     for (stored) |d| if (!inList(added.items, d)) keep.append(arena, d) catch return 1;
     if (append) keep.appendSlice(arena, added.items) catch return 1;
     if (!saveStoredPaths(ctx, arena, keep.items)) {
-        ctx.err("wsh: path: cannot save wsh_user_paths\n");
+        diags.appendSlice(arena, "wsh: path: cannot save wsh_user_paths\n") catch {};
         return 1;
     }
     ctx.sh.setEnv("PATH", joined) catch return 1;
@@ -281,6 +293,14 @@ fn pathRemove(ctx: Ctx, arena: Allocator) u8 {
         ctx.err(path_usage);
         return 2;
     }
+    // As in `path add`: diagnostics wait until the store lock is released.
+    var diags: std.ArrayList(u8) = .empty;
+    const status = pathRemoveLocked(ctx, arena, dirs, &diags);
+    if (diags.items.len > 0) ctx.err(diags.items);
+    return status;
+}
+
+fn pathRemoveLocked(ctx: Ctx, arena: Allocator, dirs: []const []const u8, diags: *std.ArrayList(u8)) u8 {
     const lock = lockStore(ctx, arena) orelse return 1;
     defer lock.release();
     store.resyncIfLoaded(ctx.sh);
@@ -303,13 +323,13 @@ fn pathRemove(ctx: Ctx, arena: Allocator) u8 {
             stored_changed = true;
         }
         if (!found) {
-            ctx.errFmt("wsh: path: {s}: not in PATH\n", .{dir});
+            diags.print(arena, "wsh: path: {s}: not in PATH\n", .{dir}) catch {};
             status = 1;
         }
     }
     const joined = store.joinList(arena, current.items) catch return 1;
     if (stored_changed and !saveStoredPaths(ctx, arena, stored.items)) {
-        ctx.err("wsh: path: cannot save wsh_user_paths\n");
+        diags.appendSlice(arena, "wsh: path: cannot save wsh_user_paths\n") catch {};
         return 1;
     }
     ctx.sh.setEnv("PATH", joined) catch return 1;

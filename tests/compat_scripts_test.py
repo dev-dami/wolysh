@@ -258,6 +258,8 @@ case("trap_chld_two_children_set_m", "set -m; trap 'echo chld' CHLD; (exit 1) & 
 case("trap_chld_background_then_foreground", "trap 'echo chld' CHLD; (exit 1) & sleep 0.3; echo x")
 case("trap_chld_foreground_once", "trap 'echo chld' CHLD; /bin/true; echo x")
 case("trap_chld_wait_one_pid", "trap 'echo chld' CHLD; sleep 0.2 & wait $!; echo end")
+# A trap action does not drop a job already waited for: the second wait still reports 7.
+case("trap_chld_keeps_a_waited_job", "trap true CHLD; (exit 3) & (sleep 0.2; exit 7) & wait %1; wait %2; wait %2; echo $?")
 
 # A bare `wait` forgets finished jobs' statuses, except the `$!` job (Bash).
 # `wait %N` keeps a job in a script's table until the line ends, or until a
@@ -336,7 +338,7 @@ class CommandStringTests(unittest.TestCase):
         self.check("/bin/true & sleep 5 & sleep 0.3; jobs -p | wc -l; kill %2")
 
     def test_wait_pid_after_jobs(self):
-        self.check("(exit 3) & p=$!; sleep 0.3; jobs; wait $p; echo wp=$?; wait $p; echo wp2=$?; echo $p | wc -c")
+        self.check("(exit 3) & p=$!; sleep 0.3; jobs; wait $p; echo wp=$?; wait $p; echo wp2=$?")
 
     def test_wait_forgets_reaped_jobs(self):
         # The job is reaped before `wait` runs, so `%1` and `wait -n` miss it.

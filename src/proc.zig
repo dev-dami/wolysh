@@ -787,6 +787,23 @@ fn supervise(stage: Stage, alive: i32, limit_ms: u64) noreturn {
     killOwnGroup();
 }
 
+/// Undoes a launch whose setup failed after children were forked: kills and
+/// reaps them, then, when `terminal_fd` is a terminal, takes it back for this
+/// shell's group. A child that took the terminal in `childRun` would otherwise
+/// leave it with a group that is gone. Reaping comes first so that no late
+/// child can take the terminal again.
+pub fn abortLaunch(pids: []const i32, pgid: i32, terminal_fd: i32) void {
+    if (terminal_fd >= 0 and pgid > 0) signalGroup(pgid, .KILL);
+    for (pids) |pid| {
+        if (pid <= 0) continue;
+        signalProcess(pid, .KILL);
+        _ = waitPid(pid, 0);
+    }
+    if (terminal_fd >= 0) {
+        if (sys.getpgid(0)) |mine| sys.tcsetpgrp(terminal_fd, mine);
+    }
+}
+
 /// Forks every stage, wiring the pipes between them, and returns the pids.
 /// The caller waits for the job or registers it as a background job.
 pub fn launch(arena: std.mem.Allocator, stages: []const Stage, options: LaunchOptions) Error!Launched {
@@ -819,6 +836,8 @@ pub fn launch(arena: std.mem.Allocator, stages: []const Stage, options: LaunchOp
                 _ = linux.close(p[0]);
                 _ = linux.close(p[1]);
             }
+            // Earlier stages already forked; one may hold the terminal.
+            abortLaunch(pids[0..idx], pgid, options.terminal_fd);
             return error.ForkFailed;
         }
         const pid: i32 = @intCast(rc);
@@ -900,6 +919,21 @@ test "create a pipe and read from a child" {
 
     const st = waitPid(launched.pids[0], 0).?;
     try std.testing.expectEqual(@as(u8, 0), st.exitCode());
+}
+
+test "abortLaunch kills and reaps what a failed setup leaves running" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const argv = try buildArgv(arena, &.{ "sleep", "30" });
+    const envp = try buildArgv(arena, &.{"PATH=/usr/bin:/bin"});
+    const exec = Exec{ .path = "/bin/sleep", .argv = argv, .envp = envp };
+    const launched = try launch(arena, &.{.{ .exec = &exec, .stdio = .{} }}, .{ .new_group = true });
+    abortLaunch(launched.pids, launched.pgid, -1);
+    // Reaped already: nothing is left to wait for.
+    try std.testing.expect(waitPid(launched.pids[0], linux.W.NOHANG) == null);
+    try std.testing.expect(!probeProcess(launched.pids[0]));
 }
 
 test "recording entry dispositions skips signals that cannot have handlers" {

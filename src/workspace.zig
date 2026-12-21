@@ -222,6 +222,9 @@ fn memberPackages(arena: Allocator, list: *std.ArrayList(Watched), root: []const
 
 fn memberPackage(arena: Allocator, list: *std.ArrayList(Watched), root: []const u8, path: []const u8) Allocator.Error!?Named {
     const dir = try joinPath(arena, root, path);
+    // Watched before the manifest is read, so a manifest created later in a
+    // directory that has none yet is noticed.
+    try watchDir(arena, list, dir);
     const text = (try readMarker(arena, list, dir, "Cargo.toml")) orelse return null;
     const package = (try parseCargoToml(arena, text)).package orelse return null;
     return .{ .name = package, .description = path };
@@ -890,7 +893,9 @@ pub fn parseZigSteps(arena: Allocator, text: []const u8) Allocator.Error![]const
             const tail = std.mem.trimStart(u8, rest[default_note.len..], " ");
             rest = try std.fmt.allocPrint(arena, "default: {s}", .{tail});
         }
-        try out.append(arena, .{ .name = name, .description = rest });
+        // Copied: the cache holds these past the listing text, which
+        // `stopSteps` frees.
+        try out.append(arena, .{ .name = try arena.dupe(u8, name), .description = rest });
     }
     return out.items;
 }
@@ -1805,4 +1810,41 @@ test "workspace members complete as package names, not paths" {
     try testing.expectEqualStrings("my-gen", members[1].name);
 
     removeTree(arena, root);
+}
+
+test "a member manifest created after the first look is noticed" {
+    var state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    const root = try scratch(arena, "member-later");
+    try fixture(arena, root, "Cargo.toml", "[workspace]\nmembers = [\"crates/core\", \"tools/*\"]\n");
+    try makeDirs(arena, try std.fmt.allocPrint(arena, "{s}/crates/core", .{root}));
+    try makeDirs(arena, try std.fmt.allocPrint(arena, "{s}/tools/gen", .{root}));
+    try setMtime(arena, try std.fmt.allocPrint(arena, "{s}/crates/core", .{root}), 1_000_000_000);
+    try setMtime(arena, try std.fmt.allocPrint(arena, "{s}/tools/gen", .{root}), 1_000_000_000);
+    var sh = try shellAt(root);
+    defer sh.deinit();
+    defer reset();
+
+    try testing.expectEqual(@as(usize, 0), (try current(&sh)).members.len);
+    try fixture(arena, root, "crates/core/Cargo.toml", "[package]\nname = \"my-core\"\n");
+    try setMtime(arena, try std.fmt.allocPrint(arena, "{s}/crates/core", .{root}), 1_000_000_100);
+    try testing.expectEqual(@as(usize, 1), (try current(&sh)).members.len);
+    try fixture(arena, root, "tools/gen/Cargo.toml", "[package]\nname = \"my-gen\"\n");
+    try setMtime(arena, try std.fmt.allocPrint(arena, "{s}/tools/gen", .{root}), 1_000_000_100);
+    try testing.expectEqual(@as(usize, 2), (try current(&sh)).members.len);
+
+    removeTree(arena, root);
+}
+
+test "step names outlive the listing text they were parsed from" {
+    var cache = std.heap.ArenaAllocator.init(testing.allocator);
+    defer cache.deinit();
+    const text = try testing.allocator.dupe(u8, "  install (default)   Copy build artifacts\n  test   Run unit tests\n");
+    const steps = try parseZigSteps(cache.allocator(), text);
+    // `stopSteps` frees the listing while the cached steps stay in use.
+    @memset(text, 'X');
+    testing.allocator.free(text);
+    try testing.expectEqualStrings("install", steps[0].name);
+    try testing.expectEqualStrings("test", steps[1].name);
 }

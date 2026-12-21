@@ -721,7 +721,10 @@ fn waitStages(
         return status;
     };
     @memset(statuses, 0);
-    const job = sh.jobs.add(sh.gpa, launched.pgid, launched.pids, text, true) catch return 1;
+    const job = sh.jobs.add(sh.gpa, launched.pgid, launched.pids, text, true) catch {
+        proc.abortLaunch(launched.pids, launched.pgid, if (sh.job_control) sh.tty_fd else -1);
+        return 1;
+    };
     const outcome = sh.waitForegroundStages(job, statuses);
 
     if (outcome.stopped) {

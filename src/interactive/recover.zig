@@ -131,7 +131,10 @@ fn notExecutableHint(arena: std.mem.Allocator, sh: *Shell, ctx: Context) !?Hint 
     const file = if (std.mem.indexOfScalar(u8, name, '/') != null)
         (resolve(arena, ctx.cwd, name) orelse return null)
     else blk: {
-        if (builtins.lookup(name) != null or sh.funcs.contains(name) or sh.aliases.contains(name)) return null;
+        // An alias only stands in front of `PATH` while aliases expand; with
+        // `shopt -u expand_aliases` the executor bypasses it.
+        const aliased = sh.options.expand_aliases and sh.aliases.contains(name);
+        if (builtins.lookup(name) != null or sh.funcs.contains(name) or aliased) return null;
         const found = (proc.locate(arena, name, sh.pathEnv()) catch return null) orelse return null;
         operand = found;
         break :blk (arena.dupeZ(u8, found) catch return null);
@@ -898,6 +901,21 @@ test "the chmod hint names the file found on PATH, quoted" {
     const hints = try fixture.collect(.{ .line = "tool", .status = 126, .cwd = "/" });
     const want = try std.fmt.allocPrint(fixture.arena(), "tool is not executable — chmod +x {s}/tool", .{fixture.root});
     try expectHint(hints, want);
+}
+
+test "an alias stops the chmod hint only while aliases expand" {
+    var fixture = try Fixture.init();
+    defer fixture.deinit();
+    try fixture.writeFile("tool", "#!/bin/sh\n");
+    try fixture.sh.setEnv("PATH", fixture.root);
+    try fixture.sh.setAlias("tool", "echo hi");
+
+    const on = try fixture.collect(.{ .line = "tool", .status = 126, .cwd = "/" });
+    try testing.expectEqual(@as(usize, 0), on.len);
+
+    fixture.sh.options.expand_aliases = false;
+    const off = try fixture.collect(.{ .line = "tool", .status = 126, .cwd = "/" });
+    try expectHint(off, "tool is not executable — chmod +x");
 }
 
 test "a later executable on PATH means the first file is not to blame" {

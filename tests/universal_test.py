@@ -319,6 +319,45 @@ class ConcurrentWrites(UniversalCase):
         self.assertIn("locked", r.stderr)
         self.assertFalse(self.store.exists())
 
+    def test_path_add_diagnostics_do_not_hold_the_store_lock(self):
+        import time
+        # Enough warnings to fill the stderr pipe, which nobody reads.
+        long = "x" * 200
+        dirs = " ".join(f"{self.home}/missing-{long}-{i}" for i in range(300))
+        slow = subprocess.Popen([str(SHELL), "--no-config", "-c", f"path add {dirs}"],
+                                env=self.env(), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        try:
+            time.sleep(2)
+            self.assertIsNone(slow.poll(), "the diagnostics should still be blocked on the full pipe")
+            start = time.monotonic()
+            (self.home / "ok").mkdir()
+            r = self.wsh(f"path add {self.home}/ok; echo rc=$?")
+            self.assertEqual(r.stdout, "rc=0\n", r.stderr)
+            self.assertLess(time.monotonic() - start, 6)
+        finally:
+            slow.kill()
+            slow.communicate()
+
+    def test_an_interrupted_erase_leaves_the_remaining_names_alone(self):
+        import fcntl
+        import signal
+        import time
+        self.wsh("universal A=1; universal B=2")
+        with open(str(self.store) + ".lock", "w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            p = subprocess.Popen([str(SHELL), "--no-config", "-c", "trap : INT; universal -e A B; echo rc=$?"],
+                                 env=self.env(), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            time.sleep(1)
+            p.send_signal(signal.SIGINT)
+            # Free the lock right after: a loop that went on to B would take it.
+            time.sleep(0.3)
+            fcntl.flock(lock, fcntl.LOCK_UN)
+        out, err = p.communicate(timeout=30)
+        self.assertEqual(out, "rc=130\n", err)
+        text = self.store.read_text()
+        self.assertIn("\tA\t", text)
+        self.assertIn("\tB\t", text)
+
     def test_a_lock_held_for_a_few_seconds_is_waited_out(self):
         # Another shell's burst of fsynced writes can hold the lock for
         # seconds on a loaded machine, so a short wait must not give up.

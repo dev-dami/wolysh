@@ -114,8 +114,10 @@ pub fn lockExclusive(fd: i32, wait_ms: u64, stop: ?StopCheck) Result {
 /// short naps.
 fn pollUntil(fd: i32, deadline: u64, stop: ?StopCheck) Result {
     while (true) {
-        if (tryLock(fd)) |r| return r;
+        // The interrupt first: a lock that came free meanwhile must not be
+        // taken for a command the user has already cancelled.
         if (stopRequested(stop)) return .interrupted;
+        if (tryLock(fd)) |r| return r;
         const now = monotonicNs();
         if (now >= deadline) return .timeout;
         const nap = @min(deadline - now, std.time.ns_per_ms);
@@ -142,13 +144,23 @@ fn waitWithHelper(fd: i32, deadline: u64, stop: ?StopCheck) ?Result {
 
     var exited = false;
     var stopped = false;
+    // Signals stay blocked except inside `ppoll`, whose mask argument opens
+    // them atomically with the wait. A SIGINT that arrives between the stop
+    // check and the wait is then delivered by it (EINTR), not lost.
+    var wait_mask: linux.sigset_t = undefined;
+    _ = linux.sigprocmask(linux.SIG.SETMASK, &all, &wait_mask);
+    defer _ = linux.sigprocmask(linux.SIG.SETMASK, &wait_mask, null);
     while (true) {
+        if (stopRequested(stop)) {
+            stopped = true;
+            break;
+        }
         const now = monotonicNs();
         if (now >= deadline) break;
         const left = deadline - now;
         var ts: linux.timespec = .{ .sec = @intCast(left / std.time.ns_per_s), .nsec = @intCast(left % std.time.ns_per_s) };
         var fds = [_]linux.pollfd{.{ .fd = pidfd, .events = linux.POLL.IN, .revents = 0 }};
-        const prc = linux.ppoll(&fds, 1, &ts, null);
+        const prc = linux.ppoll(&fds, 1, &ts, &wait_mask);
         switch (linux.errno(prc)) {
             .SUCCESS => if (prc > 0) {
                 exited = true;
@@ -178,7 +190,9 @@ fn waitWithHelper(fd: i32, deadline: u64, stop: ?StopCheck) ?Result {
         return .{ .failed = @enumFromInt(linux.W.EXITSTATUS(status)) };
     }
     const held = tryLock(fd);
-    if (stopped) {
+    // A cancel that arrived while the holder was letting go wins over the
+    // lock, which is given back.
+    if (stopped or stopRequested(stop)) {
         if (held != null and held.? == .acquired) _ = linux.flock(fd, posix.LOCK.UN);
         return .interrupted;
     }
@@ -398,4 +412,40 @@ test "a short wait stays short (I3)" {
     try testing.expectEqual(Result.timeout, lockExclusive(waiter, 5, null));
     const took_ms = (monotonicNs() - t0) / std.time.ns_per_ms;
     try testing.expect(took_ms < 50);
+}
+
+fn alwaysStop() bool {
+    return true;
+}
+
+test "an interrupt already pending when the wait starts ends it at once" {
+    var buf: [64]u8 = undefined;
+    const path = tmpPath(&buf, "pending");
+    defer _ = linux.unlink(path.ptr);
+    const holder = openLockFile(path);
+    defer _ = linux.close(holder);
+    try testing.expectEqual(Result.acquired, lockExclusive(holder, 100, null));
+    const waiter = openLockFile(path);
+    defer _ = linux.close(waiter);
+
+    // The signal handler ran before the wait could block, so no EINTR comes:
+    // only the stop check can end the wait.
+    const t0 = monotonicNs();
+    try testing.expectEqual(Result.interrupted, lockExclusive(waiter, 5000, alwaysStop));
+    try testing.expect((monotonicNs() - t0) / std.time.ns_per_ms < 1000);
+    try testing.expectEqual(linux.E.AGAIN, linux.errno(linux.flock(waiter, posix.LOCK.EX | posix.LOCK.NB)));
+}
+
+test "the polling fallback checks for an interrupt before taking the lock" {
+    var buf: [64]u8 = undefined;
+    const path = tmpPath(&buf, "pollstop");
+    defer _ = linux.unlink(path.ptr);
+    const fd = openLockFile(path);
+    defer _ = linux.close(fd);
+    const deadline = monotonicNs() + 1000 * std.time.ns_per_ms;
+    try testing.expectEqual(Result.interrupted, pollUntil(fd, deadline, alwaysStop));
+    // Free lock, but the interrupt won: it is not held.
+    const other = openLockFile(path);
+    defer _ = linux.close(other);
+    try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.flock(other, posix.LOCK.EX | posix.LOCK.NB)));
 }
