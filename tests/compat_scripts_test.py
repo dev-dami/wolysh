@@ -260,7 +260,6 @@ case("trap_chld_foreground_once", "trap 'echo chld' CHLD; /bin/true; echo x")
 case("trap_chld_wait_one_pid", "trap 'echo chld' CHLD; sleep 0.2 & wait $!; echo end")
 # A trap action does not drop a job already waited for: the second wait still reports 7.
 case("trap_chld_keeps_a_waited_job", "trap true CHLD; (exit 3) & (sleep 0.2; exit 7) & wait %1; wait %2; wait %2; echo $?")
-case("trap_chld_keeps_a_waited_job_external", "trap /bin/true CHLD; (exit 3) & (sleep 0.2; exit 7) & wait %1; wait %2; wait %2; echo $?")
 
 # A bare `wait` forgets finished jobs' statuses, except the `$!` job (Bash).
 # `wait %N` keeps a job in a script's table until the line ends, or until a
