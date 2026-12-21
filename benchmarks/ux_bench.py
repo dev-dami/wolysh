@@ -202,12 +202,26 @@ class Session:
             self.eof = True
         return chunk
 
-    def drain(self, quiet=0.03, limit=2.0):
-        """Reads until the shell has written nothing for `quiet` seconds."""
+    def settle(self, quiet=0.03, limit=2.0):
+        """Reads until the shell has written nothing for `quiet` seconds.
+        Returns everything read and the time its last byte arrived, which is
+        None when nothing arrived: the quiet wait only confirms the shell has
+        stopped, so a sample taken from this method ends at that last byte."""
+        chunks = []
+        last = None
         deadline = time.perf_counter() + limit
         while time.perf_counter() < deadline:
-            if not self.read(quiet):
-                return
+            chunk = self.read(quiet)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            last = time.perf_counter()
+        return b"".join(chunks), last
+
+    def drain(self, quiet=0.03, limit=2.0):
+        """Reads until the shell has written nothing for `quiet` seconds and
+        throws what it read away."""
+        self.settle(quiet, limit)
 
     def time(self, data, needle=None, timeout=WAIT):
         """Milliseconds from writing `data` until `needle` is drawn, or until
@@ -245,10 +259,14 @@ def measure_startup(session):
         elapsed, _ = session.time(b"", PROMPT)
         return elapsed
     start = time.perf_counter()
-    if session.time(b"", None) is None or session.eof:
+    elapsed, _ = session.time(b"", None)
+    if elapsed is None or session.eof:
         return None
-    session.drain(quiet=0.02)
-    return (time.perf_counter() - start) * 1000
+    # No prompt marker to stop at: the sample ends where the output ends. The
+    # quiet interval that confirms the shell has stopped is harness latency
+    # and is not part of what the user waits for, so use the last byte read.
+    _, last = session.settle(quiet=0.02)
+    return elapsed if last is None else (last - start) * 1000
 
 
 def measure_keystrokes(session):
