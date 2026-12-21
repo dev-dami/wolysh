@@ -64,6 +64,16 @@ def kill_session(sid):
             pass
 
 
+def has_open(pid, path):
+    """True when process `pid` holds a descriptor open on `path`."""
+    fd_dir = pathlib.Path("/proc") / str(pid) / "fd"
+    try:
+        links = [os.readlink(fd_dir / entry) for entry in os.listdir(fd_dir)]
+    except OSError:
+        return False
+    return str(path) in links
+
+
 def wait_until(predicate, timeout=5.0, interval=0.02):
     deadline = time.time() + timeout
     while time.time() < deadline:
@@ -377,7 +387,9 @@ class RunTests(AgentTestCase):
         waiter = subprocess.Popen([str(SHELL), "run", "wait", "reused"], env=self.env,
                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         try:
-            time.sleep(0.5)
+            # The waiter opens the log once it has loaded the original run.
+            log = (self.state / "runs" / "reused" / "output.log").resolve()
+            self.assertTrue(wait_until(lambda: has_open(waiter.pid, log)))
             self.assertIsNone(waiter.poll())
             # As if the run expired and a new one took its name: a finished
             # run with another start time and supervisor.
