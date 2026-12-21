@@ -730,14 +730,38 @@ pub fn supervisorTrailer(buf: *[8]u8, code: u8) []const u8 {
     return std.fmt.bufPrint(buf, "\x00{d}", .{code}) catch unreachable;
 }
 
-/// Kills the caller's whole process group, the caller included.
+/// The supervisor leads its own process group. Both `setpgid` calls can
+/// fail (a seccomp filter, say), and the supervisor then shares the shell's
+/// group, where a group-wide kill would take the shell and its other jobs.
+var supervisor_leads_group = false;
+/// The program the supervisor started, 0 until it has one.
+var supervisor_child: i32 = 0;
+
+/// What the supervisor's cleanup sends SIGKILL to: its whole group (0) when
+/// it leads that group, else only the program it started, null when there
+/// is none yet.
+fn supervisorKillTarget(leads_group: bool, child: i32) ?i32 {
+    if (leads_group) return 0;
+    if (child > 0) return child;
+    return null;
+}
+
+fn killSupervised() void {
+    const target = supervisorKillTarget(supervisor_leads_group, supervisor_child) orelse return;
+    _ = linux.kill(target, .KILL);
+}
+
+/// Kills the caller's whole process group, the caller included, or only
+/// the program when the group is not the supervisor's own.
 fn killOwnGroup() noreturn {
-    _ = linux.kill(0, .KILL);
+    killSupervised();
     linux.exit(137);
 }
 
 fn onSupervisorAlarm(_: linux.SIG) callconv(.c) void {
-    _ = linux.kill(0, .KILL);
+    killSupervised();
+    // Outside its own group the kill above spared the supervisor.
+    if (!supervisor_leads_group) linux.exit(137);
 }
 
 /// Closes every descriptor but those in `keep`, so the supervisor holds none
@@ -768,6 +792,7 @@ fn closeRange(first: i32, last: i32) void {
 
 /// The supervisor's side of `launchSupervised`; never returns.
 fn supervise(stage: Stage, alive: i32, limit_ms: u64) noreturn {
+    supervisor_leads_group = linux.getpgid(0) == linux.getpid();
     resetSignals();
     // Not the shell's handlers: its SIGCHLD handler would reap the program
     // first, and an ignored SIGCHLD reaps it before its status can be read.
@@ -791,6 +816,7 @@ fn supervise(stage: Stage, alive: i32, limit_ms: u64) noreturn {
         childRun(stage, stage.stdio.in, stage.stdio.out, &.{}, null, -1, false, &none);
     }
     const child: i32 = @intCast(rc);
+    supervisor_child = child;
     // A forked child has no timer, so only the supervisor carries it. The
     // handler kills the group; SIGALRM's default would end only the
     // supervisor and leave the program running.
@@ -1037,6 +1063,14 @@ test "trap '' CHLD keeps the shell's SIGCHLD at its default" {
     _ = linux.sigaction(.CHLD, null, &now);
     try std.testing.expect(now.handler.handler == linux.SIG.DFL);
     try std.testing.expect(trap_ignored & signalBit(.CHLD) != 0);
+}
+
+test "the supervisor kills its group only when it leads that group" {
+    try std.testing.expectEqual(@as(?i32, 0), supervisorKillTarget(true, 0));
+    try std.testing.expectEqual(@as(?i32, 0), supervisorKillTarget(true, 4242));
+    // Still in the shell's group: never `kill(0)`, only the program.
+    try std.testing.expectEqual(@as(?i32, 4242), supervisorKillTarget(false, 4242));
+    try std.testing.expectEqual(@as(?i32, null), supervisorKillTarget(false, 0));
 }
 
 test "recording entry dispositions skips signals that cannot have handlers" {
