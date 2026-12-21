@@ -1926,7 +1926,7 @@ fn runHelper(sh: *Shell, arena: Allocator, argv: []const []const u8, timeout_ms:
     if (!helpers_allowed) return null;
     // The last line of defence for every path that reaches here: `zig build`
     // runs the project's build.zig, whatever its arguments.
-    if (argv.len >= 2 and eql(basename(argv[0]), "zig") and eql(argv[1], "build")) {
+    if (isZigBuild(argv)) {
         if (!sh.config.workspace_exec) return null;
         // It compiles build.zig first, seconds on a cold cache: never on the
         // editor's time. `zig build --help` runs in the background like the
@@ -1957,6 +1957,12 @@ pub const Option = struct {
 var cache_gpa: ?Allocator = null;
 var git_commands: ?[]const []const u8 = null;
 var option_cache: std.StringHashMapUnmanaged([]const Option) = .empty;
+/// When a helper run that yielded nothing may be tried again, by key. One
+/// Tab asks for the same help several times (the subcommand, its options,
+/// the hint), and each ask that times out would hold the editor for the
+/// whole helper timeout again.
+var helper_failed: std.StringHashMapUnmanaged(i64) = .empty;
+const helper_retry_ms = 5000;
 
 fn ownLines(gpa: Allocator, names: []const []const u8) ![]const []const u8 {
     const owned = try gpa.alloc([]const u8, names.len);
@@ -2000,15 +2006,28 @@ pub fn resetCaches() void {
     }
     option_cache.deinit(gpa);
     option_cache = .empty;
+    var failed = helper_failed.iterator();
+    while (failed.next()) |entry| gpa.free(entry.key_ptr.*);
+    helper_failed.deinit(gpa);
+    helper_failed = .empty;
     cache_gpa = null;
 }
 
 /// Runs `argv` once per `key` and keeps what `parse` makes of its output
 /// (stderr included) for the session. A run that yields nothing is not
-/// kept, so a timeout is retried next time.
+/// kept, but it is not repeated for `helper_retry_ms` either, so one Tab
+/// pays a timeout once; a later Tab tries again.
 fn cachedHelper(sh: *Shell, arena: Allocator, key: []const u8, argv: []const []const u8, parse: *const fn (Allocator, []const u8) Allocator.Error![]const Option) ![]const Option {
     if (option_cache.get(key)) |cached| return cached;
-    const output = runHelper(sh, arena, argv, helper_timeout_ms, true) orelse return &.{};
+    if (helper_failed.get(key)) |retry_at| {
+        if (helper_proc.monotonicMs() < retry_at) return &.{};
+    }
+    const output = runHelper(sh, arena, argv, helper_timeout_ms, true) orelse {
+        // Not failures: hints run no helpers, and `zig build --help` answers
+        // null while its background run is still going. A later Tab reads it.
+        if (helpers_allowed and !isZigBuild(argv)) rememberFailure(key);
+        return &.{};
+    };
     const parsed = try parse(arena, output);
     if (cache_gpa == null) cache_gpa = std.heap.smp_allocator;
     const gpa = cache_gpa.?;
@@ -2018,6 +2037,24 @@ fn cachedHelper(sh: *Shell, arena: Allocator, key: []const u8, argv: []const []c
     errdefer gpa.free(owned_key);
     try option_cache.put(gpa, owned_key, owned);
     return owned;
+}
+
+fn isZigBuild(argv: []const []const u8) bool {
+    return argv.len >= 2 and eql(basename(argv[0]), "zig") and eql(argv[1], "build");
+}
+
+/// Notes that the helper for `key` just failed. Out of memory only means it
+/// is tried again at once.
+fn rememberFailure(key: []const u8) void {
+    if (cache_gpa == null) cache_gpa = std.heap.smp_allocator;
+    const gpa = cache_gpa.?;
+    const retry_at = helper_proc.monotonicMs() + helper_retry_ms;
+    if (helper_failed.getPtr(key)) |slot| {
+        slot.* = retry_at;
+        return;
+    }
+    const owned_key = gpa.dupe(u8, key) catch return;
+    helper_failed.put(gpa, owned_key, retry_at) catch gpa.free(owned_key);
 }
 
 /// The options in `argv`'s help output, read once per `key`.
@@ -3193,6 +3230,29 @@ test "long options of a command come from its --help" {
     try testing.expectEqual(@as(usize, 1), res.items.len);
     try testing.expectEqualStrings("--almost-all ", res.items[0]);
     try testing.expect(option_cache.get("ls") != null);
+}
+
+test "a helper that failed is not run again at once, but is after its backoff" {
+    var sh = try Shell.initBare(testing.allocator);
+    defer sh.deinit();
+    defer resetCaches();
+    try sh.setEnv("PATH", "/usr/bin:/bin");
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const key = "subcommands wsh-no-such-helper";
+    const argv = &[_][]const u8{ "wsh-no-such-helper", "--help" };
+    try testing.expectEqual(@as(usize, 0), (try cachedHelper(&sh, arena, key, argv, parseSubcommands)).len);
+    try testing.expect(helper_failed.get(key) != null);
+    // Within the backoff the helper is not even looked for: a script that
+    // appears now stays unrun.
+    helper_failed.getPtr(key).?.* = helper_proc.monotonicMs() + 60_000;
+    try testing.expectEqual(@as(usize, 0), (try cachedHelper(&sh, arena, key, argv, parseSubcommands)).len);
+    // Past it, the run is tried (and fails again here), with a new deadline.
+    helper_failed.getPtr(key).?.* = helper_proc.monotonicMs() - 1;
+    try testing.expectEqual(@as(usize, 0), (try cachedHelper(&sh, arena, key, argv, parseSubcommands)).len);
+    try testing.expect(helper_failed.get(key).? > helper_proc.monotonicMs());
 }
 
 test "menu descriptions name each command's kind" {
