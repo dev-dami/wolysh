@@ -602,9 +602,6 @@ class EditorRenderTests(unittest.TestCase):
                                      if new_cols == 20 else rows + ["apple  apricot  avocado"], files)
                     self.assertEqual("\n".join(t.screen.lines()).count("avocado"), 1, t.screen.dump())
 
-    def screen_text(self, t):
-        return "\n".join(t.screen.lines())
-
     def test_redo_follows_undo_and_a_new_edit_clears_it(self):
         t = self.term(cols=40)
         t.type("echo one")
@@ -679,10 +676,20 @@ class EditorRenderTests(unittest.TestCase):
         t = self.term(cols=40)
         t.type('echo "abc')
         t.send(b"\r")
-        t.wait(lambda s: s.y == 1)
+        self.assertTrue(t.wait(lambda s: s.y == 1),
+                        "Enter on an open quote opens a second input row\n" + t.screen.dump())
         t.type('def"')
         t.send(b"\r")
-        self.assertTrue(t.wait(lambda s: "abc" in self.screen_text(t) and "def" in self.screen_text(t)), t.screen.dump())
+        # The echoed command already carries `abc` and `def`, so wait for the
+        # command's own output instead: the two rows it prints, then a fresh
+        # prompt with the cursor on its empty line.
+        def ran(s):
+            lines = s.lines()
+            return (lines[0].startswith('$ echo "abc') and lines[1].endswith('def"')
+                    and lines[2:4] == ["abc", "def"] and lines[4].startswith("$")
+                    and (s.y, s.x) == (4, 2))
+        self.assertTrue(t.wait(ran),
+                        "the continued command prints both rows, then a new prompt\n" + t.screen.dump())
         t.close()
 
 
