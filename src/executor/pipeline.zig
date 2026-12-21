@@ -568,8 +568,18 @@ fn runSingle(
     // text, `( ( cmd ) )`.
     if (sh.exec_candidate and sh.subshell_process and !background and cmd.redirects.len == 0) {
         if (cmd.subshell) |statements| {
-            sh.subshell_exec = true;
-            return runtime.run_statements(sh, statements);
+            // Only when the inner subshell needs no boundary of its own: an
+            // EXIT, ERR, DEBUG or RETURN trap the enclosing subshell set would
+            // be replaced by the inner one's, where Bash runs both.
+            if (!sh.hasScopedTraps()) {
+                sh.subshell_exec = true;
+                // As a forked subshell starts: the logical depth goes up and
+                // the parent's jobs are gone (`( sleep 1 & ( jobs ) )`).
+                strict.enterSubshell(sh);
+                sh.jobs.forgetAll();
+                sh.coproc_list.clearRetainingCapacity();
+                return runtime.run_statements(sh, statements);
+            }
         }
     }
 
@@ -726,6 +736,7 @@ fn waitStages(
         @memset(statuses, status);
         return status;
     }
+    sh.captureTerminalModes();
     const launched = proc.launch(arena, stages, .{
         .new_group = sh.job_control,
         .terminal_fd = if (sh.job_control) sh.tty_fd else -1,

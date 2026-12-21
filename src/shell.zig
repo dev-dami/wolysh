@@ -1501,13 +1501,20 @@ pub const Shell = struct {
         return if (self.job_control) linux.W.UNTRACED else 0;
     }
 
+    /// Reads the terminal's modes once, while the shell still owns it in its
+    /// cooked state. Call this before a foreground job launches: a child that
+    /// runs `stty raw` and dies at once would otherwise be snapshotted raw.
+    pub fn captureTerminalModes(self: *Shell) void {
+        if (self.tty_modes == null and self.interactive and self.job_control and self.tty_fd >= 0) {
+            self.tty_modes = sys.tcgetattr(self.tty_fd);
+        }
+    }
+
     fn waitJob(self: *Shell, job: *jobs.Job, statuses: ?[]u8) WaitOutcome {
         // The first foreground job finds the terminal as the shell started
         // with it (the editor has left raw mode), which Bash reads when job
         // control starts.
-        if (self.tty_modes == null and self.interactive and self.job_control and self.tty_fd >= 0 and job.foreground) {
-            self.tty_modes = sys.tcgetattr(self.tty_fd);
-        }
+        if (job.foreground) self.captureTerminalModes();
         self.giveTerminal(job.pgid);
 
         var last_status: u8 = job.status;
@@ -1799,6 +1806,13 @@ pub const Shell = struct {
             return;
         }
         self.writeKilledNotice(job);
+    }
+
+    /// True when an EXIT, ERR, DEBUG or RETURN trap is set: a nested subshell
+    /// then needs its own process boundary, which drops those traps.
+    pub fn hasScopedTraps(self: *const Shell) bool {
+        return self.traps[exit_trap] != null or self.traps[err_trap] != null or
+            self.traps[debug_trap] != null or self.traps[return_trap] != null;
     }
 
     /// True when the external command `stage`, the last command of `-c`
