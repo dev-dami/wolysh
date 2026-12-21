@@ -408,6 +408,28 @@ class RunTests(AgentTestCase):
         self.assertEqual(waiter.returncode, 1, err)
         self.assertIn(b"removed while waiting", err)
 
+    def test_run_that_did_not_start_never_ran_its_command(self):
+        # A file size limit of 0 makes publishing the meta data fail. The
+        # launcher then reports that the run did not start, and the command
+        # must not have run, so a retry does not repeat its work.
+        import resource
+
+        marker = pathlib.Path(self.runtime) / "marker"
+        result = subprocess.run(
+            [str(SHELL), "run", "-d", "--name", "nostart", f"touch {marker}"],
+            env=self.env,
+            cwd=self.runtime,
+            capture_output=True,
+            timeout=20,
+            check=False,
+            preexec_fn=lambda: resource.setrlimit(resource.RLIMIT_FSIZE, (0, 0)),
+        )
+        self.assertEqual(result.returncode, 1, result)
+        self.assertIn(b"did not start", result.stderr)
+        time.sleep(0.5)
+        self.assertFalse(marker.exists())
+        self.assertFalse((self.state / "runs" / "nostart").exists())
+
     def test_lost_run_is_marked(self):
         self.ok("run", "-d", "--name", "orphan", "sleep 30")
         meta = self.meta("orphan")

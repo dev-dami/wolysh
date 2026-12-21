@@ -496,17 +496,23 @@ fn supervise(launch: *const Launch) noreturn {
     if (pair) |p| pty.plainNewlines(p.slave);
     var sync: [2]i32 = undefined;
     if (linux.errno(linux.pipe2(&sync, .{ .CLOEXEC = true })) != .SUCCESS) linux.exit(1);
+    // The worker waits on `go` until the meta data is published, so a run
+    // the launcher reports as not started never ran any of its command.
+    var go: [2]i32 = undefined;
+    if (linux.errno(linux.pipe2(&go, .{ .CLOEXEC = true })) != .SUCCESS) linux.exit(1);
 
     const rc = linux.fork();
     if (linux.errno(rc) != .SUCCESS) linux.exit(1);
     if (rc == 0) {
         _ = linux.close(sync[0]);
+        _ = linux.close(go[1]);
         _ = linux.close(ready_fd);
         _ = linux.close(dir_fd);
-        work(launch, log_fd, pair, sync[1]);
+        work(launch, log_fd, pair, sync[1], go[0]);
     }
     const pid: i32 = @intCast(rc);
     _ = linux.close(sync[1]);
+    _ = linux.close(go[0]);
     if (pair == null) sys.setpgid(pid, pid);
     if (pair) |p| _ = linux.close(p.slave);
     // The worker reports once it leads its own group, so `run kill` cannot
@@ -530,9 +536,12 @@ fn supervise(launch: *const Launch) noreturn {
         .tty = launch.tty,
     };
     if (!writeMeta(arena, launch.dir, meta)) {
+        // Closing `go` unwritten makes the worker exit before the command.
         proc.signalGroup(pid, .KILL);
         linux.exit(1);
     }
+    _ = sys.writeAll(go[1], "g");
+    _ = linux.close(go[1]);
     _ = sys.writeAll(ready_fd, "r");
     _ = linux.close(ready_fd);
 
@@ -570,7 +579,7 @@ fn relay(master: i32, log_fd: i32, pid: i32) ?proc.Status {
     return finished orelse proc.waitPid(pid, 0);
 }
 
-fn work(launch: *const Launch, log_fd: i32, pair: ?pty.Pair, sync_fd: i32) noreturn {
+fn work(launch: *const Launch, log_fd: i32, pair: ?pty.Pair, sync_fd: i32, go_fd: i32) noreturn {
     if (pair) |p| {
         _ = sys.setsid();
         _ = pty.makeControlling(p.slave);
@@ -586,6 +595,11 @@ fn work(launch: *const Launch, log_fd: i32, pair: ?pty.Pair, sync_fd: i32) noret
     _ = linux.close(log_fd);
     _ = sys.writeAll(sync_fd, "w");
     _ = linux.close(sync_fd);
+    // End of file instead of a byte means the meta data was not published
+    // and the launcher reports that the run did not start, so nothing runs.
+    var go: [1]u8 = undefined;
+    if (sys.readAll(go_fd, &go) != 1) linux.exit(1);
+    _ = linux.close(go_fd);
     proc.resetSignals();
 
     const ctx = launch.ctx;
