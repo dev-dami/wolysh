@@ -267,6 +267,11 @@ pub const Shell = struct {
     shell_pgid: i32 = 0,
     tty_fd: i32 = -1,
     job_control: bool = false,
+    /// The terminal's modes while the shell owns it, as Bash's
+    /// `shell_tty_info`: read before the first foreground job and after
+    /// each one that exits, put back after one that stops or dies of
+    /// a signal.
+    tty_modes: ?std.posix.termios = null,
     /// Running a `-c` command string. Bash never lists a finished job from
     /// one (it is dropped as soon as it is reaped), unlike a script file.
     command_string: bool = false,
@@ -1428,6 +1433,21 @@ pub const Shell = struct {
         }
     }
 
+    /// After a foreground job, as Bash's `wait_for`: a job that stopped or
+    /// died of a signal (an editor on Ctrl-Z, `stty raw` then `kill -9`)
+    /// may have left the terminal raw, so the saved modes go back; one that
+    /// exited normally changed them on purpose (`stty -echo`), so they are
+    /// read again and kept. `fg` does not give a job back its own modes,
+    /// as in Bash: the program sets them again on SIGCONT.
+    fn settleTerminalModes(self: *Shell, job: *const jobs.Job, abnormal: bool) void {
+        if (!self.interactive or !self.job_control or self.tty_fd < 0 or !job.foreground) return;
+        if (abnormal) {
+            if (self.tty_modes) |modes| sys.tcsetattr(self.tty_fd, modes);
+        } else {
+            self.tty_modes = sys.tcgetattr(self.tty_fd);
+        }
+    }
+
     pub fn giveTerminal(self: *Shell, pgid: i32) void {
         if (!self.job_control or self.tty_fd < 0) return;
         sys.tcsetpgrp(self.tty_fd, pgid);
@@ -1471,11 +1491,20 @@ pub const Shell = struct {
     }
 
     fn waitJob(self: *Shell, job: *jobs.Job, statuses: ?[]u8) WaitOutcome {
+        // The first foreground job finds the terminal as the shell started
+        // with it (the editor has left raw mode), which Bash reads when job
+        // control starts.
+        if (self.tty_modes == null and self.interactive and self.job_control and self.tty_fd >= 0 and job.foreground) {
+            self.tty_modes = sys.tcgetattr(self.tty_fd);
+        }
         self.giveTerminal(job.pgid);
 
         var last_status: u8 = job.status;
         var last_signal: ?u32 = job.signal;
         var stopped_signal: ?u32 = null;
+        // Any process of the job, not just the last, as Bash's
+        // `job_signal_status`.
+        var signaled = false;
         const wait_flags = self.stopReports();
         // With `set -b` the wait also wakes for the other jobs, so one that
         // finishes meanwhile is reported at once, as Bash does.
@@ -1490,6 +1519,7 @@ pub const Shell = struct {
                 reaped_any = true;
                 switch (st.kind) {
                     .exited, .signaled => {
+                        if (st.kind == .signaled) signaled = true;
                         if (idx + 1 == job.pids.len) {
                             last_status = st.exitCode();
                             last_signal = if (st.kind == .signaled) st.sig else null;
@@ -1511,6 +1541,7 @@ pub const Shell = struct {
                 // Stop the rest of the pipeline too, so the job is coherent.
                 proc.signalGroup(job.pgid, .STOP);
                 self.takeTerminal();
+                self.settleTerminalModes(job, true);
                 const status = 128 +% @as(u8, @intCast(@min(sig, 127)));
                 if (statuses) |out| {
                     for (job.pids, 0..) |pid, idx| {
@@ -1538,6 +1569,7 @@ pub const Shell = struct {
         }
 
         self.takeTerminal();
+        self.settleTerminalModes(job, signaled);
         // Bash reaps every finished child while it waits for a foreground
         // one, so a coprocess that exited meanwhile loses its variables here.
         // The sweep of reported jobs waits for the caller: dropping a job

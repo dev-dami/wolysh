@@ -197,6 +197,13 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
   under the notice) and while a foreground command waits. A `trap ... CHLD`
   still runs once per child, and children reaped before the trap was set no
   longer count toward its first runs.
+- The terminal's modes are restored after a foreground job stops or is
+  killed by a signal, as Bash does, so an editor suspended with Ctrl-Z or a
+  `stty raw` program killed with `kill -9` no longer leaves the next command
+  in raw mode. Modes a job sets before it exits normally (`stty -echo`) are
+  kept, and `fg` does not give a job back its own modes, as in Bash.
+- `fg` gives the job the terminal before it sends SIGCONT, as Bash does, so
+  a job that reads as soon as it resumes no longer stops again on SIGTTIN.
 - A background job killed by a signal is reported as Bash reports it. A
   shell without a terminal prints `NAME: line N: 4242 Killed  cmd` at the
   next line it reads (or at the end of the text), for `jobs`, `wait` and

@@ -134,6 +134,16 @@ pub fn tcsetpgrp(fd: fd_t, pgid: i32) void {
     posix.tcsetpgrp(fd, pgid) catch {};
 }
 
+pub fn tcgetattr(fd: fd_t) ?posix.termios {
+    return posix.tcgetattr(fd) catch null;
+}
+
+/// Sets the modes once pending output is written (TCSADRAIN), as Bash's
+/// `set_tty_state` does.
+pub fn tcsetattr(fd: fd_t, modes: posix.termios) void {
+    posix.tcsetattr(fd, .DRAIN, modes) catch {};
+}
+
 pub fn tcgetpgrp(fd: fd_t) ?i32 {
     return posix.tcgetpgrp(fd) catch null;
 }

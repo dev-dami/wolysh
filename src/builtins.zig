@@ -562,6 +562,10 @@ fn resumeJob(ctx: Ctx, job: *jobs.Job, foreground: bool) u8 {
     // `fg` makes the job current; `bg` leaves the marks alone and prints
     // the one the job has, `[1]+ sleep 10 &`, as Bash's `start_job` does.
     if (foreground) ctx.sh.jobs.setCurrent(job.id);
+    // `fg` hands over the terminal before SIGCONT, as Bash's `start_job`
+    // does: a job that reads the moment it resumes would otherwise still be
+    // in the background and stop again on SIGTTIN.
+    if (foreground) ctx.sh.giveTerminal(job.pgid);
     proc.signalGroup(job.pgid, .CONT);
     if (!foreground) {
         const mark = [1]u8{ctx.sh.jobs.marker(job)};
