@@ -192,7 +192,8 @@ fn resultingMode(path: [:0]const u8, mode: linux.mode_t) linux.mode_t {
 }
 
 /// `writeAtomic` with an explicit creation mode. The temporary file has a
-/// random name and is created with `O_EXCL | O_NOFOLLOW`, so a planted file or
+/// random, bounded name (not derived from `path`, whose basename may already
+/// be near `NAME_MAX`) and is created with `O_EXCL | O_NOFOLLOW`, so a planted file or
 /// symlink at a guessable name is never written through. `rename(2)` replaces
 /// a symlinked `path` itself rather than following it. The file keeps the mode
 /// of an existing `path`; a new one gets `mode` less the umask. Any failure of
@@ -216,14 +217,13 @@ fn writeAtomicSync(arena: std.mem.Allocator, path: []const u8, bytes: []const u8
     // does in Bash.
     const slash = std.mem.lastIndexOfScalar(u8, path, '/');
     const dir: []const u8 = if (slash) |i| path[0..i] else ".";
-    const base: []const u8 = if (slash) |i| path[i + 1 ..] else path;
     const final = arena.dupeZ(u8, path) catch return false;
     const want = resultingMode(final, mode);
     var attempt: u8 = 0;
     while (attempt < 8) : (attempt += 1) {
         var rnd: [8]u8 = undefined;
         if (linux.errno(linux.getrandom(&rnd, rnd.len, 0)) != .SUCCESS) return false;
-        const tmp = std.fmt.allocPrintSentinel(arena, "{s}/.{s}.{x}", .{ dir, base, std.mem.readInt(u64, &rnd, .little) }, 0) catch return false;
+        const tmp = std.fmt.allocPrintSentinel(arena, "{s}/.wsh-tmp.{x}", .{ dir, std.mem.readInt(u64, &rnd, .little) }, 0) catch return false;
         // Created private, then set to the wanted mode, so it is never wider
         // than that.
         const rc = linux.openat(linux.AT.FDCWD, tmp.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true, .NOFOLLOW = true, .CLOEXEC = true }, 0o600);
@@ -242,9 +242,22 @@ fn writeAtomicSync(arena: std.mem.Allocator, path: []const u8, bytes: []const u8
             _ = linux.unlinkat(linux.AT.FDCWD, tmp.ptr, 0);
             return false;
         }
+        // The rename is a directory change: sync it too, or a crash can keep
+        // the old entry. A failure here is not a write failure (`path` is
+        // already replaced), so it is ignored.
+        if (sync) syncDir(arena, dir);
         return true;
     }
     return false;
+}
+
+fn syncDir(arena: std.mem.Allocator, dir: []const u8) void {
+    const z = arena.dupeZ(u8, if (dir.len == 0) "/" else dir) catch return;
+    const rc = linux.openat(linux.AT.FDCWD, z.ptr, .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .CLOEXEC = true }, 0);
+    if (linux.errno(rc) != .SUCCESS) return;
+    const fd: i32 = @intCast(rc);
+    _ = linux.fsync(fd);
+    _ = linux.close(fd);
 }
 
 /// Opens a directory for `flock(2)`. Null when it does not exist.
@@ -523,4 +536,18 @@ fn modeOf(path: [:0]const u8) linux.mode_t {
     var st: linux.Statx = undefined;
     _ = linux.statx(linux.AT.FDCWD, path.ptr, 0, .{ .MODE = true }, &st);
     return st.mode & 0o7777;
+}
+
+test "a destination basename near NAME_MAX still gets an atomic write" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const dir = try testDir(arena, "longname");
+    defer _ = removeTree(arena, dir);
+    const name = try arena.alloc(u8, 240);
+    @memset(name, 'n');
+    const path = try std.fmt.allocPrintSentinel(arena, "{s}/{s}", .{ dir, name }, 0);
+    try testing.expect(writeAtomicMode(arena, path, "long\n", 0o600));
+    try testing.expect(publish(arena, path, "again\n"));
+    try testing.expectEqual(@as(u64, 6), fileSizeOr0(arena, path));
 }

@@ -104,6 +104,9 @@ const Reopen = struct {
     /// `{v}<&N`: the logical descriptor the child duplicates onto `v`'s, when
     /// the parent's copy may not be what the child has at `N`.
     dup: i32 = -1,
+    /// `{v}>&-` inside a command: the descriptor `v` holds, to be closed for
+    /// this command only (the child's action list), not in the shell.
+    close: i32 = -1,
 };
 
 const SavedFd = struct { fd: i32, saved: i32, cloexec: bool };
@@ -215,6 +218,7 @@ pub fn apply(
                 if (reopen.dup >= 0) try actions.append(arena, .{ .target = allocated, .source = reopen.dup });
                 if (reopen.fd >= 0) try actions.append(arena, .{ .target = allocated, .source = allocated, .reopen = reopen.fd, .reopen_flags = reopen.flags, .reopen_path = reopen.path });
             }
+            if (reopen.close >= 0) try closeLogical(sh, arena, reopen.close, floor, &map, opened, &actions);
             if (moved) |source| {
                 try closeLogical(sh, arena, source, floor, &map, opened, &actions);
             }
@@ -662,6 +666,14 @@ fn openNamed(sh: *Shell, arena: std.mem.Allocator, redirect: ast.Redirect, map: 
         switch (spec) {
             .close => {
                 const fd = namedFd(sh, arena, redirect.fd_var) orelse return reportAmbiguous(sh, redirect.fd_var);
+                // Under a command the close belongs to that command, as Bash
+                // does it: the shell keeps its copy (`exec {v}>&-` closes it).
+                if (map != null) {
+                    if (reopen) |note| {
+                        note.close = fd;
+                        return null;
+                    }
+                }
                 _ = linux.close(fd);
                 return null;
             },

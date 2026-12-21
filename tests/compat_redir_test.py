@@ -210,6 +210,17 @@ class RedirectCompatibilityTests(unittest.TestCase):
             "exec 3>y\n/bin/echo Z 4>&3 >/dev/fd/4 {v}>&3- | cat\ncat y\n"
         )
 
+    def test_named_close_under_a_command_leaves_the_shells_descriptor(self):
+        # `{v}>&-` closes the descriptor for that command only; `exec {v}>&-`
+        # is what closes the shell's own.
+        self.same_as_bash(
+            "exec {v}>f\necho \"v=$v\"\n/bin/ls /proc/self/fd {v}>&- | tr '\\n' ' '; echo\n"
+            "echo kept >&$v\ncat f\n"
+            "echo hi | { /bin/ls /proc/self/fd {v}>&- | tr '\\n' ' '; }; echo\n"
+            "echo more >&$v\ncat f\n"
+            "exec {v}>&-\n[ -e /proc/self/fd/$v ]; echo rc=$?\n"
+        )
+
     def test_named_descriptor_on_an_external_command_does_not_leak(self):
         # Bash opens `{v}` in the forked child, so the shell keeps neither the
         # descriptor nor the variable.
