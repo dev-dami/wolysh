@@ -289,6 +289,11 @@ pub fn tryLock(fd: i32) bool {
     return linux.errno(linux.flock(fd, posix.LOCK.EX | posix.LOCK.NB)) == .SUCCESS;
 }
 
+/// Takes an exclusive lock, waiting for it. False if a signal interrupts.
+pub fn lockWait(fd: i32) bool {
+    return linux.errno(linux.flock(fd, posix.LOCK.EX)) == .SUCCESS;
+}
+
 /// Deletes `path` and the files directly inside it.
 pub fn removeTree(arena: std.mem.Allocator, path: [:0]const u8) bool {
     var dir = fs.openDir(path) orelse return false;
@@ -336,11 +341,18 @@ pub fn signalSession(sid: i32, skip: i32, skip_group: ?i32, sig: u32) void {
     }
 }
 
-const ProcessIds = struct { group: i32, session: i32 };
+pub const ProcessIds = struct {
+    parent: i32,
+    group: i32,
+    session: i32,
+    /// Field 22, clock ticks after boot: with the pid it names one process,
+    /// since a pid reused later has a later start. Null if not readable.
+    start: ?u64 = null,
+};
 
-/// The group and session of `pid` from `/proc/<pid>/stat`, or null for a
-/// zombie or a process that is gone.
-fn processIds(pid: i32) ?ProcessIds {
+/// The parent, group, session and start time of `pid` from
+/// `/proc/<pid>/stat`, or null for a zombie or a process that is gone.
+pub fn processIds(pid: i32) ?ProcessIds {
     var path_buf: [32]u8 = undefined;
     const path = std.fmt.bufPrintSentinel(&path_buf, "/proc/{d}/stat", .{pid}, 0) catch return null;
     const fd = sys.openRead(path) orelse return null;
@@ -350,16 +362,21 @@ fn processIds(pid: i32) ?ProcessIds {
     return parseStat(buf[0..n]);
 }
 
-/// The fields after the command name start: state, ppid, pgrp, session.
+/// The fields after the command name start: state, ppid, pgrp, session,
+/// then (as field 22 of the line) the start time.
 fn parseStat(stat: []const u8) ?ProcessIds {
     const close = std.mem.lastIndexOfScalar(u8, stat, ')') orelse return null;
     var fields = std.mem.tokenizeScalar(u8, stat[close + 1 ..], ' ');
     const run_state = fields.next() orelse return null;
     if (std.mem.eql(u8, run_state, "Z")) return null;
-    _ = fields.next() orelse return null;
+    const parent = std.fmt.parseInt(i32, fields.next() orelse return null, 10) catch return null;
     const group = std.fmt.parseInt(i32, fields.next() orelse return null, 10) catch return null;
     const session = std.fmt.parseInt(i32, fields.next() orelse return null, 10) catch return null;
-    return .{ .group = group, .session = session };
+    var ids: ProcessIds = .{ .parent = parent, .group = group, .session = session };
+    // Fields 7 to 21 lie between the session and the start time.
+    for (0..15) |_| _ = fields.next() orelse return ids;
+    ids.start = std.fmt.parseInt(u64, fields.next() orelse return ids, 10) catch null;
+    return ids;
 }
 
 /// A duration such as `60`, `1.5s`, `500ms`, `2m` or `1h`, in milliseconds.
@@ -454,6 +471,11 @@ test "the session id comes from the end of /proc stat" {
     const ids = parseStat("12 (a) b) c) S 1 70 77 0 -1").?;
     try testing.expectEqual(@as(i32, 70), ids.group);
     try testing.expectEqual(@as(i32, 77), ids.session);
+    try testing.expectEqual(@as(i32, 1), ids.parent);
+    try testing.expect(ids.start == null);
+    const full = parseStat("12 (x) S 1 70 77 0 -1 4194560 100 0 0 0 1 2 0 0 20 0 1 0 98765 1000 50").?;
+    try testing.expectEqual(@as(?u64, 98765), full.start);
+    try testing.expect(processIds(linux.getpid()).?.start != null);
     try testing.expect(parseStat("12 (gone) Z 1 70 77 0") == null);
     try testing.expect(parseStat("garbage") == null);
     try testing.expectEqual(getsid(), processIds(linux.getpid()).?.session);

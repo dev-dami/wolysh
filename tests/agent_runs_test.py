@@ -458,6 +458,25 @@ class RunTests(AgentTestCase):
         self.assertTrue(wait_until(lambda: self.meta("orphan2")["state"] == "lost"))
         self.assertIsNotNone(self.meta("orphan2")["ended_ms"])
 
+    def test_kill_refuses_an_orphan_whose_lock_is_held(self):
+        self.ok("run", "-d", "--name", "orphan", "sleep 30")
+        meta = self.meta("orphan")
+        os.kill(meta["supervisor"], signal.SIGKILL)
+        self.assertTrue(wait_until(lambda: not pid_alive(meta["supervisor"])))
+        # Someone other than the supervisor holds the run's lock, so a reader
+        # still calls the run running, but nothing supervises its group.
+        fd = os.open(self.state / "runs" / "orphan", os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            self.assertEqual(self.status("orphan")["state"], "running")
+            refused = self.wsh("run", "kill", "orphan", "--signal", "KILL")
+            self.assertEqual(refused.returncode, 1)
+            self.assertIn(b"supervisor is gone", refused.stderr)
+            self.assertTrue(pid_alive(meta["pid"]))
+        finally:
+            os.close(fd)
+            os.killpg(meta["pgid"], signal.SIGKILL)
+
 
 class SessionTests(AgentTestCase):
     def test_state_persists_between_calls(self):

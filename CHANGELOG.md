@@ -167,6 +167,11 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
   `*.@(c|h)`) inside its word, so its parentheses no longer look like
   separators and an argument such as `gco` is no longer expanded:
   `echo @(a|b) gco` stays put while `echo @(a|b); gco` still expands.
+- A sweep or `run rm` acting on a run no longer holds the run's lock, so a
+  run whose supervisor died never looks running to another `run` command
+  meanwhile. `run kill` also checks that the run's supervisor is still the
+  process that started it, and that the group leader is still its child,
+  before it signals the group, so it never signals a reused process group.
 - Abbreviation expansion treats a `#` right after a `$(...)` as part of
   the word, not a comment, so `echo $(pwd)#x; gco` still expands `gco`.
 - The highlighter reads `$'...'` strings with `\'` escapes, so a `$(` inside
