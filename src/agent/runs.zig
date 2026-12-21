@@ -744,6 +744,22 @@ fn wait(ctx: Context, args: []const []const u8) u8 {
     const log_path = std.fmt.allocPrintSentinel(arena, "{s}/output.log", .{run.dir}, 0) catch return 1;
     var scanner = LineScanner{ .fd = sys.openRead(log_path) orelse -1 };
     defer if (scanner.fd >= 0) sys.closeFd(scanner.fd);
+    const runs = runsDir(ctx) orelse return 1;
+    // The log is opened by name after the meta data was read, so the run
+    // may have expired and its name been reused in between. A run's meta
+    // data is never rewritten under another directory, so if a fresh read
+    // still names the same run, the log opened before it is that run's.
+    if (matcher != null and scanner.fd >= 0) {
+        const check = load(arena, runs, run_name) orelse {
+            ctx.errFmt("wsh: run: {s}: removed while waiting\n", .{run_name});
+            return 1;
+        };
+        if (!sameRun(run.meta, check.meta)) {
+            ctx.errFmt("wsh: run: {s}: removed while waiting\n", .{run_name});
+            return 1;
+        }
+        run = check;
+    }
 
     // inotify wakes the wait on new output or a rewritten `meta.json`; the
     // poll timeout still catches a supervisor that dies without writing. The
@@ -754,7 +770,6 @@ fn wait(ctx: Context, args: []const []const u8) u8 {
     defer if (notify >= 0) sys.closeFd(notify);
 
     const deadline = if (timeout_ms) |ms| state.deadlineAfterMs(ms) else null;
-    const runs = runsDir(ctx) orelse return 1;
     while (true) {
         if (matcher) |*m| {
             if (scanner.fd >= 0) {
