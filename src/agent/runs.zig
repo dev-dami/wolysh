@@ -158,6 +158,42 @@ pub fn loadAll(arena: std.mem.Allocator, runs: [:0]const u8) []Run {
     return list.items;
 }
 
+/// Binds an act on a previously loaded run to that run. Opens its directory,
+/// takes the exclusive lock (so no supervisor is left and no other sweep or
+/// `run rm` is acting), then rereads the meta data through the open directory
+/// and checks it still describes `run`. Null when the run is live, gone, or
+/// the name now belongs to another run, so a stale load never deletes or
+/// rewrites a successor. A new run holds the lock before it writes meta data,
+/// so a directory with no meta data yet is skipped too. The caller closes the
+/// returned fd, which releases the lock, after it has acted.
+fn lockLoaded(arena: std.mem.Allocator, run: Run) ?i32 {
+    const fd = state.openDirFd(run.dir) orelse return null;
+    var locked = false;
+    // A reader holds a shared lock only for a moment, so try a few times.
+    for (0..5) |_| {
+        locked = state.tryLock(fd);
+        if (locked) break;
+        state.sleepMs(2);
+    }
+    if (locked) {
+        const path = std.fmt.allocPrintSentinel(arena, "/proc/self/fd/{d}/meta.json", .{fd}, 0) catch null;
+        if (path) |p| {
+            if (readMetaFile(arena, p)) |now_meta| {
+                if (sameRun(run.meta, now_meta)) return fd;
+            }
+        }
+    }
+    _ = linux.close(fd);
+    return null;
+}
+
+/// Deletes `run`'s directory if it is still that run and not live.
+fn removeLoaded(arena: std.mem.Allocator, run: Run) bool {
+    const fd = lockLoaded(arena, run) orelse return false;
+    defer _ = linux.close(fd);
+    return state.removeTree(arena, run.dir);
+}
+
 /// Deletes finished runs that ended at least `ttl_ms` ago, and records
 /// `lost` for runs whose supervisor died without writing a status. A finished
 /// run with no recorded end (its supervisor died, or its final publication
@@ -171,14 +207,17 @@ pub fn sweep(arena: std.mem.Allocator, runs: [:0]const u8, ttl_ms: i64) []Run {
     for (all) |run| {
         if (run.state.finished()) {
             if (run.meta.ended_ms) |ended| {
-                if (now - ended >= ttl_ms and state.removeTree(arena, run.dir)) continue;
+                if (now - ended >= ttl_ms and removeLoaded(arena, run)) continue;
             } else {
                 var meta = run.meta;
                 meta.ended_ms = now;
                 if (run.state == .lost) meta.state = "lost";
                 // A failed write leaves the end unknown, so a later sweep
                 // tries again rather than expiring the run.
-                _ = writeMeta(arena, run.dir, meta);
+                if (lockLoaded(arena, run)) |fd| {
+                    defer _ = linux.close(fd);
+                    _ = writeMeta(arena, run.dir, meta);
+                }
             }
         }
         all[kept] = run;
@@ -1162,24 +1201,14 @@ fn remove(ctx: Context, args: []const []const u8) u8 {
             result = 1;
             continue;
         };
-        // The exclusive lock proves no supervisor is left. A reader holds a
-        // shared lock only for a moment, so try a few times.
-        const fd = state.openDirFd(run.dir) orelse {
+        // The exclusive lock proves no supervisor is left, and the reload
+        // proves the name still belongs to the run just loaded.
+        const fd = lockLoaded(ctx.arena, run) orelse {
+            ctx.errFmt("wsh: run: {s}: still running or replaced; use `run kill {s}` first\n", .{ name, name });
             result = 1;
             continue;
         };
         defer _ = linux.close(fd);
-        var locked = false;
-        for (0..5) |_| {
-            locked = state.tryLock(fd);
-            if (locked) break;
-            state.sleepMs(2);
-        }
-        if (!locked) {
-            ctx.errFmt("wsh: run: {s}: still running; use `run kill {s}` first\n", .{ name, name });
-            result = 1;
-            continue;
-        }
         if (!state.removeTree(ctx.arena, run.dir)) {
             ctx.errFmt("wsh: run: {s}: cannot remove {s}\n", .{ name, run.dir });
             result = 1;
@@ -1297,4 +1326,37 @@ test "a finished run without an end time is kept for the whole interval" {
     // Its end is now recorded, so expiry counts from there.
     try std.testing.expectEqual(@as(usize, 1), sweep(arena, runs, 3_600_000).len);
     try std.testing.expectEqual(@as(usize, 0), sweep(arena, runs, 0).len);
+}
+
+test "a sweep leaves a run alone when its directory now holds a different run" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const runs = try std.fmt.allocPrintSentinel(arena, "/tmp/wsh-runs-{d}-reuse", .{linux.getpid()}, 0);
+    _ = state.removeTree(arena, runs);
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.mkdirat(linux.AT.FDCWD, runs.ptr, 0o700)));
+    defer _ = state.removeTree(arena, runs);
+    const dir = try std.fmt.allocPrintSentinel(arena, "{s}/job", .{runs}, 0);
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.mkdirat(linux.AT.FDCWD, dir.ptr, 0o700)));
+    const old = Meta{ .name = "job", .command = "x", .cwd = "/", .pid = 1, .pgid = 1, .supervisor = 1, .started_ms = 1000, .ended_ms = 2000, .status = 0, .state = "exited" };
+    try std.testing.expect(writeMeta(arena, dir, old));
+    const loaded = loadAll(arena, runs);
+    try std.testing.expectEqual(@as(usize, 1), loaded.len);
+    // Another actor removes that run and a new one takes the name.
+    try std.testing.expect(state.removeTree(arena, dir));
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.mkdirat(linux.AT.FDCWD, dir.ptr, 0o700)));
+    // A directory with no meta data yet (a run being created) is skipped.
+    try std.testing.expect(!removeLoaded(arena, loaded[0]));
+    var fresh = old;
+    fresh.started_ms = 5000;
+    fresh.supervisor = 2;
+    fresh.ended_ms = null;
+    fresh.status = null;
+    fresh.state = "running";
+    try std.testing.expect(writeMeta(arena, dir, fresh));
+    try std.testing.expect(!removeLoaded(arena, loaded[0]));
+    try std.testing.expect(lockLoaded(arena, loaded[0]) == null);
+    const after = load(arena, runs, "job").?;
+    try std.testing.expectEqual(@as(i64, 5000), after.meta.started_ms);
+    try std.testing.expect(after.meta.ended_ms == null);
 }

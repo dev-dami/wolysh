@@ -163,6 +163,9 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ### Fixed
 
+- A run sweep or `run rm` no longer deletes or rewrites a different run
+  that took over a run's name after it was loaded: the act now locks the
+  run directory and rechecks its start time and supervisor first.
 - Abbreviation expansion no longer treats `# <<EOF` as a here-document,
   compares here-document delimiters in full (they were cut at 64 bytes) and
   removes only syntactic quotes from them (`<<'a"b'` is `a"b`).
