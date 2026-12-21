@@ -1533,7 +1533,7 @@ pub const Shell = struct {
             const flags = wait_flags | @as(u32, if (watching) linux.W.NOHANG else 0);
             for (job.pids, 0..) |pid, idx| {
                 if (pid == 0) continue;
-                const st = takeExit(job, idx, flags) orelse continue;
+                const st = takeForegroundExit(job, idx, flags) orelse continue;
                 reaped_any = true;
                 switch (st.kind) {
                     .exited, .signaled => {
@@ -1908,6 +1908,14 @@ pub const Shell = struct {
             }
         }
         return proc.waitPid(job.pids[idx], flags);
+    }
+
+    /// `takeExit` for the foreground job this process just started: a
+    /// process the kernel already reaped counts as gone rather than as
+    /// still running, or the wait would never end.
+    fn takeForegroundExit(job: *jobs.Job, idx: usize, flags: u32) ?proc.Status {
+        if (idx < job.exits.len and job.exits[idx] != null) return takeExit(job, idx, flags);
+        return proc.waitOwnChild(job.pids[idx], flags);
     }
 
     /// An exit `collectExits` kept, as the event `waitpid(-1)` would give.

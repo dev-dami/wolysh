@@ -1139,6 +1139,7 @@ fn builtinExec(ctx: Ctx) u8 {
     workspace.stopSteps(ctx.sh.gpa);
     // Children get the default dispositions back; exec does not fork.
     proc.resetSignals();
+    proc.ignoreTrappedChld();
     const err = linux.errno(linux.execve(path.ptr, argv, envp));
 
     if (err == .NOEXEC) {

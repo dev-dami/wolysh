@@ -131,13 +131,17 @@ fn signalBit(sig: linux.SIG) u64 {
 /// Installs a disposition for one signal. Used by `trap`.
 pub fn installHandler(sig: linux.SIG, handler: ?linux.Sigaction.handler_fn) void {
     if (sig == .KILL or sig == .STOP) return;
+    const ignoring = if (handler) |h| @intFromPtr(h) == @intFromPtr(linux.SIG.IGN.?) else false;
     var act = std.mem.zeroes(linux.Sigaction);
-    act.handler = .{ .handler = handler };
+    // An ignored SIGCHLD makes the kernel reap every child at once, so the
+    // shell could never read a status. Bash keeps its own SIGCHLD handling
+    // after `trap '' CHLD` and only starts programs with it ignored, which
+    // `ignoreTrappedChld` does just before `execve`.
+    act.handler = .{ .handler = if (ignoring and sig == .CHLD) linux.SIG.DFL else handler };
     var old: linux.Sigaction = undefined;
     if (linux.errno(linux.sigaction(sig, &act, &old)) != .SUCCESS) return;
     const index = @intFromEnum(sig);
     if (original_actions[index] == null) original_actions[index] = old;
-    const ignoring = if (handler) |h| @intFromPtr(h) == @intFromPtr(linux.SIG.IGN.?) else false;
     if (ignoring) trap_ignored |= signalBit(sig) else trap_ignored &= ~signalBit(sig);
 }
 
@@ -433,6 +437,25 @@ pub fn waitPid(pid: i32, flags: u32) ?Status {
     }
 }
 
+/// `waitPid` for a child this process started and has not reaped. A child
+/// the kernel already reaped, as it does while SIGCHLD is ignored, fails
+/// with ECHILD: it is gone and its status lost, so it counts as exited with
+/// 0, as a wait reports such a child in other shells. Without this a wait
+/// for it would never end.
+pub fn waitOwnChild(pid: i32, flags: u32) ?Status {
+    var wstatus: u32 = 0;
+    while (true) {
+        const rc = linux.waitpid(pid, &wstatus, flags);
+        const err = linux.errno(rc);
+        if (err == .INTR) continue;
+        if (err == .CHILD) return .{ .kind = .exited, .code = 0 };
+        if (err != .SUCCESS or rc == 0) return null;
+        const status = decode(wstatus);
+        countReaped(status);
+        return status;
+    }
+}
+
 pub const ChildEvent = struct { pid: i32, status: Status };
 
 pub fn waitAny(flags: u32) ?ChildEvent {
@@ -552,7 +575,16 @@ pub fn execInPlace(stage: Stage) u8 {
 
 /// `execve` of `e`, falling back to its script runner; on failure, reports
 /// why and returns the exit status.
+/// A program started after `trap '' CHLD` starts with SIGCHLD ignored, as
+/// Bash starts it; the shell itself kept the default (`installHandler`).
+/// Call just before `execve`, never in a child that goes on running shell
+/// code, which has to wait for its own children.
+pub fn ignoreTrappedChld() void {
+    if (trap_ignored & signalBit(.CHLD) != 0) setHandler(.CHLD, linux.SIG.IGN);
+}
+
 fn tryExec(e: *const Exec) u8 {
+    ignoreTrappedChld();
     const err = linux.errno(linux.execve(e.path, e.argv, e.envp));
     if (err == .NOEXEC) {
         if (e.shell_path) |sh| {
@@ -966,6 +998,45 @@ test "abortLaunch kills and reaps what a failed setup leaves running" {
     // Reaped already: nothing is left to wait for.
     try std.testing.expect(waitPid(launched.pids[0], linux.W.NOHANG) == null);
     try std.testing.expect(!probeProcess(launched.pids[0]));
+}
+
+test "a child the kernel reaped itself counts as exited with 0" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var ign = std.mem.zeroes(linux.Sigaction);
+    ign.handler = .{ .handler = linux.SIG.IGN };
+    var old: linux.Sigaction = undefined;
+    _ = linux.sigaction(.CHLD, &ign, &old);
+    defer _ = linux.sigaction(.CHLD, &old, null);
+
+    const argv = try buildArgv(arena, &.{"false"});
+    const envp = try buildArgv(arena, &.{"PATH=/usr/bin:/bin"});
+    const exec = Exec{ .path = "/bin/false", .argv = argv, .envp = envp };
+    const launched = try launch(arena, &.{.{ .exec = &exec, .stdio = .{} }}, .{});
+    // Blocks until the child ends; the kernel reaps it, so waitpid then
+    // reports ECHILD.
+    const st = waitOwnChild(launched.pids[0], 0).?;
+    try std.testing.expectEqual(StatusKind.exited, st.kind);
+    try std.testing.expectEqual(@as(u8, 0), st.exitCode());
+}
+
+test "trap '' CHLD keeps the shell's SIGCHLD at its default" {
+    var saved: linux.Sigaction = undefined;
+    _ = linux.sigaction(.CHLD, null, &saved);
+    const saved_original = original_actions[@intFromEnum(linux.SIG.CHLD)];
+    defer {
+        _ = linux.sigaction(.CHLD, &saved, null);
+        original_actions[@intFromEnum(linux.SIG.CHLD)] = saved_original;
+        trap_ignored &= ~signalBit(.CHLD);
+    }
+
+    installHandler(.CHLD, linux.SIG.IGN);
+    var now: linux.Sigaction = undefined;
+    _ = linux.sigaction(.CHLD, null, &now);
+    try std.testing.expect(now.handler.handler == linux.SIG.DFL);
+    try std.testing.expect(trap_ignored & signalBit(.CHLD) != 0);
 }
 
 test "recording entry dispositions skips signals that cannot have handlers" {
