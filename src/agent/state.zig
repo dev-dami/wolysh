@@ -83,6 +83,13 @@ pub fn monotonicMs() i64 {
     return @as(i64, @intCast(time.sec)) * 1000 + @divTrunc(@as(i64, @intCast(time.nsec)), std.time.ns_per_ms);
 }
 
+/// A monotonic deadline `ms` from now that never lands early. `monotonicMs`
+/// truncates, so the reading can trail the real clock by under 1 ms; the
+/// extra millisecond keeps `timeout` from ending before the full duration.
+pub fn deadlineAfterMs(ms: i64) i64 {
+    return monotonicMs() + ms + 1;
+}
+
 pub fn sleepMs(ms: u64) void {
     var req = linux.timespec{ .sec = @intCast(ms / 1000), .nsec = @intCast((ms % 1000) * std.time.ns_per_ms) };
     while (linux.errno(linux.nanosleep(&req, &req)) == .INTR) {}
@@ -401,6 +408,17 @@ pub fn envSeconds(envp: [*:null]const ?[*:0]const u8, name: []const u8, default:
 }
 
 const testing = std.testing;
+
+test "a deadline is never earlier than the full duration" {
+    var i: usize = 0;
+    while (i < 2000) : (i += 1) {
+        var start: linux.timespec = undefined;
+        _ = linux.clock_gettime(.MONOTONIC, &start);
+        const deadline = deadlineAfterMs(3);
+        const start_ns = @as(i128, start.sec) * std.time.ns_per_s + start.nsec;
+        try std.testing.expect(@as(i128, deadline) * std.time.ns_per_ms >= start_ns + 3 * std.time.ns_per_ms);
+    }
+}
 
 test "names are safe directory names" {
     try testing.expect(validName("test"));

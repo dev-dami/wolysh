@@ -760,7 +760,7 @@ fn wait(ctx: Context, args: []const []const u8) u8 {
     var watch_tried = false;
     defer if (notify >= 0) sys.closeFd(notify);
 
-    const deadline = if (timeout_ms) |ms| state.monotonicMs() + ms else null;
+    const deadline = if (timeout_ms) |ms| state.deadlineAfterMs(ms) else null;
     const runs = runsDir(ctx) orelse return 1;
     while (true) {
         if (matcher) |*m| {

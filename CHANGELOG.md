@@ -163,6 +163,9 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ### Fixed
 
+- `wsh run wait --timeout` could return up to 1 ms before the full duration had
+  passed, because the deadline came from a millisecond reading that rounds
+  down. The deadline now rounds up.
 - `read x <&-` no longer panics (or misbehaves in release builds): it prints
   `read error: 0: Bad file descriptor` and returns 1, as Bash does. Terminal
   mode checks treat any error as "not a terminal".
