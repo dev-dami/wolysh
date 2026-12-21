@@ -88,7 +88,7 @@ keystrokes and directory and skips the ones that are not installed.
 
 | Metric | Meaning | Target |
 | --- | --- | --- |
-| `startup` | exec to the first prompt | - |
+| `startup` | fork and exec to the first prompt | - |
 | `keystroke` | one printable byte of `git status` until it is drawn; the median of the ten keystrokes | < 8 ms |
 | `suggestion` | after the last byte of a typed history prefix, until the dim inline suggestion is drawn | < 15 ms |
 | `completion_cold` | the first Tab of a fresh shell on `cat fl-1`, until the candidate list is drawn: 1,000 matches, directory not yet read | < 50 ms |

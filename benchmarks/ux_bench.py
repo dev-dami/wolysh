@@ -167,6 +167,10 @@ class Session:
             # Size the terminal before the shell starts, so its first frame
             # already has the width the run is measured at.
             fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
+            # The child runs the moment the fork returns, so the clock starts
+            # here: a prompt written before the parent resumes is startup time,
+            # not time spent reading a prompt that was already buffered.
+            spawned = time.perf_counter()
             pid = os.fork()
         except BaseException:
             os.close(master)
@@ -188,6 +192,7 @@ class Session:
         os.close(slave)
         self.pid = pid
         self.fd = master
+        self.spawned = spawned
 
     def read(self, timeout):
         ready, _, _ = select.select([self.fd], [], [], timeout)
@@ -223,10 +228,12 @@ class Session:
         throws what it read away."""
         self.settle(quiet, limit)
 
-    def time(self, data, needle=None, timeout=WAIT):
+    def time(self, data, needle=None, timeout=WAIT, start=None):
         """Milliseconds from writing `data` until `needle` is drawn, or until
-        any output arrives when `needle` is None. Returns the output read."""
-        start = time.perf_counter()
+        any output arrives when `needle` is None. Returns the output read.
+        `start` dates the sample from before the shell was forked."""
+        if start is None:
+            start = time.perf_counter()
         try:
             os.write(self.fd, data)
         except OSError:
@@ -254,12 +261,12 @@ class Session:
 
 
 def measure_startup(session):
-    """Milliseconds from exec to the first prompt."""
+    """Milliseconds from fork and exec to the first prompt."""
+    start = session.spawned
     if session.shell == "wsh":
-        elapsed, _ = session.time(b"", PROMPT)
+        elapsed, _ = session.time(b"", PROMPT, start=start)
         return elapsed
-    start = time.perf_counter()
-    elapsed, _ = session.time(b"", None)
+    elapsed, _ = session.time(b"", None, start=start)
     if elapsed is None or session.eof:
         return None
     # No prompt marker to stop at: the sample ends where the output ends. The
