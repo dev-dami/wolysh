@@ -41,6 +41,8 @@ const ChildPayload = struct {
     /// The name may be an autoloadable function: source its file here, in the
     /// stage's own process, and fall through to `PATH` when it defines nothing.
     autoload: bool = false,
+    /// See `Shell.stdin_redirected`.
+    stdin_redirected: bool,
 };
 
 const MissingCommandPayload = struct { message: []const u8 };
@@ -55,6 +57,7 @@ fn childExecute(ctx_ptr: *anyopaque) noreturn {
     const payload: *ChildPayload = @ptrCast(@alignCast(ctx_ptr));
     const sh = payload.sh;
     sh.default_in = 0;
+    sh.stdin_redirected = payload.stdin_redirected;
     sh.default_out = 1;
     sh.default_err = 2;
     sh.job_control = false;
@@ -208,6 +211,12 @@ fn runStages(
 
     if (commands.len == 1) return runSingle(sh, arena, commands[0], background, &opened, runtime, outcome);
 
+    // A stage after the first reads a pipe, so an asynchronous command
+    // inside it keeps that input, as in Bash (`echo x | { cat & }`); the
+    // first stage's does not (`{ cat & } | cat`).
+    const stdin_was_redirected = sh.stdin_redirected;
+    defer sh.stdin_redirected = stdin_was_redirected;
+
     // Alias names stay suppressed until every stage has forked, so a body that
     // mentions its own alias does not expand it again in the child.
     var alias_names: std.ArrayList([]const u8) = .empty;
@@ -224,6 +233,7 @@ fn runStages(
         sys.closeFd(tail_pipe[1]);
     };
     for (if (lastpipe) commands[0 .. commands.len - 1] else commands) |original| {
+        sh.stdin_redirected = stdin_was_redirected or stages.items.len != 0;
         var cmd = original;
         var resolved: command.Resolved = .{ .words = cmd.words };
         if (cmd.subshell == null and cmd.group == null and cmd.compound == null) {
@@ -278,6 +288,7 @@ fn runStages(
     defer command.restoreAliases(mark);
     const text = pipelineText(arena, commands, outcome.header) catch "pipeline";
     if (lastpipe) {
+        sh.stdin_redirected = true;
         tail_owned = false;
         return runLastInShell(sh, arena, stages.items, commands[commands.len - 1], text, tail_pipe, &opened, runtime, outcome);
     }
@@ -355,7 +366,7 @@ fn makeStage(
     const autoloadable = command.isAutoloadable(sh, argv[0]);
     if (autoloadable or command.isInternal(sh, argv[0])) {
         const payload = try arena.create(ChildPayload);
-        payload.* = .{ .sh = sh, .argv = argv, .command_runtime = runtime.command, .scope = scope, .autoload = autoloadable };
+        payload.* = .{ .sh = sh, .argv = argv, .command_runtime = runtime.command, .scope = scope, .autoload = autoloadable, .stdin_redirected = sh.stdinRedirected(redirects) };
         return .{
             .child_fn = childExecute,
             .child_ctx = payload,
@@ -690,7 +701,22 @@ fn startBackground(
     sh.collectExits();
     // A shell without job control starts asynchronous commands with SIGINT
     // and SIGQUIT ignored, as Bash does (`setup_async_signals`).
-    const launched = proc.launch(arena, stages, .{ .ignore_interrupts = !sh.job_control and !sh.options.monitor }) catch |err| return expression_error(sh, err);
+    // Without job control, a lone asynchronous command reads /dev/null
+    // unless its input is redirected, as POSIX asks and Bash does
+    // (`true && read x &`). A pipeline's first stage keeps it, as in Bash.
+    var detached: [1]proc.Stage = undefined;
+    var null_in: i32 = -1;
+    defer if (null_in >= 0) sys.closeFd(null_in);
+    var launch_stages = stages;
+    if (stages.len == 1 and !sh.asyncKeepsStdin(stages[0].redirects)) {
+        if (sys.openRead("/dev/null")) |fd| {
+            null_in = fd;
+            detached[0] = stages[0];
+            detached[0].stdio.in = fd;
+            launch_stages = &detached;
+        }
+    }
+    const launched = proc.launch(arena, launch_stages, .{ .ignore_interrupts = !sh.job_control and !sh.options.monitor }) catch |err| return expression_error(sh, err);
     const last_pid = launched.pids[launched.pids.len - 1];
     sh.last_bg_pid = last_pid;
 

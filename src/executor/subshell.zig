@@ -16,12 +16,16 @@ const Payload = struct {
     scope: assign.State,
     statements: []ast.Stmt,
     run_statements: RunStatements,
+    /// The subshell's standard input is not the shell's own (see
+    /// `Shell.stdin_redirected`).
+    stdin_redirected: bool,
 };
 
 fn child(ctx_ptr: *anyopaque) noreturn {
     const payload: *Payload = @ptrCast(@alignCast(ctx_ptr));
     const sh = payload.sh;
     sh.default_in = 0;
+    sh.stdin_redirected = payload.stdin_redirected;
     sh.default_out = 1;
     sh.default_err = 2;
     sh.job_control = false;
@@ -53,7 +57,7 @@ pub fn makeStage(
     run_statements: RunStatements,
 ) !proc.Stage {
     const payload = try arena.create(Payload);
-    payload.* = .{ .sh = sh, .scope = scope, .statements = statements, .run_statements = run_statements };
+    payload.* = .{ .sh = sh, .scope = scope, .statements = statements, .run_statements = run_statements, .stdin_redirected = sh.stdinRedirected(redirects) };
     return .{
         .child_fn = child,
         .child_ctx = payload,

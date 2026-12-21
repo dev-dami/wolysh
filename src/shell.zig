@@ -281,6 +281,10 @@ pub const Shell = struct {
     default_in: i32 = 0,
     default_out: i32 = 1,
     default_err: i32 = 2,
+    /// Standard input is a pipe or a redirection made by an enclosing
+    /// command, in this process or before it forked. An asynchronous command
+    /// then keeps it instead of reading /dev/null (Bash's `stdin_redir`).
+    stdin_redirected: bool = false,
 
     /// Loop-control flags.
     break_pending: bool = false,
@@ -1720,10 +1724,6 @@ pub const Shell = struct {
     pub fn reapJobs(self: *Shell) void {
         self.reapJobStates(false);
         self.forgetFinishedCoprocs();
-    }
-
-    /// `reapJobs` without the coprocess cleanup, optionally leaving the
-    /// foreground job to its own wait.
         self.reapDisowned();
     }
 
@@ -1751,6 +1751,10 @@ pub const Shell = struct {
             }
             _ = list.swapRemove(i);
         }
+    }
+
+    /// `reapJobs` without the coprocess cleanup, optionally leaving the
+    /// foreground job to its own wait.
     fn reapJobStates(self: *Shell, skip_foreground: bool) void {
         for (self.jobs.jobs.items) |*job| {
             if (job.state == .done or (skip_foreground and job.foreground)) continue;
@@ -1848,8 +1852,31 @@ pub const Shell = struct {
     /// even an ignoring one, and no signal with a handler (a signal
     /// `trap ''` ignores stays ignored across `execve`). The command must
     /// run on the shell's own descriptors, as it has no redirections.
+    /// True when an asynchronous command with `redirects` keeps the shell's
+    /// standard input: job control is on, or the input is already a pipe or
+    /// a redirection (`{ cmd & } <file`, `cmd <file &`). Otherwise it reads
+    /// /dev/null, as POSIX asks and Bash does.
+    pub fn asyncKeepsStdin(self: *const Shell, redirects: []const proc.Redirection) bool {
+        if (self.job_control or self.options.monitor) return true;
+        return self.stdinRedirected(redirects);
+    }
+
+    /// Whether standard input, after `redirects`, differs from the input the
+    /// shell itself started with.
+    pub fn stdinRedirected(self: *const Shell, redirects: []const proc.Redirection) bool {
+        if (self.stdin_redirected or self.default_in != 0) return true;
+        for (redirects) |redirect| {
+            if (redirect.target == 0) return true;
+        }
+        return false;
+    }
+
     pub fn mayExecInPlace(self: *const Shell, stage: proc.Stage) bool {
         if (!self.exec_candidate) return false;
+        // Bash execs even with background jobs still running, which leaves
+        // them to a program that will never reap them: they stay zombies
+        // once they exit. Keeping the fork lets this shell reap them.
+        if (self.jobs.hasLiveProcesses()) return false;
         if (stage.exec == null or stage.child_fn != null) return false;
         if (stage.redirects.len != 0 and !self.subshell_process) return false;
         if (stage.stdio.in != 0 or stage.stdio.out != 1 or stage.stdio.err != 2) return false;
@@ -1873,10 +1900,6 @@ pub const Shell = struct {
     /// line, so a pending notice names the line after it.
     /// `exit` ends the shell without reading on, so it reports nothing.
     pub fn notifyAtEnd(self: *Shell, text: []const u8) void {
-        // Bash execs even with background jobs still running, which leaves
-        // them to a program that will never reap them: they stay zombies
-        // once they exit. Keeping the fork lets this shell reap them.
-        if (self.jobs.hasLiveProcesses()) return false;
         if (self.should_exit) return;
         var lines: usize = std.mem.count(u8, text, "\n");
         if (text.len != 0 and text[text.len - 1] != '\n') lines += 1;
@@ -1904,6 +1927,7 @@ pub const Shell = struct {
     /// marks a job done, reports it and unsets a coprocess's variables at its
     /// own later points, which stay where they are. Called before forks.
     pub fn collectExits(self: *Shell) void {
+        self.reapDisowned();
         for (self.jobs.jobs.items) |*job| {
             if (job.state == .done or job.foreground or job.exits.len != job.pids.len) continue;
             for (job.pids, job.exits) |pid, *slot| {
@@ -1931,7 +1955,6 @@ pub const Shell = struct {
     /// The status of `job.pids[idx]`: the exit `collectExits` kept, else
     /// what `waitpid` with `flags` returns.
     fn takeExit(job: *jobs.Job, idx: usize, flags: u32) ?proc.Status {
-        self.reapDisowned();
         if (idx < job.exits.len) {
             if (job.exits[idx]) |kept| {
                 job.exits[idx] = null;
@@ -1964,6 +1987,7 @@ pub const Shell = struct {
     /// children and would still see the finished jobs as running. Any other
     /// shell only collects the exits there (`collectExits`).
     pub fn reapForCommandString(self: *Shell) void {
+        self.reapDisowned();
         if (self.jobs.count() == 0) return;
         if (!self.command_string or self.interactive or self.job_control) return self.collectExits();
         self.reapJobs();
@@ -1991,7 +2015,6 @@ pub const Shell = struct {
             // A newer coprocess under the same name owns the variables now.
             const current = (self.vars.get(pid_name) orelse continue).asInt() orelse continue;
             if (current != entry.pid) continue;
-        self.reapDisowned();
             if (self.vars.get(entry.name)) |ends| switch (ends) {
                 .list => |items| for (items) |item| {
                     const number = item.asInt() orelse continue;
