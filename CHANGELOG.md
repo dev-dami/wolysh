@@ -163,6 +163,10 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ### Fixed
 
+- Autoloaded functions: a relative `wsh_function_path` such as `functions`
+  follows `cd` even when two directories share a modification time, and what
+  a function file prints while loading goes through the command's own
+  redirections (`f >out`).
 - `read x <&-` no longer panics (or misbehaves in release builds): it prints
   `read error: 0: Bad file descriptor` and returns 1, as Bash does. Terminal
   mode checks treat any error as "not a terminal".

@@ -26,6 +26,11 @@ const Dir = struct {
     /// directory is missing.
     mtime_sec: i64 = 0,
     mtime_nsec: u32 = 0,
+    /// Which directory the listing came from: a relative path such as
+    /// `functions` names a different directory after `cd`, possibly with the
+    /// same mtime.
+    dev: u64 = 0,
+    ino: u64 = 0,
     exists: bool = false,
     /// Names (without `.wsh`) of the files in the directory.
     names: std.StringHashMapUnmanaged(void) = .empty,
@@ -116,11 +121,14 @@ fn validName(name: []const u8) bool {
     return std.mem.indexOfScalar(u8, name, '/') == null;
 }
 
-fn mtimeOf(path: [:0]const u8) ?struct { i64, u32 } {
+const Stamp = struct { sec: i64, nsec: u32, dev: u64, ino: u64 };
+
+fn mtimeOf(path: [:0]const u8) ?Stamp {
     var st: linux.Statx = undefined;
-    const rc = linux.statx(linux.AT.FDCWD, path.ptr, 0, .{ .MTIME = true, .TYPE = true }, &st);
+    const rc = linux.statx(linux.AT.FDCWD, path.ptr, 0, .{ .MTIME = true, .TYPE = true, .INO = true }, &st);
     if (linux.errno(rc) != .SUCCESS) return null;
-    return .{ st.mtime.sec, st.mtime.nsec };
+    const dev = (@as(u64, st.dev_major) << 32) | st.dev_minor;
+    return .{ .sec = st.mtime.sec, .nsec = st.mtime.nsec, .dev = dev, .ino = st.ino };
 }
 
 /// Whether lookup runs: at an interactive prompt, or when a script opts in
@@ -176,11 +184,14 @@ fn refresh(sh: *Shell) void {
             }
             continue;
         };
-        if (dir.exists and dir.mtime_sec == stamp[0] and dir.mtime_nsec == stamp[1]) continue;
+        if (dir.exists and dir.mtime_sec == stamp.sec and dir.mtime_nsec == stamp.nsec and
+            dir.dev == stamp.dev and dir.ino == stamp.ino) continue;
         list(sh, dir, z);
         dir.exists = true;
-        dir.mtime_sec = stamp[0];
-        dir.mtime_nsec = stamp[1];
+        dir.mtime_sec = stamp.sec;
+        dir.mtime_nsec = stamp.nsec;
+        dir.dev = stamp.dev;
+        dir.ino = stamp.ino;
         changed = true;
     }
     // A new file may now define a name that missed before.

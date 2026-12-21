@@ -191,6 +191,23 @@ class AutoloadTests(unittest.TestCase):
         self.assertIn("echo new", existing.read_text())
         self.assertEqual(existing.stat().st_mode & 0o777, 0o600)
 
+    def test_relative_function_path_follows_cd_with_equal_mtimes(self):
+        for n in ("p1", "p2"):
+            (self.home / n / "functions").mkdir(parents=True)
+        (self.home / "p1" / "functions" / "a1.wsh").write_text("a1() { echo one; }\n")
+        (self.home / "p2" / "functions" / "a2.wsh").write_text("a2() { echo two; }\n")
+        for n in ("p1", "p2"):
+            os.utime(self.home / n / "functions", (1_700_000_000, 1_700_000_000))
+        r = self.wsh("cd p1; a1; cd ../p2; a2", env={"wsh_function_path": "functions"})
+        self.assertEqual(r.stdout, "one\ntwo\n", r.stderr)
+
+    def test_autoload_output_follows_the_commands_redirect(self):
+        (self.funcs / "f.wsh").write_text("echo loading\nf() { echo body; }\n")
+        out = self.home / "out"
+        r = self.wsh(f"f >{out}")
+        self.assertEqual(r.stdout, "", r.stderr)
+        self.assertEqual(out.read_text(), "loading\nbody\n")
+
     def test_funcsave_honours_a_restrictive_umask_for_a_new_file(self):
         r = self.wsh("umask 077; q() { echo q; }; funcsave q")
         self.assertEqual(r.returncode, 0, r.stderr)
