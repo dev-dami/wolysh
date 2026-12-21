@@ -110,7 +110,7 @@ fn decodeMeta(arena: std.mem.Allocator, bytes: []const u8) ?Meta {
 fn writeMeta(arena: std.mem.Allocator, dir: []const u8, meta: Meta) bool {
     const path = std.fmt.allocPrint(arena, "{s}/meta.json", .{dir}) catch return false;
     const bytes = encodeMeta(arena, meta) catch return false;
-    return state.writeAtomic(arena, path, bytes);
+    return state.publish(arena, path, bytes);
 }
 
 /// Loads `<runs>/<name>`. Null when the run does not exist or has not
@@ -158,6 +158,17 @@ pub fn loadAll(arena: std.mem.Allocator, runs: [:0]const u8) []Run {
     return list.items;
 }
 
+/// When a finished run ended. A run whose final meta data never got written
+/// (a failed publication, or a supervisor that died) has no end time, so the
+/// last write to its log stands in: a run that outlived the retention
+/// interval must not be swept the moment it stops.
+fn endedMs(arena: std.mem.Allocator, run: Run) i64 {
+    if (run.meta.ended_ms) |ended| return ended;
+    const log_path = std.fmt.allocPrintSentinel(arena, "{s}/output.log", .{run.dir}, 0) catch return run.meta.started_ms;
+    const ns = fs.mtime(log_path) orelse return run.meta.started_ms;
+    return @max(run.meta.started_ms, @as(i64, @intCast(@divTrunc(ns, std.time.ns_per_ms))));
+}
+
 /// Deletes finished runs older than `ttl_ms`. With `persist_lost`, also
 /// records `lost` for runs whose supervisor died without writing a status.
 /// Returns the runs that are left, oldest first.
@@ -173,7 +184,7 @@ pub fn sweep(arena: std.mem.Allocator, runs: [:0]const u8, ttl_ms: i64, persist_
                 meta.ended_ms = now;
                 _ = writeMeta(arena, run.dir, meta);
             } else {
-                const ended = run.meta.ended_ms orelse run.meta.started_ms;
+                const ended = endedMs(arena, run);
                 if (now - ended >= ttl_ms and state.removeTree(arena, run.dir)) continue;
             }
         }
@@ -1240,4 +1251,23 @@ test "head and tail find line boundaries" {
     try testing.expectEqual(@as(u64, 4), tailStart(fd, 14, 2));
     try testing.expectEqual(@as(u64, 0), tailStart(fd, 14, 5));
     try testing.expectEqual(@as(u64, 8), tailStart(fd, 13, 1));
+}
+
+test "a finished run without an end time is aged from its last log write" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const dir = try std.fmt.allocPrintSentinel(arena, "/tmp/wsh-runs-{d}-endms", .{linux.getpid()}, 0);
+    _ = state.removeTree(arena, dir);
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.mkdirat(linux.AT.FDCWD, dir.ptr, 0o700)));
+    defer _ = state.removeTree(arena, dir);
+    const log = try std.fmt.allocPrint(arena, "{s}/output.log", .{dir});
+    try std.testing.expect(state.writeAtomic(arena, log, "out\n"));
+    const now = state.nowMs();
+    // Started a day ago, never recorded an end: the fresh log keeps it.
+    const run = Run{ .meta = .{ .name = "x", .command = "x", .cwd = "/", .pid = 1, .pgid = 1, .started_ms = now - 86_400_000 }, .state = .lost, .bytes = 4, .dir = dir };
+    try std.testing.expect(now - endedMs(arena, run) < 60_000);
+    var done = run;
+    done.meta.ended_ms = 5;
+    try std.testing.expectEqual(@as(i64, 5), endedMs(arena, done));
 }

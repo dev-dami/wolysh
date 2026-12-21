@@ -131,6 +131,8 @@ const Session = struct {
     busy: u32 = 0,
     created_ms: i64,
     last_used_ms: i64,
+    /// The metadata file is missing or stale; housekeeping republishes it.
+    meta_dirty: bool = false,
     /// Set by `session kill`; the entry goes once the host is reaped.
     dying: bool = false,
     /// The host is gone; the entry goes at the end of this poll round.
@@ -305,6 +307,7 @@ fn housekeeping(self: *Daemon) void {
     _ = runs.sweep(arena_state.allocator(), self.runs_dir, self.run_ttl_ms, true);
     const now = state.nowMs();
     for (self.sessions.items) |*session| {
+        if (session.meta_dirty and !session.dying) writeSessionMeta(self, arena_state.allocator(), session);
         if (session.dying or session.busy != 0 or session.to_host.pending()) continue;
         if (now - session.last_used_ms >= self.session_ttl_ms) stopSession(self, arena_state.allocator(), session);
     }
@@ -347,7 +350,7 @@ fn setCwd(self: *Daemon, arena: std.mem.Allocator, session: *Session, cwd: []con
     const owned = self.gpa.dupe(u8, cwd) catch return;
     self.gpa.free(session.cwd);
     session.cwd = owned;
-    writeSessionMeta(self, arena, session.*);
+    writeSessionMeta(self, arena, session);
 }
 
 fn relayEvent(self: *Daemon, session: *Session, revents: i16) void {
@@ -503,11 +506,14 @@ fn listSessions(self: *Daemon, conn: i32, arena: std.mem.Allocator) void {
     reply(conn, arena, .{ .ok = true, .sessions = infos.items });
 }
 
-fn writeSessionMeta(self: *Daemon, arena: std.mem.Allocator, session: Session) void {
+/// Publishes the session's metadata file. A failure leaves `meta_dirty` set,
+/// and housekeeping tries again, so the file never stays missing or stale.
+fn writeSessionMeta(self: *Daemon, arena: std.mem.Allocator, session: *Session) void {
+    session.meta_dirty = true;
     const dir = self.sessionDir(arena, session.name) orelse return;
     const meta_path = std.fmt.allocPrint(arena, "{s}/meta.json", .{dir}) catch return;
     const meta = std.json.Stringify.valueAlloc(arena, .{ .name = session.name, .pid = session.pid, .cwd = session.cwd, .created_ms = session.created_ms }, .{}) catch return;
-    _ = state.writeAtomic(arena, meta_path, meta);
+    if (state.publish(arena, meta_path, meta)) session.meta_dirty = false;
 }
 
 fn newSession(self: *Daemon, conn: i32, arena: std.mem.Allocator, name: []const u8, req: Request) void {
@@ -551,7 +557,7 @@ fn newSession(self: *Daemon, conn: i32, arena: std.mem.Allocator, name: []const 
         .created_ms = now,
         .last_used_ms = now,
     }) catch return;
-    writeSessionMeta(self, arena, self.sessions.items[self.sessions.items.len - 1]);
+    writeSessionMeta(self, arena, &self.sessions.items[self.sessions.items.len - 1]);
     reply(conn, arena, .{ .ok = true });
 }
 

@@ -199,6 +199,19 @@ fn resultingMode(path: [:0]const u8, mode: linux.mode_t) linux.mode_t {
 /// the write, `fchmod`, `fsync` or `close` removes the temporary file and
 /// leaves `path` untouched.
 pub fn writeAtomicMode(arena: std.mem.Allocator, path: []const u8, bytes: []const u8, mode: linux.mode_t) bool {
+    return writeAtomicSync(arena, path, bytes, mode, true);
+}
+
+/// Publishes a record that must not be lost to a failed `fsync`, such as the
+/// final meta data of a run: the durable write first, then (the durability
+/// step having failed) the same atomic write without `fsync`, which is what
+/// readers need and what the shell did before it insisted on durability. A
+/// reader still never sees a partial file. False only when even that fails.
+pub fn publish(arena: std.mem.Allocator, path: []const u8, bytes: []const u8) bool {
+    return writeAtomicSync(arena, path, bytes, 0o600, true) or writeAtomicSync(arena, path, bytes, 0o600, false);
+}
+
+fn writeAtomicSync(arena: std.mem.Allocator, path: []const u8, bytes: []const u8, mode: linux.mode_t, sync: bool) bool {
     // A bare filename lives in the current directory, as `history -w backup`
     // does in Bash.
     const slash = std.mem.lastIndexOfScalar(u8, path, '/');
@@ -222,7 +235,7 @@ pub fn writeAtomicMode(arena: std.mem.Allocator, path: []const u8, bytes: []cons
         const fd: i32 = @intCast(rc);
         var ok = sys.writeAll(fd, bytes) == .ok and !injected(.write);
         if (ok) ok = linux.errno(linux.fchmod(fd, want)) == .SUCCESS and !injected(.fchmod);
-        if (ok) ok = linux.errno(linux.fsync(fd)) == .SUCCESS and !injected(.fsync);
+        if (ok and sync) ok = linux.errno(linux.fsync(fd)) == .SUCCESS and !injected(.fsync);
         // close can report a deferred write error, so it counts.
         const closed = linux.errno(linux.close(fd)) == .SUCCESS and !injected(.close);
         if (!ok or !closed or linux.errno(linux.renameat(linux.AT.FDCWD, tmp.ptr, linux.AT.FDCWD, final.ptr)) != .SUCCESS) {
@@ -455,6 +468,24 @@ test "a failed write, fchmod, fsync or close never replaces the original" {
         try testing.expectEqual(@as(usize, 1), count);
     }
     try testing.expect(writeAtomic(arena, path, "new\n"));
+}
+
+test "publish falls back to an unsynced atomic write when only fsync fails" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const dir = try testDir(arena, "publish");
+    defer _ = removeTree(arena, dir);
+    const path = try std.fmt.allocPrintSentinel(arena, "{s}/f", .{dir}, 0);
+    try testing.expect(writeAtomic(arena, path, "old\n"));
+    fault = .fsync;
+    defer fault = .none;
+    try testing.expect(publish(arena, path, "new\n"));
+    try testing.expectEqualStrings("new\n", (try fs.readFileAlloc(arena, path, 100)) orelse return error.ReadFailed);
+    // A write failure is not papered over: the original stays.
+    fault = .write;
+    try testing.expect(!publish(arena, path, "newer\n"));
+    try testing.expectEqualStrings("new\n", (try fs.readFileAlloc(arena, path, 100)) orelse return error.ReadFailed);
 }
 
 test "an existing file keeps its mode and a new one honours the umask" {
