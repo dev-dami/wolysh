@@ -163,6 +163,10 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ### Fixed
 
+- The glob preview stops the word at an unquoted `;`, `&`, `|`, `(`, `)` `<`
+  or `>`, so `ls *.txt;` previews `*.txt` instead of the word `*.txt;` and
+  reporting `no match`. Quoted or escaped operators, and the parentheses of an
+  extended pattern such as `@(a|b)*`, stay in the word.
 - `read x <&-` no longer panics (or misbehaves in release builds): it prints
   `read error: 0: Bad file descriptor` and returns 1, as Bash does. Terminal
   mode checks treat any error as "not a terminal".

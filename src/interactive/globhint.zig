@@ -22,16 +22,37 @@ fn isBlank(c: u8) bool {
     return c == ' ' or c == '\t';
 }
 
+/// True for a character that ends a word when it is not quoted or escaped:
+/// the blanks, a newline, and the shell operators that separate commands.
+fn endsWord(c: u8) bool {
+    return isBlank(c) or switch (c) {
+        '\n', ';', '&', '|', '(', ')', '<', '>' => true,
+        else => false,
+    };
+}
+
+fn isExtOpener(c: u8) bool {
+    return c == '?' or c == '*' or c == '+' or c == '@' or c == '!';
+}
+
 /// The shell word around `cursor` (quotes and backslashes kept), or null when
-/// the cursor is not on one.
+/// the cursor is not on one. The word stops at an unquoted, unescaped blank,
+/// newline or operator, so `ls *.txt;` previews `*.txt`. Parentheses belong to
+/// the word while they make up an extended pattern (`@(a|b)*`), as the expander
+/// reads them.
 pub fn wordAt(line: []const u8, cursor: usize) ?Word {
     var start: usize = 0;
     var i: usize = 0;
     var quote: u8 = 0;
+    var depth: usize = 0;
     var in_word = false;
     while (i < line.len) {
         const c = line[i];
-        if (quote == 0 and (isBlank(c) or c == '\n')) {
+        if (quote == 0 and c == '(' and (depth > 0 or (i > 0 and isExtOpener(line[i - 1])))) {
+            depth += 1;
+        } else if (quote == 0 and c == ')' and depth > 0) {
+            depth -= 1;
+        } else if (quote == 0 and depth == 0 and endsWord(c)) {
             if (in_word and cursor >= start and cursor <= i) return .{ .start = start, .end = i };
             in_word = false;
             i += 1;
@@ -224,6 +245,47 @@ test "the word under the cursor" {
     try testing.expectEqualStrings("\"a b\"*", "echo \"a b\"* x"[q.start..q.end]);
 }
 
+test "the word stops at an unquoted operator" {
+    const line = "ls *.txt;";
+    const before = wordAt(line, 8).?;
+    try testing.expectEqualStrings("*.txt", line[before.start..before.end]);
+    // After the separator there is no word yet.
+    try testing.expect(wordAt(line, 9) == null);
+
+    const ops = [_]u8{ ';', '&', '|', '(', ')', '<', '>' };
+    for (ops) |op| {
+        var buf: [32]u8 = undefined;
+        const l = try std.fmt.bufPrint(&buf, "ls *.txt{c}", .{op});
+        // The cursor sits before the operator, where the user still types.
+        const word = wordAt(l, l.len - 1).?;
+        try testing.expectEqualStrings("*.txt", l[word.start..word.end]);
+        try testing.expectEqual(op, l[word.end]);
+        // An operator ends the word and starts nothing: `)` closes a group
+        // the preview has no word for.
+        var group: [32]u8 = undefined;
+        const g = try std.fmt.bufPrint(&group, "({s})", .{l[3 .. l.len - 1]});
+        const inner = wordAt(g, g.len - 1).?;
+        try testing.expectEqualStrings("*.txt", g[inner.start..inner.end]);
+    }
+
+    // A quoted or escaped operator stays inside the word.
+    const quoted = "ls \"a;b\"*";
+    const qw = wordAt(quoted, quoted.len).?;
+    try testing.expectEqualStrings("\"a;b\"*", quoted[qw.start..qw.end]);
+    const escaped = "ls a\\;b*";
+    const ew = wordAt(escaped, escaped.len).?;
+    try testing.expectEqualStrings("a\\;b*", escaped[ew.start..ew.end]);
+    // Nesting a group keeps the pattern intact.
+    const nested = "echo $(ls *.txt)";
+    const nw = wordAt(nested, 12).?;
+    try testing.expectEqualStrings("*.txt", nested[nw.start..nw.end]);
+    // An extended pattern keeps the parentheses, which are not separators
+    // when they carry an operator.
+    const ext = "ls @(a|b)*";
+    const xw = wordAt(ext, ext.len).?;
+    try testing.expectEqualStrings("@(a|b)*", ext[xw.start..xw.end]);
+}
+
 test "only arguments are previewed" {
     try testing.expect(!isArgument("*.zig", 0));
     try testing.expect(isArgument("ls *.zig", 3));
@@ -287,6 +349,9 @@ test "counting matches and the hint text" {
     try testing.expectEqualStrings("  → 5 files", hint(arena, &buf, line, line.len, .{}).?);
     const one = try std.fmt.allocPrint(arena, "ls {s}/f[0-0]*", .{dir});
     try testing.expectEqualStrings("  → 1 file", hint(arena, &buf, one, one.len, .{}).?);
+    // A separator right after the word does not hide its preview.
+    const ended = try std.fmt.allocPrint(arena, "ls {s}/f*.txt;", .{dir});
+    try testing.expectEqualStrings("  → 5 files", hint(arena, &buf, ended, ended.len - 1, .{}).?);
     const miss = try std.fmt.allocPrint(arena, "ls {s}/g*", .{dir});
     try testing.expectEqualStrings("  → no match", hint(arena, &buf, miss, miss.len, .{}).?);
     try testing.expect(hint(arena, &buf, "ls plain", 8, .{}) == null);
