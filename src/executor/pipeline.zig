@@ -257,7 +257,10 @@ fn runStages(
         const body = stageBody(arena, cmd) catch |err| return runtime.expression_error(sh, err);
         if (body) |statements| {
             const prepared = redirect.apply(sh, arena, cmd, &opened, true) catch |err| return runtime.expression_error(sh, err);
-            named.appendSlice(arena, prepared.named) catch return 1;
+            keepNamed(arena, &named, scope, prepared.named) catch {
+                redirect.releaseNamed(sh, prepared.named);
+                return 1;
+            };
             const stage = subshell.makeStage(sh, arena, statements, prepared.redirects, scope, runtime.run_statements) catch |err| {
                 return runtime.expression_error(sh, err);
             };
@@ -280,7 +283,10 @@ fn runStages(
         if (argv.items.len == 0) continue;
 
         const prepared = redirect.apply(sh, arena, cmd, &opened, true) catch |err| return runtime.expression_error(sh, err);
-        named.appendSlice(arena, prepared.named) catch return 1;
+        keepNamed(arena, &named, scope, prepared.named) catch {
+            redirect.releaseNamed(sh, prepared.named);
+            return 1;
+        };
         const call_argv = argv.toOwnedSlice(arena) catch return 1;
         strict.traceCommand(sh, call_argv);
         const stage = makeStage(sh, arena, call_argv, prepared.redirects, scope, runtime) catch |err| {
@@ -297,7 +303,7 @@ fn runStages(
     if (lastpipe) {
         sh.stdin_redirected = true;
         tail_owned = false;
-        return runLastInShell(sh, arena, stages.items, commands[commands.len - 1], text, tail_pipe, &opened, runtime, outcome);
+        return runLastInShell(sh, arena, stages.items, commands[commands.len - 1], text, tail_pipe, &opened, &named, runtime, outcome);
     }
     if (background) return startBackground(sh, arena, stages.items, text, runtime.expression_error);
     const statuses = arena.alloc(u8, stages.items.len) catch return runtime.expression_error(sh, error.OutOfMemory);
@@ -316,6 +322,7 @@ fn runLastInShell(
     text: []const u8,
     pipe: [2]i32,
     opened: *std.ArrayList(i32),
+    named: *std.ArrayList(redirect.Named),
     runtime: Runtime,
     outcome: *Outcome,
 ) u8 {
@@ -330,6 +337,11 @@ fn runLastInShell(
             return runtime.expression_error(sh, err);
         };
     }
+    // The forked stages hold their own copies now. The last command runs
+    // here and may assign the very variable `{v}` named (`... {v}>f | read
+    // v`), so the shell's temporary state goes before it, not after.
+    redirect.releaseNamed(sh, named.items);
+    named.clearRetainingCapacity();
     sys.closeFd(pipe[1]);
 
     const saved_in = sh.default_in;
@@ -358,6 +370,19 @@ fn runLastInShell(
         if (stage_status != 0) status = stage_status;
     }
     return status;
+}
+
+/// Remembers the `{name}` descriptors of a forked stage for the pipeline to
+/// release. A prefix assignment on the same stage has shadowed the variable
+/// by then, and its restore runs before the release does: the value to give
+/// back is the one from before the assignment.
+fn keepNamed(arena: std.mem.Allocator, list: *std.ArrayList(redirect.Named), scope: assign.State, items: []const redirect.Named) std.mem.Allocator.Error!void {
+    try list.ensureUnusedCapacity(arena, items.len);
+    for (items) |item| {
+        var entry = item;
+        if (scope.shadowed(item.name)) |original| entry.previous = original;
+        list.appendAssumeCapacity(entry);
+    }
 }
 
 fn makeStage(
@@ -567,6 +592,12 @@ fn runSingle(
         return if (sh.substitutions != substitutions) sh.last_status else 0;
     }
 
+    // Declared before the assignment scope so it runs after the scope's
+    // restore: `enter` saved `v` holding the descriptor number `{v}` just
+    // assigned, and putting that back last would leave `v` naming a closed
+    // descriptor. Set once the command has been handed to a forked child.
+    var release_named = false;
+    defer if (release_named) redirect.releaseNamed(sh, prepared.named);
     const scope = assign.enter(sh, arena, cmd) catch |err| return runtime.expression_error(sh, err);
     defer scope.restore();
 
@@ -618,7 +649,7 @@ fn runSingle(
             return runtime.expression_error(sh, err);
         };
         const text = pipelineText(arena, &.{cmd}, outcome.header) catch "subshell";
-        defer redirect.releaseNamed(sh, prepared.named);
+        release_named = true;
         if (background) return startBackground(sh, arena, &.{stage}, text, runtime.expression_error);
         return runForeground(sh, arena, &.{stage}, text, runtime.expression_error);
     }
@@ -662,7 +693,7 @@ fn runSingle(
         return runtime.expression_error(sh, err);
     };
     // The child holds its own copy; Bash never allocates `{name}` in the shell.
-    defer redirect.releaseNamed(sh, prepared.named);
+    release_named = true;
     if (background) return startBackground(sh, arena, &.{stage}, text, runtime.expression_error);
     return runForeground(sh, arena, &.{stage}, text, runtime.expression_error);
 }

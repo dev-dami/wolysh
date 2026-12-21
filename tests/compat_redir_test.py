@@ -27,6 +27,7 @@ def run_shell(command, cwd=ROOT, env=None):
         [str(SHELL), "--no-config", "-c", command],
         cwd=cwd,
         env=env,
+        stdin=subprocess.DEVNULL,
         capture_output=True,
         timeout=10,
         check=False,
@@ -38,6 +39,7 @@ def run_bash(command, cwd, env=None):
         [BASH, "--norc", "--noprofile", "-c", BASH_PRELUDE + command],
         cwd=cwd,
         env=env,
+        stdin=subprocess.DEVNULL,
         capture_output=True,
         timeout=10,
         check=False,
@@ -219,6 +221,34 @@ class RedirectCompatibilityTests(unittest.TestCase):
             "v=5; /bin/true {v}>/dev/null; echo \"v=$v\"\n"
             "/bin/sh -c 'echo hi >&4' 4>f {w}>&4-\n/bin/true {x}>/dev/null; echo \"x=$x\"\n"
             "ls /proc/$$/fd | grep -c '^1[0-9]$'\n"
+        )
+
+    def test_named_descriptor_release_keeps_what_the_last_pipe_stage_assigned(self):
+        self.same_as_bash(
+            "shopt -s lastpipe\nv=old\n/bin/echo new {v}>/dev/null | read v\necho \"v=$v\"\n"
+        )
+
+    def test_named_descriptor_with_a_prefix_assignment_restores_the_variable(self):
+        self.same_as_bash(
+            "v=old; v=tmp /bin/true {v}>/dev/null; echo \"v=$v\"\n"
+            "v=7; v=tmp /bin/true {v}>/dev/null; echo \"v=$v\"; { echo x >&$v; } 2>/dev/null; echo rc=$?\n"
+            "v=old; v=tmp /bin/true {v}>/dev/null | cat; echo \"v=$v\"\n"
+            "v=old; v=tmp /bin/true {v}>/dev/null &\nwait; echo \"v=$v\"\n"
+        )
+
+    def test_named_descriptor_release_restores_an_array(self):
+        self.same_as_bash(
+            "v=(a b c); /bin/true {v}>/dev/null; echo \"${v[@]}\"; declare -p v\n"
+            "declare -A m=([k]=1); /bin/true {m}>/dev/null; declare -p m\n"
+            "v=(a b c); /bin/true {v}>/dev/null | cat; declare -p v\n"
+        )
+
+    def test_named_special_path_in_a_forked_stage_reads_the_stage_input(self):
+        self.same_as_bash(
+            "echo hi | { cat <&$v; } {v}</dev/stdin\n"
+            "echo hi | { /bin/cat <&$v; } {v}<&0\n"
+            "echo hi | { cat; } {v}</dev/stdin\n"
+            "echo out | { echo piped >&$v; } {v}>/dev/stdout | cat\n"
         )
 
     def test_named_descriptor_stays_for_builtins_and_exec(self):

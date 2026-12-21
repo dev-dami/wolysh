@@ -35,6 +35,15 @@ pub const State = struct {
         }
     }
 
+    /// The shell variable `name` held before the prefix assignments, when one
+    /// shadowed it.
+    pub fn shadowed(self: State, name: []const u8) ?value_mod.Value {
+        for (self.saved) |entry| {
+            if (std.mem.eql(u8, entry.name, name)) return entry.variable;
+        }
+        return null;
+    }
+
     /// Puts the shadowed environment back. Call after the command has been
     /// launched, so children still inherit the temporary values.
     pub fn restore(self: State) void {
