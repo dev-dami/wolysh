@@ -102,6 +102,30 @@ class RedirectCompatibilityTests(unittest.TestCase):
         self.assertEqual(wsh.returncode, bash.returncode, f"status differs for: {script}")
         return wsh
 
+    # --- /dev/stdin and friends follow the shell's own descriptors -------------
+
+    def test_dev_stdin_in_a_function_reads_the_function_redirection(self):
+        self.same_as_bash("echo hello > f\nf(){ cat </dev/stdin; }\nf <f\n")
+
+    def test_dev_stdin_in_a_background_job_inside_a_function(self):
+        self.same_as_bash("echo hello > f\ng(){ cat </dev/stdin & wait; }\ng <f\n")
+
+    def test_dev_stdin_in_group_subshell_and_builtin(self):
+        self.same_as_bash(
+            "echo hello > f\n{ cat </dev/stdin; } <f\n( cat </dev/stdin ) <f\n"
+            "k(){ read x </dev/stdin; echo got=$x; }\nk <f\n"
+        )
+
+    def test_dev_fd_names_a_numbered_descriptor(self):
+        self.same_as_bash("echo hello > f\ncat 3<f </dev/fd/3\nm(){ cat </dev/fd/0; }\nm <f\n")
+
+    def test_dev_stdout_and_stderr_in_a_function(self):
+        self.same_as_bash(
+            "w(){ echo out >/dev/stdout; echo err >/dev/stderr; echo e2 2>/dev/stdout >&2; }\n"
+            "w >o 2>e\ncat o; echo --; cat e\n"
+            "v(){ echo both 2>/dev/stdout >&2; }\nv 2>&1 >/dev/null | cat\n"
+        )
+
     # --- exec ----------------------------------------------------------------
 
     def test_exec_keeps_a_numbered_descriptor_open(self):
