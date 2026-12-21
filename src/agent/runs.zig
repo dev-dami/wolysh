@@ -158,34 +158,27 @@ pub fn loadAll(arena: std.mem.Allocator, runs: [:0]const u8) []Run {
     return list.items;
 }
 
-/// When a finished run ended. A run whose final meta data never got written
-/// (a failed publication, or a supervisor that died) has no end time, so the
-/// last write to its log stands in: a run that outlived the retention
-/// interval must not be swept the moment it stops.
-fn endedMs(arena: std.mem.Allocator, run: Run) i64 {
-    if (run.meta.ended_ms) |ended| return ended;
-    const log_path = std.fmt.allocPrintSentinel(arena, "{s}/output.log", .{run.dir}, 0) catch return run.meta.started_ms;
-    const ns = fs.mtime(log_path) orelse return run.meta.started_ms;
-    return @max(run.meta.started_ms, @as(i64, @intCast(@divTrunc(ns, std.time.ns_per_ms))));
-}
-
-/// Deletes finished runs older than `ttl_ms`. With `persist_lost`, also
-/// records `lost` for runs whose supervisor died without writing a status.
-/// Returns the runs that are left, oldest first.
-pub fn sweep(arena: std.mem.Allocator, runs: [:0]const u8, ttl_ms: i64, persist_lost: bool) []Run {
+/// Deletes finished runs that ended at least `ttl_ms` ago, and records
+/// `lost` for runs whose supervisor died without writing a status. A finished
+/// run with no recorded end (its supervisor died, or its final publication
+/// failed) is given one now and kept: neither its start nor its last output
+/// says when it ended, and a quiet run must still be kept for the whole
+/// interval. Returns the runs that are left, oldest first.
+pub fn sweep(arena: std.mem.Allocator, runs: [:0]const u8, ttl_ms: i64) []Run {
     const now = state.nowMs();
     const all = loadAll(arena, runs);
     var kept: usize = 0;
     for (all) |run| {
         if (run.state.finished()) {
-            if (run.state == .lost and persist_lost and !std.mem.eql(u8, run.meta.state, "lost")) {
-                var meta = run.meta;
-                meta.state = "lost";
-                meta.ended_ms = now;
-                _ = writeMeta(arena, run.dir, meta);
-            } else {
-                const ended = endedMs(arena, run);
+            if (run.meta.ended_ms) |ended| {
                 if (now - ended >= ttl_ms and state.removeTree(arena, run.dir)) continue;
+            } else {
+                var meta = run.meta;
+                meta.ended_ms = now;
+                if (run.state == .lost) meta.state = "lost";
+                // A failed write leaves the end unknown, so a later sweep
+                // tries again rather than expiring the run.
+                _ = writeMeta(arena, run.dir, meta);
             }
         }
         all[kept] = run;
@@ -343,7 +336,7 @@ fn start(ctx: Context, args: []const []const u8) u8 {
     const arena = ctx.arena;
     const root = state.ensureDir(ctx, "run") orelse return 1;
     const runs = state.ensureSubdir(ctx, root, "runs", "run") orelse return 1;
-    _ = sweep(arena, runs, ttlMs(ctx), false);
+    _ = sweep(arena, runs, ttlMs(ctx));
 
     const command_text = joinWords(arena, options.words) catch return 1;
     var name: []const u8 = undefined;
@@ -612,7 +605,7 @@ fn status(ctx: Context, args: []const []const u8) u8 {
         return 0;
     }
     const runs = runsDir(ctx) orelse return 0;
-    const all = sweep(ctx.arena, runs, ttlMs(ctx), false);
+    const all = sweep(ctx.arena, runs, ttlMs(ctx));
     if (!json and all.len != 0) ctx.out("NAME             STATE    STATUS  ELAPSED        BYTES  COMMAND\n");
     for (all) |run| {
         if (json) printJson(ctx, run, now) else printRow(ctx, run, now);
@@ -751,6 +744,22 @@ fn wait(ctx: Context, args: []const []const u8) u8 {
     const log_path = std.fmt.allocPrintSentinel(arena, "{s}/output.log", .{run.dir}, 0) catch return 1;
     var scanner = LineScanner{ .fd = sys.openRead(log_path) orelse -1 };
     defer if (scanner.fd >= 0) sys.closeFd(scanner.fd);
+    const runs = runsDir(ctx) orelse return 1;
+    // The log is opened by name after the meta data was read, so the run
+    // may have expired and its name been reused in between. A run's meta
+    // data is never rewritten under another directory, so if a fresh read
+    // still names the same run, the log opened before it is that run's.
+    if (matcher != null and scanner.fd >= 0) {
+        const check = load(arena, runs, run_name) orelse {
+            ctx.errFmt("wsh: run: {s}: removed while waiting\n", .{run_name});
+            return 1;
+        };
+        if (!sameRun(run.meta, check.meta)) {
+            ctx.errFmt("wsh: run: {s}: removed while waiting\n", .{run_name});
+            return 1;
+        }
+        run = check;
+    }
 
     // inotify wakes the wait on new output or a rewritten `meta.json`; the
     // poll timeout still catches a supervisor that dies without writing. The
@@ -761,7 +770,6 @@ fn wait(ctx: Context, args: []const []const u8) u8 {
     defer if (notify >= 0) sys.closeFd(notify);
 
     const deadline = if (timeout_ms) |ms| state.deadlineAfterMs(ms) else null;
-    const runs = runsDir(ctx) orelse return 1;
     while (true) {
         if (matcher) |*m| {
             if (scanner.fd >= 0) {
@@ -1267,21 +1275,26 @@ test "head and tail find line boundaries" {
     try testing.expectEqual(@as(u64, 8), tailStart(fd, 13, 1));
 }
 
-test "a finished run without an end time is aged from its last log write" {
+test "a finished run without an end time is kept for the whole interval" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const dir = try std.fmt.allocPrintSentinel(arena, "/tmp/wsh-runs-{d}-endms", .{linux.getpid()}, 0);
-    _ = state.removeTree(arena, dir);
+    const runs = try std.fmt.allocPrintSentinel(arena, "/tmp/wsh-runs-{d}-endms", .{linux.getpid()}, 0);
+    _ = state.removeTree(arena, runs);
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.mkdirat(linux.AT.FDCWD, runs.ptr, 0o700)));
+    defer _ = state.removeTree(arena, runs);
+    const dir = try std.fmt.allocPrintSentinel(arena, "{s}/quiet", .{runs}, 0);
     try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.mkdirat(linux.AT.FDCWD, dir.ptr, 0o700)));
-    defer _ = state.removeTree(arena, dir);
-    const log = try std.fmt.allocPrint(arena, "{s}/output.log", .{dir});
-    try std.testing.expect(state.writeAtomic(arena, log, "out\n"));
     const now = state.nowMs();
-    // Started a day ago, never recorded an end: the fresh log keeps it.
-    const run = Run{ .meta = .{ .name = "x", .command = "x", .cwd = "/", .pid = 1, .pgid = 1, .started_ms = now - 86_400_000 }, .state = .lost, .bytes = 4, .dir = dir };
-    try std.testing.expect(now - endedMs(arena, run) < 60_000);
-    var done = run;
-    done.meta.ended_ms = 5;
-    try std.testing.expectEqual(@as(i64, 5), endedMs(arena, done));
+    // Started a day ago, wrote nothing, and its final record never landed:
+    // the supervisor is gone (no lock), so the run is lost.
+    const meta = Meta{ .name = "quiet", .command = "x", .cwd = "/", .pid = 1, .pgid = 1, .started_ms = now - 86_400_000 };
+    try std.testing.expect(writeMeta(arena, dir, meta));
+    try std.testing.expectEqual(@as(usize, 1), sweep(arena, runs, 3_600_000).len);
+    const after = load(arena, runs, "quiet").?;
+    try std.testing.expect(after.meta.ended_ms.? >= now);
+    try std.testing.expectEqualStrings("lost", after.meta.state);
+    // Its end is now recorded, so expiry counts from there.
+    try std.testing.expectEqual(@as(usize, 1), sweep(arena, runs, 3_600_000).len);
+    try std.testing.expectEqual(@as(usize, 0), sweep(arena, runs, 0).len);
 }
