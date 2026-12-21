@@ -258,10 +258,10 @@ case("jobs_finished_listed_once", "/bin/true & sleep 0.3; jobs >o1; jobs >o2; wc
 case("jobs_wait_pid_after_listing", "(exit 3) & p=$!; sleep 0.3; jobs >/dev/null; wait $p; echo wp=$?; wait $p; echo wp2=$?")
 # Bash runs a CHLD trap once per reaped child, not once per burst of SIGCHLD.
 case("trap_chld_two_background_children", "trap 'echo chld' CHLD; (exit 1) & (exit 2) & wait", stderr=False)
-case("trap_chld_two_children_set_m", "set -m; trap 'echo chld' CHLD; (exit 1) & (exit 2) & wait", stderr=False)
+# trap_chld_two_children_set_m and trap_chld_counts_a_disowned_exit are in
+# ChldCoalescingTests: Bash coalesces SIGCHLDs that arrive together.
 case("trap_chld_background_then_foreground", "trap 'echo chld' CHLD; (exit 1) & sleep 0.3; echo x")
 case("trap_chld_foreground_once", "trap 'echo chld' CHLD; /bin/true; echo x")
-case("trap_chld_counts_a_disowned_exit", "trap 'echo chld' CHLD; (exit 0) & disown; (exit 0) & sleep 0.3; echo end", stderr=False)
 case("trap_chld_wait_one_pid", "trap 'echo chld' CHLD; sleep 0.2 & wait $!; echo end")
 # A trap action does not drop a job already waited for: the second wait still reports 7.
 case("trap_chld_keeps_a_waited_job", "trap true CHLD; (exit 3) & (sleep 0.2; exit 7) & wait %1; wait %2; wait %2; echo $?")
@@ -831,6 +831,28 @@ class BackgroundProcessTests(unittest.TestCase):
         # The coprocess reads the shell's pipe, so `cat &` inside it does too.
         self.check('coproc { cat & wait; }; echo abc >&"${COPROC[1]}"; '
                    'read -t 2 x <&"${COPROC[0]}"; echo "x=$x"')
+
+
+class ChldCoalescingTests(unittest.TestCase):
+    """Bash coalesces two SIGCHLDs that arrive together and so sometimes runs a
+    CHLD trap once fewer than the number of exits. wsh runs the trap once per
+    exit, so these pin wsh to the exact count and accept either count from Bash."""
+
+    def check(self, script, tail, exits):
+        with tempfile.TemporaryDirectory() as workdir:
+            b_status, b_out, _ = run("bash", script, workdir)
+            w_status, w_out, _ = run("wsh", script, workdir)
+        self.assertEqual(w_status, b_status)
+        self.assertEqual(w_out, b"chld\n" * exits + tail)
+        body = b_out[: len(b_out) - len(tail)]
+        self.assertTrue(b_out.endswith(tail))
+        self.assertIn(body, (b"chld\n" * exits, b"chld\n" * (exits - 1)))
+
+    def test_two_children_under_set_m(self):
+        self.check("set -m; trap 'echo chld' CHLD; (exit 1) & (exit 2) & wait", b"", 2)
+
+    def test_a_disowned_exit_is_counted(self):
+        self.check("trap 'echo chld' CHLD; (exit 0) & disown; (exit 0) & sleep 0.3; echo end", b"end\n", 3)
 
 
 class NativeSyntaxTests(unittest.TestCase):
