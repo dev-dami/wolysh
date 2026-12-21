@@ -124,6 +124,8 @@ pub const Carry = struct {
     group_depth: u16 = 0,
     case_pattern: bool = false,
     case_depth: u8 = 0,
+    /// The next word is a `case` pattern, not a command: after `in` and `;;`.
+    pattern_pos: bool = false,
     /// `$(` groups the lexer scanned inside a word and left unclosed.
     sub_depth: u8 = 0,
 };
@@ -137,6 +139,7 @@ pub fn renderCarry(out: *std.Io.Writer, sh: *Shell, src: []const u8, checks_left
     // `case` blocks whose `)` pattern terminators are not unmatched.
     var case_depth: u8 = carry.case_depth;
     var sub_depth: u8 = carry.sub_depth;
+    var pattern_pos = carry.pattern_pos;
     var lx = lexer.Lexer.init(src);
     lx.depth = carry.depth;
     lx.group_depth = carry.group_depth;
@@ -147,16 +150,22 @@ pub fn renderCarry(out: *std.Io.Writer, sh: *Shell, src: []const u8, checks_left
         carry.case_pattern = lx.case_pattern;
         carry.case_depth = case_depth;
         carry.sub_depth = sub_depth;
+        carry.pattern_pos = pattern_pos;
     }
     var prev_end: usize = 0;
     var expect_command = true;
     var expect_filename = false;
     // Counts down the words of `for NAME in`, `case WORD in`.
     var in_countdown: u8 = 0;
+    // The pending countdown belongs to a `case`, so its `in` opens patterns.
+    var countdown_is_case = false;
 
     while (true) {
         // A `)` is unmatched only when the lexer holds no open group for it.
         const stray_paren = lx.group_depth == 0 and !lx.case_pattern and case_depth == 0 and sub_depth == 0;
+        // In a pattern list the lexer must end a word at `)`, as it does for
+        // the parser.
+        lx.case_pattern = pattern_pos;
         const tok = lx.next();
         if (tok.tag == .eof) break;
 
@@ -174,10 +183,17 @@ pub fn renderCarry(out: *std.Io.Writer, sh: *Shell, src: []const u8, checks_left
                     expect_filename = false;
                     continue;
                 }
+                if (pattern_pos and !std.mem.eql(u8, tok.text, "esac")) {
+                    // A pattern is a word to match, never a command to look up.
+                    try out.writeAll(tok.text);
+                    continue;
+                }
                 if (expect_command) {
                     if (keywordKind(tok.text)) |kind| {
                         if (std.mem.eql(u8, tok.text, "case")) case_depth +|= 1;
                         if (std.mem.eql(u8, tok.text, "esac") and case_depth > 0) case_depth -= 1;
+                        if (std.mem.eql(u8, tok.text, "esac")) pattern_pos = false;
+                        countdown_is_case = std.mem.eql(u8, tok.text, "case");
                         try out.writeAll(keyword);
                         try out.writeAll(tok.text);
                         try out.writeAll(reset);
@@ -196,6 +212,7 @@ pub fn renderCarry(out: *std.Io.Writer, sh: *Shell, src: []const u8, checks_left
                     try out.writeAll(tok.text);
                     try out.writeAll(reset);
                     in_countdown = 0;
+                    if (countdown_is_case) pattern_pos = true;
                 } else {
                     try writeArgument(out, &ctx, tok.text, true);
                     if (in_countdown > 0) in_countdown -= 1;
@@ -205,7 +222,19 @@ pub fn renderCarry(out: *std.Io.Writer, sh: *Shell, src: []const u8, checks_left
                 try paint(out, ctx.op(), tok.text);
                 expect_filename = true;
             },
-            .pipe, .pipepipe, .semi, .amp, .ampamp => {
+            .dsemi, .semi_amp, .dsemi_amp => {
+                try paint(out, ctx.op(), tok.text);
+                expect_command = true;
+                in_countdown = 0;
+                if (case_depth > 0) pattern_pos = true;
+            },
+            .pipe => {
+                try paint(out, ctx.op(), tok.text);
+                // `a|b)` keeps matching patterns.
+                if (!pattern_pos) expect_command = true;
+                in_countdown = 0;
+            },
+            .pipepipe, .semi, .amp, .ampamp => {
                 try paint(out, ctx.op(), tok.text);
                 expect_command = true;
                 in_countdown = 0;
@@ -217,6 +246,11 @@ pub fn renderCarry(out: *std.Io.Writer, sh: *Shell, src: []const u8, checks_left
             },
             .rparen => if (sub_depth > 0) {
                 sub_depth -= 1;
+                try out.writeAll(tok.text);
+            } else if (pattern_pos) {
+                // The `)` ends the pattern list; a command follows it.
+                pattern_pos = false;
+                expect_command = true;
                 try out.writeAll(tok.text);
             } else if (stray_paren) {
                 try paint(out, ctx.err(), tok.text);
@@ -625,13 +659,43 @@ test "a closing paren, done and esac on continuation lines are not errors" {
     for (cases) |lines| {
         const out = try renderLines(&sh, lines);
         defer std.testing.allocator.free(out);
-        // The pattern word `x)` is coloured as an unknown command, as it is
-        // on one line; what matters is that no closer is painted as stray.
+        // A pattern is not a command, and no closer is painted as stray.
+        try std.testing.expect(std.mem.indexOf(u8, out, bold ++ red) == null);
         try std.testing.expect(std.mem.indexOf(u8, out, red ++ ")") == null);
         try std.testing.expect(std.mem.indexOf(u8, out, red ++ "}") == null);
         try std.testing.expect(std.mem.indexOf(u8, out, red ++ "done") == null);
         try std.testing.expect(std.mem.indexOf(u8, out, red ++ "esac") == null);
     }
+}
+
+test "case patterns are not commands" {
+    var sh = try Shell.initBare(std.testing.allocator);
+    defer sh.deinit();
+    const cases = [_][]const []const u8{
+        &.{"case x in x) echo y;; esac"},
+        &.{ "case x in", "x) echo y ;;", "esac" },
+        &.{ "case x in", "(x)", "echo y", ";;", "a|b)", "echo z", ";;", "esac" },
+        &.{ "case x in", "a|b) echo y ;;", "*) echo z ;;", "esac" },
+        &.{"for i in a b; do echo $i; done"},
+    };
+    for (cases) |lines| {
+        const out = try renderLines(&sh, lines);
+        defer std.testing.allocator.free(out);
+        try std.testing.expect(std.mem.indexOf(u8, out, bold ++ red) == null);
+        try std.testing.expect(std.mem.indexOf(u8, out, red ++ ")") == null);
+    }
+    // The command after `)` is still looked up.
+    const out = try renderLines(&sh, &.{ "case x in", "x)", "nosuchcmdzz", ";;", "esac" });
+    defer std.testing.allocator.free(out);
+    try std.testing.expect(std.mem.indexOf(u8, out, bold ++ red ++ "nosuchcmdzz") != null);
+}
+
+test "a subshell closed on a later line is not an error" {
+    var sh = try Shell.initBare(std.testing.allocator);
+    defer sh.deinit();
+    const out = try renderLines(&sh, &.{ "(", "echo hi", ")" });
+    defer std.testing.allocator.free(out);
+    try std.testing.expect(std.mem.indexOf(u8, out, red) == null);
 }
 
 test "the path-check budget is shared by the lines of one frame" {
