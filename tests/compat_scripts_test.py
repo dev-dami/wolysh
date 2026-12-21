@@ -587,18 +587,33 @@ class JobTableTests(unittest.TestCase):
             else:
                 self.check(form + " & sleep 0.1; jobs; kill %1")
 
+    # Waits until the last background process is gone or a zombie, on a
+    # condition rather than a fixed sleep, so a loaded machine cannot make
+    # Bash still say "Running".
+    UNTIL_DEAD = ('p=$!; until [ ! -e /proc/$p ] || { read -r _ _ s _ < /proc/$p/stat; [ "$s" = Z ]; }; '
+                  'do sleep 0.01; done')
+
     def test_a_job_killed_by_a_signal_is_reported_as_bash_reports_it(self):
         for sig in ("-9", "-1", "-15", "-SEGV"):
-            start = f"sleep 5 & kill {sig} $!; sleep 0.1; "
+            start = f"sleep 5 & kill {sig} $!; {self.UNTIL_DEAD}; "
             self.check(start + "echo a; echo b", keep_line=True)
             self.check(start + "jobs; echo a", keep_line=True)
             self.check(start + "wait; echo a", keep_line=True)
             self.check(f"sleep 5 & kill {sig} $!; wait %1; echo $?", keep_line=True)
             self.check(start + "jobs | cat; echo a", keep_line=True)
-        self.check("sleep 5 & kill -9 $!; sleep 0.1; exit 3", keep_line=True)
-        self.check("sleep 5 &\nkill -9 $!\nsleep 0.1\necho a\necho b", keep_line=True)
+        self.check(f"sleep 5 & kill -9 $!; {self.UNTIL_DEAD}; exit 3", keep_line=True)
+        self.check(f"sleep 5 &\nkill -9 $!\n{self.UNTIL_DEAD}\necho a\necho b", keep_line=True)
         for sig in ("-9", "-15", "-INT", "-SEGV"):
             self.check(f'sh -c "kill {sig} \\$\\$"; echo a', keep_line=True)
+
+    def test_a_builtin_only_loop_on_kill_0_sees_a_finished_job_end(self):
+        # Bash reaps the child in its SIGCHLD handler; `timeout` makes a
+        # regression fail instead of hang.
+        self.check("sleep 0.2 & until ! kill -0 $! 2>/dev/null; do :; done; echo gone")
+        self.check("sleep 0.2 & p=$!; while kill -0 $p 2>/dev/null; do :; done; echo gone; wait $p; echo $?")
+        self.check("sleep 0.2 & while kill -0 $!; do sleep 0.05; done 2>/dev/null; echo gone")
+        self.check("(exit 3) & p=$!; until ! kill -0 $p 2>/dev/null; do :; done; wait $p; echo $?")
+        self.check("sleep 0.2 &\nuntil ! kill -0 $! 2>/dev/null\ndo\n:\ndone\necho gone\njobs")
 
     def test_a_function_defined_in_a_command_string_is_named_environment(self):
         self.check("f() { sleep 0.3 & kill -9 $!; sleep 0.1; echo in; }; f; echo out", keep_line=True)
