@@ -409,6 +409,9 @@ class WorkspaceTests(unittest.TestCase):
             'if [ "$1 $2" = "build --help" ]; then\n'
             "  printf 'Options:\\n  --glowflag    Glow brighter\\n'\n"
             "fi\n"
+            # The last thing a `build` call does: tests wait for this line
+            # instead of a delay.
+            f'if [ "$1" = "build" ]; then echo "$$" >> "{log}.done"; fi\n'
         )
         script.chmod(0o755)
         env = dict(os.environ, HOME=str(home), XDG_CONFIG_HOME=str(home / "cfg"), TERM="xterm")
@@ -432,6 +435,27 @@ class WorkspaceTests(unittest.TestCase):
             time.sleep(0.05)
         return self.logged_pids(log, args)
 
+    def awaited_finish(self, log, count=1, timeout=10.0):
+        """Waits until `count` fake `zig build` calls have printed their steps
+        and are about to exit (a line in `<log>.done`)."""
+        done = pathlib.Path(f"{log}.done")
+        end = time.time() + timeout
+        while time.time() < end:
+            if done.exists() and len(done.read_text().split()) >= count:
+                return True
+            time.sleep(0.05)
+        return False
+
+    def awaited_lines(self, path, timeout=10.0):
+        """The whitespace-separated words of `path`, once it has any."""
+        end = time.time() + timeout
+        while time.time() < end:
+            words = path.read_text().split() if path.exists() else []
+            if words:
+                return words
+            time.sleep(0.05)
+        return []
+
     def logged_pids(self, log, args):
         lines = log.read_text().splitlines() if log.exists() else []
         return [int(line.split()[0]) for line in lines if line.split(" ", 1)[1:] == [args]]
@@ -446,7 +470,7 @@ class WorkspaceTests(unittest.TestCase):
         self.assertEqual(1, len(self.awaited_pids(log, "build -l")))
         # The listing finishes meanwhile; a later Tab shows its steps.
         session.write(b"\x03")
-        session.read_for(2.5)
+        self.assertTrue(self.awaited_finish(log), "the listing never finished")
         session.write(b"\n")
         session.read_for(0.5)
         session.write(b"zig build \t")
@@ -461,7 +485,7 @@ class WorkspaceTests(unittest.TestCase):
         self.assertLess(latency, 1.0, "Tab waited for zig build --help")
         self.assertEqual(1, len(self.awaited_pids(log, "build --help")))
         session.write(b"\x03")
-        session.read_for(2.5)
+        self.assertTrue(self.awaited_finish(log), "the listing never finished")
         session.write(b"zig build --gl\t")
         self.assertIn("glowflag", session.read_for(10.0, until=b"glowflag"))
         self.assertEqual(1, len(self.awaited_pids(log, "build --help")))
@@ -517,7 +541,7 @@ class WorkspaceTests(unittest.TestCase):
         session.write(b"zig build \t")
         session.read_for(0.5)
         (pid,) = self.awaited_pids(log, "build -l")
-        (child,) = [int(line) for line in children.read_text().split()]
+        (child,) = [int(word) for word in self.awaited_lines(children)]
         self.assertTrue(pid_alive(pid))
         self.assertTrue(pid_alive(child))
         session.close()

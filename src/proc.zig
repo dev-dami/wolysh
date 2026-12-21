@@ -702,9 +702,15 @@ fn closeAllBut(keep: []i32) void {
 
 fn closeRange(first: i32, last: i32) void {
     if (linux.errno(linux.close_range(first, last, .{ .UNSHARE = false, .CLOEXEC = false })) == .SUCCESS) return;
-    // Kernels before 5.9: close one at a time, up to a usual limit.
+    // Kernels before 5.9: close one at a time, up to the descriptor limit
+    // (the shell may hold a descriptor well above 4095).
+    var limit: i32 = 4096;
+    var rlim: linux.rlimit = undefined;
+    if (linux.errno(linux.getrlimit(.NOFILE, &rlim)) == .SUCCESS) {
+        limit = @intCast(@min(rlim.cur, 1 << 20));
+    }
     var fd = first;
-    while (fd <= @min(last, 4095)) : (fd += 1) _ = linux.close(fd);
+    while (fd <= @min(last, limit - 1)) : (fd += 1) _ = linux.close(fd);
 }
 
 /// The supervisor's side of `launchSupervised`; never returns.

@@ -1567,11 +1567,15 @@ pub const Editor = struct {
                     .interrupted => {
                         if (term.takeResize()) return .resize;
                         if (proc.hangupPending()) return .eof;
-                        if (term.takeChild() or self.sh.notifiesAtOnce()) return .child;
+                        if (term.takeChild()) return .child;
+                        // A session request is checked before the `set -b`
+                        // fallback, which would otherwise hide it: the
+                        // request stays unread until the editor returns.
                         if (term.wakePending()) {
                             self.woken = true;
                             return .eof;
                         }
+                        if (self.sh.notifiesAtOnce()) return .child;
                     },
                 }
             }
@@ -2657,6 +2661,9 @@ pub const Editor = struct {
                     match_index = self.sh.hist.searchBackwardContains(self.sh.hist.count(), query.items);
                 },
                 .resize => self.updateWidth(),
+                // `set -b`: a finished job is reported, then the search
+                // frame is drawn again below it.
+                .child => self.reportJobs(),
                 .eof => return,
                 // Esc keeps the match for editing, and a movement key keeps
                 // it and moves from where the query matched, as in Bash.
