@@ -404,7 +404,9 @@ class WorkspaceTests(unittest.TestCase):
             "  printf 'Usage: zig [command] [options]\\n\\nCommands:\\n\\n  build   Build project from build.zig\\n'\n"
             "  exit 0\n"
             "fi\n"
-            f'if [ "$1" = "build" ]; then\n{body}\nfi\n'
+            # A `build` call's process group is its supervisor's: tests wait
+            # for it to empty.
+            f'if [ "$1" = "build" ]; then\nawk \'{{print $5}}\' /proc/$$/stat >> "{log}.pgid"\n{body}\nfi\n'
             'if [ "$1 $2" = "build -l" ]; then\n'
             "  printf '  sparkle   Make it shine\\n  shine   Polish\\n  glowstep   Glow\\n'\n"
             "fi\n"
@@ -448,13 +450,20 @@ class WorkspaceTests(unittest.TestCase):
             time.sleep(0.05)
         return False
 
-    def awaited_exit(self, session, timeout=10.0):
-        """Waits until the shell has no live child left. The marker in
-        `<log>.done` comes before the supervisor writes its exit trailer, and
-        a Tab asked too early collects nothing and does not retry."""
+    def awaited_exit(self, session, log, args, timeout=10.0):
+        """Waits until the background run of `args` is over: its process
+        group, which its supervisor leads, has no live member left. The
+        supervisor is a double-forked orphan, not the shell's child, so the
+        shell's children say nothing about it. The marker in `<log>.done`
+        comes before the supervisor writes its exit trailer, and a Tab asked
+        too early collects nothing and does not retry."""
+        self.awaited_pids(log, args, timeout)
+        pgids = {int(word) for word in self.awaited_lines(pathlib.Path(f"{log}.pgid"), timeout)}
         end = time.time() + timeout
         while time.time() < end:
-            if all(state in ("Z", "X") for _, state in session.children()):
+            if not any(group_alive(pgid) for pgid in pgids) and all(
+                state in ("Z", "X") for _, state in session.children()
+            ):
                 return True
             time.sleep(0.05)
         return False
@@ -496,7 +505,7 @@ class WorkspaceTests(unittest.TestCase):
         # The listing finishes meanwhile; a later Tab shows its steps.
         session.write(b"\x03")
         self.assertTrue(self.awaited_finish(log), "the listing never finished")
-        self.assertTrue(self.awaited_exit(session), "the listing's supervisor never exited")
+        self.assertTrue(self.awaited_exit(session, log, "build -l"), "the listing's supervisor never exited")
         session.write(b"\n")
         session.read_for(0.5)
         session.write(b"zig build \t")
@@ -512,7 +521,7 @@ class WorkspaceTests(unittest.TestCase):
         self.assertEqual(1, len(self.awaited_pids(log, "build --help")))
         session.write(b"\x03")
         self.assertTrue(self.awaited_finish(log), "the listing never finished")
-        self.assertTrue(self.awaited_exit(session), "the listing's supervisor never exited")
+        self.assertTrue(self.awaited_exit(session, log, "build --help"), "the listing's supervisor never exited")
         session.write(b"zig build --gl\t")
         self.assertIn("glowflag", session.read_for(10.0, until=b"glowflag"))
         self.assertEqual(1, len(self.awaited_pids(log, "build --help")))
@@ -616,6 +625,20 @@ def pid_alive(pid):
     except OSError:
         return False
     return state != "Z"
+
+
+def group_alive(pgid):
+    """Whether any live (not zombie) process is in process group `pgid`."""
+    for entry in pathlib.Path("/proc").iterdir():
+        if not entry.name.isdigit():
+            continue
+        try:
+            fields = (entry / "stat").read_text().rsplit(")", 1)[1].split()
+        except OSError:
+            continue
+        if fields[0] != "Z" and int(fields[2]) == pgid:
+            return True
+    return False
 
 
 def wait_gone(pid, seconds):
