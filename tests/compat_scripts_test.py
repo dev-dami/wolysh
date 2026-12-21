@@ -442,6 +442,33 @@ class ExecLastCommandTests(unittest.TestCase):
             self.assertEqual(codes, [137, 137])
 
 
+class NestedSubshellTests(unittest.TestCase):
+    """A subshell that is the last command of a subshell runs in the same
+    process, but still has its own traps, depth and (empty) job table."""
+
+    def same(self, script):
+        out = []
+        for command in ([BASH, "-c", script], [str(SHELL), "--no-config", "-c", script]):
+            done = subprocess.run(command, env=ENV, capture_output=True, stdin=subprocess.DEVNULL, timeout=20, check=False)
+            out.append((done.returncode, done.stdout))
+        self.assertEqual(out[1], out[0], script)
+
+    def test_inner_exit_trap_does_not_replace_the_outer_one(self):
+        self.same("(trap 'echo outer' EXIT; (trap 'echo inner' EXIT))")
+
+    def test_the_depth_counts_the_inner_subshell(self):
+        self.same('( (echo "$BASH_SUBSHELL") )')
+
+    def test_the_inner_subshell_starts_without_the_outer_jobs(self):
+        self.same("( sleep 0.3 & ( jobs ) )")
+
+    def test_a_trap_action_cleans_up_what_wait_and_jobs_report(self):
+        self.same("trap '(exit 7) & wait %1; jobs; echo end' USR1; kill -USR1 $$")
+
+    def test_a_subshell_forked_in_a_trap_starts_with_no_hold(self):
+        self.same("trap '( (exit 7) & wait %1; jobs; echo end )' USR1; kill -USR1 $$")
+
+
 class JobTableTests(unittest.TestCase):
     """The `jobs` listing, `jobs -l`, the `+` and `-` marks and fg/bg without
     job control must match bash, under -c and as a script file."""
@@ -650,6 +677,12 @@ class JobTableTests(unittest.TestCase):
         ]
         for form in forms:
             self.check(start + form + "\necho end", keep_line=True)
+
+    def test_kill_notice_line_after_a_loop(self):
+        k = "sh -c 'kill -9 $$'"
+        # The loop's header line does not outlive the loop.
+        self.check("{\n  for i in 1; do :; done\n  " + k + "; }", keep_line=True)
+        self.check("{\n  case 1 in 1) :;; esac\n  " + k + "; }", keep_line=True)
 
     def test_fg_and_bg_without_job_control(self):
         self.check("fg; echo rc=$?; bg; echo rc=$?; sleep 5 & sleep 0.1; fg %1; echo rc=$?; bg %1; echo rc=$?; kill %1")

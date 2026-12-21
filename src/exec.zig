@@ -479,6 +479,10 @@ fn expandItems(sh: *Shell, words: []const ast.Word) Error![]const []const u8 {
 
 fn runFor(sh: *Shell, loop: ast.For) u8 {
     // Bash's reader line becomes the `for` line while the loop runs.
+    // The header's line only stands while the construct runs; what follows
+    // reports its own.
+    const saved_notice = sh.notice_line;
+    defer sh.notice_line = saved_notice;
     if (sh.current_line != 0) sh.notice_line = sh.current_line;
     // `for f in <(ls)` keeps the substitution open for the whole loop.
     const substitutions = procsub.mark();
@@ -584,6 +588,10 @@ fn namesBound(sh: *Shell, expr: *const ast.Expr) bool {
 }
 
 fn runCase(sh: *Shell, case: ast.Case) u8 {
+    // The header's line only stands while the construct runs; what follows
+    // reports its own.
+    const saved_notice = sh.notice_line;
+    defer sh.notice_line = saved_notice;
     if (sh.current_line != 0) sh.notice_line = sh.current_line;
     const substitutions = procsub.mark();
     defer procsub.release(substitutions);
@@ -621,6 +629,10 @@ fn caseMatches(sh: *Shell, arena: std.mem.Allocator, patterns: []const ast.Word,
 /// a choice from standard input into `REPLY` and runs the body with NAME set
 /// to the chosen word (empty for an invalid choice) until `break` or EOF.
 fn runSelect(sh: *Shell, loop: ast.For) u8 {
+    // The header's line only stands while the construct runs; what follows
+    // reports its own.
+    const saved_notice = sh.notice_line;
+    defer sh.notice_line = saved_notice;
     if (sh.current_line != 0) sh.notice_line = sh.current_line;
     const substitutions = procsub.mark();
     defer procsub.release(substitutions);

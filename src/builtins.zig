@@ -742,7 +742,7 @@ fn builtinWait(ctx: Ctx) u8 {
             // A job a signal killed has had its notice and goes, as in Bash.
             job.notified = ctx.sh.interactive or reported or job.signal != null or job.last_pid != ctx.sh.last_bg_pid;
         }
-        ctx.sh.jobs.sweep(ctx.sh.gpa);
+        ctx.sh.jobs.sweepNow(ctx.sh.gpa);
         ctx.sh.jobs.forgetFinished();
         return 0;
     }
@@ -793,7 +793,7 @@ fn builtinWait(ctx: Ctx) u8 {
     }
     // A script keeps the jobs it waited for until the line ends (`runList`
     // sweeps them there), as Bash does; with `-c` or interactively they go now.
-    if (ctx.sh.interactive or ctx.sh.command_string) ctx.sh.jobs.sweep(ctx.sh.gpa);
+    if (ctx.sh.interactive or ctx.sh.command_string) ctx.sh.jobs.sweepNow(ctx.sh.gpa);
     return status;
 }
 

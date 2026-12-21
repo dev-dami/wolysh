@@ -446,6 +446,17 @@ class WorkspaceTests(unittest.TestCase):
             time.sleep(0.05)
         return False
 
+    def awaited_exit(self, session, timeout=10.0):
+        """Waits until the shell has no live child left. The marker in
+        `<log>.done` comes before the supervisor writes its exit trailer, and
+        a Tab asked too early collects nothing and does not retry."""
+        end = time.time() + timeout
+        while time.time() < end:
+            if all(state in ("Z", "X") for _, state in session.children()):
+                return True
+            time.sleep(0.05)
+        return False
+
     def awaited_lines(self, path, timeout=10.0):
         """The whitespace-separated words of `path`, once it has any."""
         end = time.time() + timeout
@@ -471,6 +482,7 @@ class WorkspaceTests(unittest.TestCase):
         # The listing finishes meanwhile; a later Tab shows its steps.
         session.write(b"\x03")
         self.assertTrue(self.awaited_finish(log), "the listing never finished")
+        self.assertTrue(self.awaited_exit(session), "the listing's supervisor never exited")
         session.write(b"\n")
         session.read_for(0.5)
         session.write(b"zig build \t")
@@ -486,6 +498,7 @@ class WorkspaceTests(unittest.TestCase):
         self.assertEqual(1, len(self.awaited_pids(log, "build --help")))
         session.write(b"\x03")
         self.assertTrue(self.awaited_finish(log), "the listing never finished")
+        self.assertTrue(self.awaited_exit(session), "the listing's supervisor never exited")
         session.write(b"zig build --gl\t")
         self.assertIn("glowflag", session.read_for(10.0, until=b"glowflag"))
         self.assertEqual(1, len(self.awaited_pids(log, "build --help")))
