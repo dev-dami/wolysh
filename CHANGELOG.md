@@ -193,6 +193,19 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
   `universal` as the source, instead of the default.
 - An interactive shell whose universal store could not be read at startup
   tries again before each prompt, instead of never syncing with it.
+- The glob preview no longer freezes while typing: `*` matching backtracks
+  over the name instead of retrying every suffix of every star, so a pattern
+  like `*a*a*a…b` against a long `aaa…` name costs polynomial work rather than
+  exponential, and the preview's new matching-step budget stops a pattern that
+  still nests badly (shown as `→ many`, or no preview). Expansion for a command
+  the user runs is exact and unchanged.
+- The glob preview keeps a backslash inside double quotes unless it escapes
+  `$`, a backtick, `"`, `\` or a newline, as the shell does, so `"a\q"*`
+  previews `a\q.txt` instead of `aq.txt` (and no longer says `no match`).
+- The glob preview stops the word at an unquoted `;`, `&`, `|`, `(`, `)`,
+  `<` or `>`, so `ls *.txt;` previews `*.txt` instead of the word `*.txt;` and
+  reporting `no match`. Quoted or escaped operators, and the parentheses of an
+  extended pattern such as `@(a|b)*`, stay in the word.
 - `read x <&-` no longer panics (or misbehaves in release builds): it prints
   `read error: 0: Bad file descriptor` and returns 1, as Bash does. Terminal
   mode checks treat any error as "not a terminal".
