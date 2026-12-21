@@ -156,6 +156,47 @@ class ConfigCommandTests(unittest.TestCase):
         r = self.wsh("get", "workspace_exec")
         self.assertEqual((r.stdout, r.stderr), ("false\n", "(set by wsh config)\n"))
 
+    def test_a_universal_value_the_reader_ignores_falls_through(self):
+        """The store holds any text; `get` and `list` report what a shell uses.
+
+        A universal entry reaches the reader as a string, and its arm in
+        `Shell.applySetting` decides whether the value applies at all.
+        """
+        store = self.home / "cfg" / "wsh" / "universal"
+        store.parent.mkdir(parents=True, exist_ok=True)
+
+        def get_after(name, value):
+            store.write_text(f"-\t{name}\t{value}\n")
+            r = self.wsh("get", name)
+            self.assertEqual(r.returncode, 0, (name, value, r.stderr))
+            return r.stdout, r.stderr
+
+        # The reader keeps 5000 for anything that is not a positive integer.
+        self.assertEqual(get_after("history_limit", "0"), ("5000\n", "(default)\n"))
+        self.assertEqual(get_after("history_limit", "x"), ("5000\n", "(default)\n"))
+        self.assertEqual(get_after("history_limit", "77"), ("77\n", "(universal variable)\n"))
+        # A boolean in Bash's spelling applies, shown as the shell's own.
+        self.assertEqual(get_after("git_prompt", "off"), ("false\n", "(universal variable)\n"))
+        self.assertEqual(get_after("workspace_exec", "banana"), ("false\n", "(default)\n"))
+        # Only `recent` and `context` rank; anything else reads as `context`.
+        self.assertEqual(get_after("suggest", "newest"), ("context\n", "(default)\n"))
+        self.assertEqual(get_after("autocomplete", "maybe"), ("auto\n", "(default)\n"))
+        self.assertEqual(get_after("autocomplete", "tab"), ("tab\n", "(universal variable)\n"))
+        # The live list is capped at 100 rows, and 0 or text is ignored.
+        self.assertEqual(get_after("autocomplete_rows", "500"), ("100\n", "(universal variable)\n"))
+        self.assertEqual(get_after("autocomplete_rows", "0"), ("4\n", "(default)\n"))
+        # A prompt keeps its newline: the reader takes any string.
+        self.assertEqual(get_after("prompt", "a\\nb"), ("a\nb\n", "(universal variable)\n"))
+        # An unusable colour spec leaves the built-in colour.
+        self.assertEqual(get_after("color_command", "#zzzzzz"), ("\n", "(default)\n"))
+        self.assertEqual(get_after("color_command", "bold #ff0000"),
+                         ("bold #ff0000\n", "(universal variable)\n"))
+
+        store.write_text("-\thistory_limit\t0\n-\tcolor_command\t#zzzzzz\n")
+        rows = {f[0]: f[1:3] for f in (l.split() for l in self.wsh().stdout.splitlines()[1:]) if f}
+        self.assertEqual(rows["history_limit"], ["5000", "default"])
+        self.assertEqual(rows["color_command"], ["(none)", "default"])
+
     def test_the_user_config_is_never_written(self):
         examples = (ROOT / "examples" / "config").read_text()
         configs = {
