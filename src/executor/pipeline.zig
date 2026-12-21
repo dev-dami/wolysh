@@ -252,7 +252,7 @@ fn runStages(
 
         const body = stageBody(arena, cmd) catch |err| return runtime.expression_error(sh, err);
         if (body) |statements| {
-            const prepared = redirect.apply(sh, arena, cmd, &opened) catch |err| return runtime.expression_error(sh, err);
+            const prepared = redirect.apply(sh, arena, cmd, &opened, true) catch |err| return runtime.expression_error(sh, err);
             const stage = subshell.makeStage(sh, arena, statements, prepared.redirects, scope, runtime.run_statements) catch |err| {
                 return runtime.expression_error(sh, err);
             };
@@ -274,7 +274,7 @@ fn runStages(
         };
         if (argv.items.len == 0) continue;
 
-        const prepared = redirect.apply(sh, arena, cmd, &opened) catch |err| return runtime.expression_error(sh, err);
+        const prepared = redirect.apply(sh, arena, cmd, &opened, true) catch |err| return runtime.expression_error(sh, err);
         const call_argv = argv.toOwnedSlice(arena) catch return 1;
         strict.traceCommand(sh, call_argv);
         const stage = makeStage(sh, arena, call_argv, prepared.redirects, scope, runtime) catch |err| {
@@ -425,7 +425,7 @@ fn launchCoproc(
 ) u8 {
     const scope = assign.enter(sh, arena, cmd) catch |err| return runtime.expression_error(sh, err);
     defer scope.restore();
-    const prepared = redirect.apply(sh, arena, cmd, opened) catch |err| return runtime.expression_error(sh, err);
+    const prepared = redirect.apply(sh, arena, cmd, opened, true) catch |err| return runtime.expression_error(sh, err);
 
     // The coprocess reads the shell's pipe, so an asynchronous command inside
     // it keeps that input (`coproc { cat & wait; }`), as in Bash.
@@ -552,7 +552,7 @@ fn runSingle(
         return command.dispatch(sh, argv.items, runtime.command);
     }
 
-    const prepared = redirect.apply(sh, arena, cmd, opened) catch |err| return runtime.expression_error(sh, err);
+    const prepared = redirect.apply(sh, arena, cmd, opened, false) catch |err| return runtime.expression_error(sh, err);
     if (argv.items.len == 0 and cmd.subshell == null and cmd.group == null and cmd.compound == null) {
         // `NAME=value` on its own outlives the command line.
         assign.persist(sh, arena, cmd.assigns) catch |err| return runtime.expression_error(sh, err);

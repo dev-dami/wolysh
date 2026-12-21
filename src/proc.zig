@@ -64,27 +64,37 @@ pub const Redirection = struct {
     /// A `/dev/stdout`-style path names the descriptor the stage itself has
     /// once its pipes and earlier redirections are in place, which the parent
     /// cannot see. When set, the child opens `/proc/self/fd/<reopen>` with
-    /// `reopen_flags` and puts the result on `target`; `source`, opened by the
-    /// parent against its own descriptors, is the fallback if that fails.
+    /// `reopen_flags` and puts the result on `target`, as Bash opens the path
+    /// in the child; `source` only held the parent's place, and a failed open
+    /// fails the command with the error Bash prints for `reopen_path`.
     reopen: i32 = -1,
     reopen_flags: u32 = 0,
+    reopen_path: []const u8 = "",
 };
 
-/// Puts one redirection in place in a forked child.
-fn applyRedirection(redirect: Redirection) void {
-    if (redirect.reopen >= 0) reopen: {
+/// Puts one redirection in place in a forked child. Returns false, after
+/// reporting why, when a reopened path cannot be opened.
+fn applyRedirection(redirect: Redirection) bool {
+    if (redirect.reopen >= 0) {
         var buf: [40]u8 = undefined;
-        const path = std.fmt.bufPrintZ(&buf, "/proc/self/fd/{d}", .{redirect.reopen}) catch break :reopen;
+        const path = std.fmt.bufPrintZ(&buf, "/proc/self/fd/{d}", .{redirect.reopen}) catch unreachable;
         const rc = linux.openat(linux.AT.FDCWD, path.ptr, @bitCast(redirect.reopen_flags), 0o644);
-        if (linux.errno(rc) != .SUCCESS) break :reopen;
+        const err = linux.errno(rc);
+        if (err != .SUCCESS) {
+            var line: [linux.PATH_MAX + 128]u8 = undefined;
+            const text = std.fmt.bufPrint(&line, "wsh: {s}: {s}\n", .{ redirect.reopen_path, errorText(err) }) catch "wsh: cannot open file\n";
+            _ = linux.write(2, text.ptr, text.len);
+            return false;
+        }
         const fd: i32 = @intCast(rc);
         sys.dup2(fd, redirect.target);
         if (fd != redirect.target) sys.closeFd(fd);
         if (redirect.close_source) sys.closeFd(redirect.source);
-        return;
+        return true;
     }
     sys.dup2(redirect.source, redirect.target);
     if (redirect.close_source) sys.closeFd(redirect.source);
+    return true;
 }
 
 pub const LaunchOptions = struct {
@@ -569,7 +579,8 @@ fn childRun(stage: Stage, fd_in: i32, fd_out: i32, pipes: []const [2]i32, group:
     }
     for (stage.close_in_child) |fd| _ = linux.close(fd);
 
-    for (stage.redirects) |redirect| applyRedirection(redirect);
+    // A redirection error ends the stage with status 1, as in Bash.
+    for (stage.redirects) |redirect| if (!applyRedirection(redirect)) linux.exit(1);
 
     if (stage.child_fn) |f| f(stage.child_ctx.?);
 
@@ -594,7 +605,7 @@ pub fn execReplace(e: *const Exec) noreturn {
 pub fn execInPlace(stage: Stage) u8 {
     for (stage.close_in_child) |fd| _ = linux.close(fd);
     // Only a subshell's last command has any: the shell is a forked child.
-    for (stage.redirects) |redirect| applyRedirection(redirect);
+    for (stage.redirects) |redirect| if (!applyRedirection(redirect)) return 1;
     resetSignals();
     return tryExec(stage.exec.?);
 }

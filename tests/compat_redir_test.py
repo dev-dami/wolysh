@@ -161,6 +161,17 @@ class RedirectCompatibilityTests(unittest.TestCase):
     def test_named_descriptor_sees_the_commands_own_descriptors(self):
         self.same_as_bash("true 4>f {v}>&4\necho rc=$?\ntrue 4>f {w}>/dev/fd/4\necho rc=$?\n")
 
+    def test_dev_stdout_in_a_piped_stage_leaves_the_shells_file_alone(self):
+        # The stage's fd 1 is the pipe, so Bash truncates nothing the shell's
+        # own stdout points at.
+        self.same_as_bash(
+            "{ echo start; echo a >/dev/fd/1 | cat >/dev/null; /bin/echo b >/dev/stdout | cat >/dev/null\n"
+            "echo c 2>/dev/stdout >/dev/null | cat >/dev/null; } >o\ncat o | od -c\n"
+        )
+
+    def test_dev_fd_a_stage_cannot_open_fails_the_stage(self):
+        self.same_as_bash("{ echo s; true | /bin/echo e >/dev/fd/9; echo rc=$?; } >o\ncat o\necho hi | cat >/dev/fd/7\necho rc=$?\n")
+
     # --- exec ----------------------------------------------------------------
 
     def test_exec_keeps_a_numbered_descriptor_open(self):

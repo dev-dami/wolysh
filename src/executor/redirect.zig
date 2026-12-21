@@ -63,8 +63,12 @@ pub const Prepared = struct {
 /// What the child must reopen itself when the path named one of the shell's
 /// descriptors (`/dev/stdout`, `/dev/fd/N`): see `proc.Redirection.reopen`.
 const Reopen = struct {
+    /// Set by the caller: the command runs in a forked pipeline stage, whose
+    /// standard descriptors are pipes the parent never sees.
+    forked: bool = false,
     fd: i32 = -1,
     flags: u32 = 0,
+    path: []const u8 = "",
 };
 
 const SavedFd = struct { fd: i32, saved: i32, cloexec: bool };
@@ -135,11 +139,15 @@ fn isScriptFd(fd: i32) bool {
     return flags & linux.FD_CLOEXEC == 0;
 }
 
+/// `forked` is true for a pipeline stage or coprocess: the child wires its
+/// own pipes before the redirections, so a path naming one of its
+/// descriptors is opened there, not against the shell's.
 pub fn apply(
     sh: *Shell,
     arena: std.mem.Allocator,
     cmd: ast.Command,
     opened: *std.ArrayList(i32),
+    forked: bool,
 ) Error!Prepared {
     var map: Map = .{};
     try map.set(arena, 0, sh.default_in);
@@ -159,11 +167,11 @@ pub fn apply(
         try checkTarget(sh, target_fd);
 
         if (redirect.kind.duplicates()) {
-            try duplicate(sh, arena, redirect, target_fd, floor, &map, opened, &actions);
+            try duplicate(sh, arena, redirect, target_fd, floor, &map, opened, &actions, forked);
             continue;
         }
 
-        var reopen: Reopen = .{};
+        var reopen: Reopen = .{ .forked = forked };
         const source = try openTarget(sh, arena, redirect, floor, &map, &reopen);
         try opened.append(arena, source);
         try bind(arena, &map, &actions, target_fd, source, reopen);
@@ -177,7 +185,7 @@ pub fn apply(
 /// logical number, which the child has already put in place by then.
 fn bind(arena: std.mem.Allocator, map: *Map, actions: *std.ArrayList(proc.Redirection), target_fd: i32, source: i32, reopen: Reopen) Error!void {
     try map.set(arena, target_fd, source);
-    try actions.append(arena, .{ .target = target_fd, .source = source, .reopen = reopen.fd, .reopen_flags = reopen.flags });
+    try actions.append(arena, .{ .target = target_fd, .source = source, .reopen = reopen.fd, .reopen_flags = reopen.flags, .reopen_path = reopen.path });
     try actions.append(arena, .{ .target = source, .source = source, .close_source = true });
 }
 
@@ -192,11 +200,12 @@ fn duplicate(
     map: *Map,
     opened: *std.ArrayList(i32),
     actions: *std.ArrayList(proc.Redirection),
+    forked: bool,
 ) Error!void {
     const text = try expand_mod.expandLiteral(sh, arena, redirect.target);
     const spec = parseDupTarget(text) orelse {
         if (redirect.kind != .out_dup or target_fd != 1) return reportAmbiguous(sh, text);
-        var reopen: Reopen = .{};
+        var reopen: Reopen = .{ .forked = forked };
         const source = try openPath(sh, arena, .out, text, floor, map, &reopen);
         try opened.append(arena, source);
         try bind(arena, map, actions, 1, source, reopen);
@@ -404,6 +413,7 @@ const SpecialFd = struct { path: [:0]const u8, logical: i32 };
 fn openPath(sh: *Shell, arena: std.mem.Allocator, kind: ast.RedirectKind, path: []const u8, floor: i32, map: ?*const Map, reopen: ?*Reopen) Error!i32 {
     const special = try specialFdPath(sh, arena, map, path);
     const z = if (special) |s| s.path else try arena.dupeZ(u8, path);
+    const child = special;
     const base: linux.O = .{ .CLOEXEC = true };
     var flags = base;
     switch (kind) {
@@ -418,7 +428,7 @@ fn openPath(sh: *Shell, arena: std.mem.Allocator, kind: ast.RedirectKind, path: 
             flags.APPEND = true;
         },
         .out, .err_out, .out_dup => {
-            if (sh.options.noclobber) return finishSpecial(openNoClobber(sh, z, path, floor), special, reopen, flags, .out);
+            if (sh.options.noclobber) return finishSpecial(openNoClobber(sh, z, path, floor), child, reopen, flags, .out, path);
             flags.ACCMODE = .WRONLY;
             flags.CREAT = true;
             flags.TRUNC = true;
@@ -429,25 +439,32 @@ fn openPath(sh: *Shell, arena: std.mem.Allocator, kind: ast.RedirectKind, path: 
             flags.TRUNC = true;
         },
     }
-    const rc = linux.openat(linux.AT.FDCWD, z.ptr, flags, 0o644);
+    // In a pipeline stage `/dev/stdout` may be the stage's pipe rather than
+    // the shell's file, so truncating here would empty the wrong one (`echo
+    // a >/dev/fd/1 | cat` inside `{ ...; } >o`). The parent's open only holds
+    // the place; the child truncates what the path names for it.
+    var parent_flags = flags;
+    if (child != null and reopen != null and reopen.?.forked) parent_flags.TRUNC = false;
+    const rc = linux.openat(linux.AT.FDCWD, z.ptr, parent_flags, 0o644);
     const err = linux.errno(rc);
     if (err != .SUCCESS) {
         reportPath(sh, path, errnoText(err));
         return error.ExecutionFailed;
     }
-    return finishSpecial(moveAbove(sh, @intCast(rc), floor), special, reopen, flags, kind);
+    return finishSpecial(moveAbove(sh, @intCast(rc), floor), child, reopen, flags, kind, path);
 }
 
 /// Tells the caller to have the child reopen the descriptor a special path
-/// named, against the child's own descriptors. The child never creates or
-/// truncates: the parent's open already did.
-fn finishSpecial(result: Error!i32, special: ?SpecialFd, reopen: ?*Reopen, flags: linux.O, kind: ast.RedirectKind) Error!i32 {
+/// named, against the child's own descriptors. The child never creates: the
+/// path names an open descriptor. It truncates only in a forked stage, where
+/// the parent did not; elsewhere the parent's open already did.
+fn finishSpecial(result: Error!i32, special: ?SpecialFd, reopen: ?*Reopen, flags: linux.O, kind: ast.RedirectKind, path: []const u8) Error!i32 {
     const fd = try result;
     const note = reopen orelse return fd;
     const info = special orelse return fd;
     var child = flags;
     child.CREAT = false;
-    child.TRUNC = false;
+    child.TRUNC = flags.TRUNC and note.forked;
     child.EXCL = false;
     child.CLOEXEC = false;
     switch (kind) {
@@ -455,7 +472,9 @@ fn finishSpecial(result: Error!i32, special: ?SpecialFd, reopen: ?*Reopen, flags
         .read_write => child.ACCMODE = .RDWR,
         else => child.ACCMODE = .WRONLY,
     }
-    note.* = .{ .fd = info.logical, .flags = @bitCast(child) };
+    note.fd = info.logical;
+    note.flags = @bitCast(child);
+    note.path = path;
     return fd;
 }
 
