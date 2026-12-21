@@ -198,7 +198,7 @@ class ShellCompatibilityTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="wsh-wait-") as temp_dir:
             release = pathlib.Path(temp_dir) / "release"
             result = run_shell(
-                f"/bin/sh -c 'i=0; while [ ! -e {release} ] && [ \$i -lt 1500 ]; do i=\$((i+1)); sleep 0.01; done; exit 5' & "
+                f"/bin/sh -c 'i=0; while [ ! -e {release} ] && [ $i -lt 1500 ]; do i=$((i+1)); sleep 0.01; done; exit 5' & "
                 "/bin/sh -c 'exit 7' & "
                 f"wait -n; echo $?; : > {release}; wait %1; echo $?"
             )

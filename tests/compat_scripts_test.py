@@ -146,7 +146,7 @@ case(
     # The first job is held open by a release file, so `wait -n` can only
     # report the second job no matter how the machine schedules the two.
     'rm -f job-release; '
-    "/bin/sh -c 'i=0; while [ ! -e job-release ] && [ \$i -lt 1500 ]; do i=\$((i+1)); sleep 0.01; done' & a=$!; "
+    "/bin/sh -c 'i=0; while [ ! -e job-release ] && [ $i -lt 1500 ]; do i=$((i+1)); sleep 0.01; done' & a=$!; "
     '( exit 4 ) & b=$!; '
     'wait -n -p who; echo "rc=$? $(( who == b ))"; '
     ': > job-release; '
