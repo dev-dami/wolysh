@@ -372,6 +372,30 @@ class RunTests(AgentTestCase):
         names = [json.loads(line)["name"] for line in self.ok("session", "ls", "--json").stdout.splitlines()]
         self.assertEqual(names, ["w2"])
 
+    def test_wait_does_not_report_a_replacement_run(self):
+        self.ok("run", "-d", "--name", "reused", "sleep 30")
+        waiter = subprocess.Popen([str(SHELL), "run", "wait", "reused"], env=self.env,
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        try:
+            time.sleep(0.5)
+            self.assertIsNone(waiter.poll())
+            # As if the run expired and a new one took its name: a finished
+            # run with another start time and supervisor.
+            meta = self.meta("reused")
+            path = self.state / "runs" / "reused" / "meta.json"
+            replacement = dict(meta, started_ms=meta["started_ms"] + 1000,
+                               ended_ms=meta["started_ms"] + 2000, status=7, state="exited")
+            tmp = path.with_name("meta.json.new")
+            tmp.write_text(json.dumps(replacement) + "\n")
+            os.replace(tmp, path)
+            _, err = waiter.communicate(timeout=10)
+        finally:
+            if waiter.poll() is None:
+                waiter.kill()
+                waiter.wait()
+        self.assertEqual(waiter.returncode, 1, err)
+        self.assertIn(b"removed while waiting", err)
+
     def test_lost_run_is_marked(self):
         self.ok("run", "-d", "--name", "orphan", "sleep 30")
         meta = self.meta("orphan")

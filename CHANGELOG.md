@@ -166,6 +166,9 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 - `/dev/fd/N` after `{v}>&-` closed N fails as a closed descriptor, as in
   Bash, even when a shell temporary of the same command holds N
   (`v=64; cmd >f {v}>&- >/dev/fd/64` no longer writes to `f`).
+- A running `wsh run wait NAME` stops with "removed while waiting" when its
+  run is replaced by a new run of the same name, instead of reporting the
+  new run's status.
 - `read x <&-` no longer panics (or misbehaves in release builds): it prints
   `read error: 0: Bad file descriptor` and returns 1, as Bash does. Terminal
   mode checks treat any error as "not a terminal".

@@ -799,10 +799,17 @@ fn wait(ctx: Context, args: []const []const u8) u8 {
             }
         } else state.sleepMs(@intCast(@min(wait_ms, 50)));
         if (interrupted(ctx)) return 130;
-        run = load(arena, runs, run_name) orelse {
+        const next = load(arena, runs, run_name) orelse {
             ctx.errFmt("wsh: run: {s}: removed while waiting\n", .{run_name});
             return 1;
         };
+        // The run may expire and its name be reused while this waits: the
+        // replacement's status and end say nothing about the run waited for.
+        if (!sameRun(run.meta, next.meta)) {
+            ctx.errFmt("wsh: run: {s}: removed while waiting\n", .{run_name});
+            return 1;
+        }
+        run = next;
     }
 
     if (matcher) |*m| {
@@ -822,6 +829,13 @@ fn wait(ctx: Context, args: []const []const u8) u8 {
         return if (run.exitStatus() != 0) run.exitStatus() else 1;
     }
     return run.exitStatus();
+}
+
+/// True when two reads of a run's meta data describe the same run: a run
+/// keeps its start time and supervisor for life, and a new run under the
+/// same name gets new ones.
+fn sameRun(a: Meta, b: Meta) bool {
+    return a.started_ms == b.started_ms and std.meta.eql(a.supervisor, b.supervisor);
 }
 
 /// Ctrl-C in an interactive shell ends a blocking `run wait`.
