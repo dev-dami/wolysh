@@ -163,6 +163,11 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ### Fixed
 
+- Abbreviation expansion no longer treats `# <<EOF` as a here-document,
+  compares here-document delimiters in full (they were cut at 64 bytes) and
+  removes only syntactic quotes from them (`<<'a"b'` is `a"b`).
+- The highlighter ignores a `$(` in single quotes or after a backslash, so a
+  later stray `)` is flagged again.
 - The highlighter no longer paints a `case` pattern (`x)`, `(x)`, `a|b)`) as an
   unknown command, on one line or across lines; the word after `)` is a command
   again.

@@ -65,24 +65,50 @@ const max_docs = 8;
 const max_depth = 32;
 
 const HereDoc = struct {
-    word: [64]u8 = undefined,
-    len: usize = 0,
+    /// The delimiter word as written, a slice of the scanned text.
+    raw: []const u8 = "",
     dash: bool = false,
 };
 
 const Group = struct { subst: bool, command: bool };
 
-/// Writes `word` without its quotes and backslashes (the delimiter a
-/// here-document body is compared with) and returns the length.
-fn unquoteInto(dest: *[64]u8, word: []const u8) usize {
+/// True when `line` equals the here-document delimiter `raw` after quote
+/// removal, done as the parser does: a quote pair is dropped and keeps its
+/// contents (so `<<'a"b'` is `a"b`), and a backslash outside single quotes
+/// quotes the next character (inside double quotes only before `$`, a
+/// backtick, `"` or `\`). Comparing here avoids a fixed-size copy.
+fn delimMatches(raw: []const u8, line: []const u8) bool {
     var n: usize = 0;
-    for (word) |c| {
-        if (c == '\'' or c == '"' or c == '\\') continue;
-        if (n == dest.len) break;
-        dest[n] = c;
-        n += 1;
+    var quote: u8 = 0;
+    var i: usize = 0;
+    while (i < raw.len) {
+        const c = raw[i];
+        var emit: ?u8 = null;
+        if (c == '\\' and quote != '\'' and i + 1 < raw.len) {
+            const next = raw[i + 1];
+            if (next == '\n') {
+                i += 2;
+                continue;
+            }
+            if (quote != '"' or next == '$' or next == '`' or next == '"' or next == '\\') {
+                emit = next;
+                i += 2;
+            }
+        }
+        if (emit == null) {
+            if (quote != 0) {
+                if (c == quote) quote = 0 else emit = c;
+            } else if (c == '\'' or c == '"') {
+                quote = c;
+            } else emit = c;
+            i += 1;
+        }
+        if (emit) |e| {
+            if (n >= line.len or line[n] != e) return false;
+            n += 1;
+        }
     }
-    return n;
+    return n == line.len;
 }
 
 /// Index just past the here-document bodies that start at `i`, or
@@ -90,14 +116,13 @@ fn unquoteInto(dest: *[64]u8, word: []const u8) usize {
 fn skipBodies(text: []const u8, start: usize, docs: []const HereDoc) usize {
     var i = start;
     for (docs) |doc| {
-        const delim = doc.word[0..doc.len];
         while (true) {
             if (i >= text.len) return text.len;
             const eol = std.mem.indexOfScalarPos(u8, text, i, '\n') orelse return text.len;
             var line = text[i..eol];
             if (doc.dash) line = std.mem.trimStart(u8, line, "\t");
             i = eol + 1;
-            if (std.mem.eql(u8, line, delim)) break;
+            if (delimMatches(doc.raw, line)) break;
         }
     }
     return i;
@@ -154,6 +179,13 @@ pub fn find(sh: *const Shell, buf: []const u8, cursor: usize) ?Match {
             redir_target = true;
             continue;
         }
+        if (c == '#') {
+            // A `#` at the start of a word begins a comment that runs to the
+            // newline, which still ends the command. A `#` inside a word
+            // (`a#b`) or in quotes never gets here.
+            while (i < text.len and text[i] != '\n') i += 1;
+            continue;
+        }
         if (isOperator(c)) {
             i += 1;
             if (c == '(') {
@@ -207,8 +239,7 @@ pub fn find(sh: *const Shell, buf: []const u8, cursor: usize) ?Match {
             redir_target = false;
             if (heredoc_op) |dash| {
                 if (ndocs < max_docs) {
-                    const len = unquoteInto(&docs[ndocs].word, word);
-                    docs[ndocs].len = len;
+                    docs[ndocs].raw = word;
                     docs[ndocs].dash = dash;
                     ndocs += 1;
                 }
@@ -308,6 +339,32 @@ test "here-document bodies are not command position" {
     try std.testing.expect(findEnd(&sh, "cat <<< x\ngco") != null);
     // Same line: the command before the heredoc operator still counts.
     try std.testing.expect(findEnd(&sh, "cat <<EOF; gco") != null);
+}
+
+test "a comment does not open a here-document" {
+    var sh = try testShell();
+    defer sh.deinit();
+    try std.testing.expect(findEnd(&sh, "# cat <<EOF\ngco") != null);
+    try std.testing.expect(findEnd(&sh, "echo x # <<EOF\ngco") != null);
+    // A `#` inside a word is not a comment.
+    try std.testing.expect(findEnd(&sh, "cat a#b <<EOF\ngco") == null);
+    try std.testing.expect(findEnd(&sh, "# note") == null);
+}
+
+test "long and quoted here-document delimiters compare in full" {
+    var sh = try testShell();
+    defer sh.deinit();
+    const long = "A" ** 70;
+    const long2 = "A" ** 64 ++ "B" ** 6;
+    // A line equal only to the first 64 bytes does not close the body.
+    try std.testing.expect(findEnd(&sh, "cat <<" ++ long ++ "\n" ++ "A" ** 64 ++ "\ngco") == null);
+    try std.testing.expect(findEnd(&sh, "cat <<" ++ long2 ++ "\n" ++ long ++ "\ngco") == null);
+    try std.testing.expect(findEnd(&sh, "cat <<" ++ long ++ "\n" ++ long ++ "\ngco") != null);
+    // Only syntactic quotes are removed: `<<'a"b'` is `a"b`.
+    try std.testing.expect(findEnd(&sh, "cat <<'a\"b'\na\"b\ngco") != null);
+    try std.testing.expect(findEnd(&sh, "cat <<'a\"b'\nab\ngco") == null);
+    try std.testing.expect(findEnd(&sh, "cat <<\"a'b\"\na'b\ngco") != null);
+    try std.testing.expect(findEnd(&sh, "cat <<a\\ b\na b\ngco") != null);
 }
 
 test "a parenthesis closing a substitution restores command position" {
