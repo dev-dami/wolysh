@@ -1141,6 +1141,9 @@ fn builtinExec(ctx: Ctx) u8 {
     proc.resetSignals();
     proc.ignoreTrappedChld();
     const err = linux.errno(linux.execve(path.ptr, argv, envp));
+    // The script runner below, or this shell if it carries on, must read
+    // its children's statuses.
+    proc.unignoreTrappedChld();
 
     if (err == .NOEXEC) {
         const shell = ctx.sh.shellExecutable();

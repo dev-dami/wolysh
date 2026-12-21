@@ -292,6 +292,37 @@ class TrapTests(BashComparison):
         self.assert_like_bash("trap '' CHLD; grep SigIgn /proc/self/status")
         self.assert_like_bash("trap '' CHLD; trap - CHLD; grep SigIgn /proc/self/status")
 
+    def test_an_ignored_chld_survives_a_failed_execve(self):
+        # A program that cannot run leaves the shell reading statuses, and a
+        # script without `#!` runs in a copy of the shell that reads them too.
+        with tempfile.TemporaryDirectory() as workdir:
+            script = pathlib.Path(workdir) / "noshebang"
+            script.write_text("(exit 4); echo s=$?; sh -c 'exit 5'; echo e=$?; sleep .05 & wait $!; echo w=$?\n")
+            script.chmod(0o755)
+            plain = pathlib.Path(workdir) / "plain"
+            plain.write_text("data\n")
+            plain.chmod(0o644)
+            self.assert_like_bash(f"trap '' CHLD; {workdir}/missing; echo $?; {plain}; echo $?; (exit 4); echo s=$?")
+            self.assert_like_bash(f"trap '' CHLD; {script}; echo rc=$?")
+            self.assert_like_bash(f"trap '' CHLD; ({plain}); echo $?; sh -c 'exit 3'; echo $?")
+
+    def test_an_inherited_ignored_chld_still_lets_the_shell_wait(self):
+        # Bash reads its children's statuses whatever SIGCHLD disposition it
+        # inherited, and passes the SIG_IGN on to the programs it starts.
+        inner = "grep SigIgn /proc/self/status; (exit 4); echo s=$?; sh -c 'exit 5'; echo e=$?"
+        ours = subprocess.run([BASH, "-c", f"trap '' CHLD; exec \"$0\" --no-config -c \"$1\"", str(SHELL), inner],
+                              capture_output=True, timeout=10, check=False)
+        theirs = subprocess.run([BASH, "-c", f"trap '' CHLD; exec \"$0\" -c \"$1\"", BASH, inner],
+                                capture_output=True, timeout=10, check=False)
+        self.assertEqual(ours.stdout, theirs.stdout)
+
+    def test_an_interactive_shell_survives_a_failed_exec_with_chld_ignored(self):
+        # Bash itself loses the status here; wsh keeps reading statuses.
+        done = subprocess.run([str(SHELL), "--no-config", "-i", "-c",
+                               "trap '' CHLD; exec ./wsh-no-such-program; (exit 4); echo s=$?"],
+                              stdin=subprocess.DEVNULL, capture_output=True, timeout=10, check=False)
+        self.assertIn(b"s=4\n", done.stdout)
+
     def test_exit_trap_runs_once_at_the_end(self):
         self.assert_like_bash("trap 'echo bye $?' EXIT; echo body")
         self.assert_like_bash("trap 'echo bye $?' EXIT; false")

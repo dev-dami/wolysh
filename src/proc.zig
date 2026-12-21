@@ -117,6 +117,14 @@ pub fn recordEntryDispositions() void {
         const handler = current.handler.handler orelse continue;
         if (@intFromPtr(handler) == @intFromPtr(linux.SIG.IGN.?)) entry_ignored |= @as(u64, 1) << @intCast(sig - 1);
     }
+    // With SIGCHLD ignored the kernel reaps every child at once and the
+    // shell reads no status (`(exit 4)` would give 0). Bash installs its
+    // own SIGCHLD handling whatever it inherited and starts programs with
+    // the inherited SIG_IGN, as after `trap '' CHLD` (`installHandler`).
+    if (ignoredOnEntry(@intFromEnum(linux.SIG.CHLD))) {
+        setHandler(.CHLD, linux.SIG.DFL);
+        trap_ignored |= signalBit(.CHLD);
+    }
 }
 
 pub fn ignoredOnEntry(sig: u32) bool {
@@ -583,9 +591,18 @@ pub fn ignoreTrappedChld() void {
     if (trap_ignored & signalBit(.CHLD) != 0) setHandler(.CHLD, linux.SIG.IGN);
 }
 
+/// Undoes `ignoreTrappedChld` after a failed `execve`, before this process
+/// runs shell code again: an interactive shell that survives a failed
+/// `exec`, or the copy of wsh that runs a script without `#!`, which Bash
+/// also runs with its own SIGCHLD handling and no `trap '' CHLD`.
+pub fn unignoreTrappedChld() void {
+    if (trap_ignored & signalBit(.CHLD) != 0) setHandler(.CHLD, linux.SIG.DFL);
+}
+
 fn tryExec(e: *const Exec) u8 {
     ignoreTrappedChld();
     const err = linux.errno(linux.execve(e.path, e.argv, e.envp));
+    unignoreTrappedChld();
     if (err == .NOEXEC) {
         if (e.shell_path) |sh| {
             if (e.shell_argv) |argv| _ = linux.execve(sh, argv, e.envp);

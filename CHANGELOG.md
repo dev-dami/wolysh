@@ -201,7 +201,10 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 - `trap '' CHLD` no longer hangs the next foreground command. The shell
   keeps SIGCHLD at its default, so it still reads every child's status, and
-  starts programs with it ignored, as Bash does.
+  starts programs with it ignored, as Bash does. The same holds when wsh
+  inherits SIGCHLD ignored, in a script without `#!` run after
+  `trap '' CHLD`, and in an interactive shell after a failed `exec`, which
+  used to lose every later status.
 - A run's supervisor that could not get its own process group kills only
   the program it started, never the shell's group, and signals it through a
   pidfd, so a pid reused after the program was reaped is never killed.
