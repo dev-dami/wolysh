@@ -934,7 +934,7 @@ def main():
     b.clear()
     g4 = gate("g4")
     b.send(f"cat {g4} &\r")
-    b.read_until(prompt_mark)
+    b.read_until(rb"\[1\] \d+", regex=True)
     pid = int(re.search(rb"\[1\] (\d+)", b.buf).group(1))
     release(g4)
     ended = wait_zombie(pid)
