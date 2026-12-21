@@ -237,6 +237,17 @@ class RedirectCompatibilityTests(unittest.TestCase):
             "cat <&-; echo rc=$?\n"
         )
 
+    def test_read_from_a_closed_descriptor_reports_a_read_error(self):
+        # `read` asks whether its input is a terminal; that must not trip over
+        # EBADF. Bash prints the strerror text and returns 1.
+        self.same_as_bash(
+            "read x <&-; echo rc=$?\n"
+            "read -s x <&-; echo rc=$?\n"
+            "read -n1 x <&-; echo rc=$?\n"
+            "read x < /; echo rc=$?\n"
+            "[ -t 0 ] <&-; echo t=$?\n"
+        )
+
     def test_later_named_descriptor_reuses_one_the_command_closed(self):
         # `{w}` gets the lowest number free as the command sees it, so the
         # descriptor `{v}>&-` just closed; the shell's own `v` is back after.

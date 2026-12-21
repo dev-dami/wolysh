@@ -82,8 +82,11 @@ pub fn readByte(fd: fd_t) ?u8 {
     return b[0];
 }
 
+/// True when `fd` is a terminal. Any error (a closed descriptor included)
+/// means no: `posix.tcgetattr` treats EBADF as unreachable, so the ioctl is
+/// made directly.
 pub fn isTty(fd: fd_t) bool {
-    return posix.tcgetattr(fd) != error.NotATerminal;
+    return tcgetattr(fd) != null;
 }
 
 /// `access(2)` permission check against the real uid/gid. Modes follow the
@@ -131,21 +134,44 @@ pub fn setpgid(pid: i32, pgid: i32) void {
 }
 
 pub fn tcsetpgrp(fd: fd_t, pgid: i32) void {
-    posix.tcsetpgrp(fd, pgid) catch {};
+    // Raw ioctl: the posix wrapper treats EBADF as unreachable.
+    _ = linux.tcsetpgrp(fd, &pgid);
 }
 
+/// The terminal modes of `fd`, or null on any error. Raw ioctl rather than
+/// `posix.tcgetattr`, which hits `unreachable` on EBADF (`read x <&-`).
 pub fn tcgetattr(fd: fd_t) ?posix.termios {
-    return posix.tcgetattr(fd) catch null;
+    var term: posix.termios = undefined;
+    while (true) {
+        switch (linux.errno(linux.tcgetattr(fd, &term))) {
+            .SUCCESS => return term,
+            .INTR => continue,
+            else => return null,
+        }
+    }
 }
 
 /// Sets the modes once pending output is written (TCSADRAIN), as Bash's
 /// `set_tty_state` does.
 pub fn tcsetattr(fd: fd_t, modes: posix.termios) void {
-    posix.tcsetattr(fd, .DRAIN, modes) catch {};
+    _ = tcsetattrNow(fd, .DRAIN, modes);
+}
+
+/// Sets the modes with `action`; false on any error, never a panic.
+pub fn tcsetattrNow(fd: fd_t, action: posix.TCSA, modes: posix.termios) bool {
+    while (true) {
+        switch (linux.errno(linux.tcsetattr(fd, action, &modes))) {
+            .SUCCESS => return true,
+            .INTR => continue,
+            else => return false,
+        }
+    }
 }
 
 pub fn tcgetpgrp(fd: fd_t) ?i32 {
-    return posix.tcgetpgrp(fd) catch null;
+    var pgrp: i32 = undefined;
+    if (linux.errno(linux.tcgetpgrp(fd, &pgrp)) != .SUCCESS) return null;
+    return pgrp;
 }
 
 pub fn setsid() ?i32 {

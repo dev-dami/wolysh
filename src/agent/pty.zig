@@ -3,6 +3,7 @@
 const std = @import("std");
 const linux = std.os.linux;
 const posix = std.posix;
+const sys = @import("../sys.zig");
 
 pub const Pair = struct { master: i32, slave: i32 };
 
@@ -53,9 +54,9 @@ pub fn releaseControlling(fd: i32) void {
 /// Stops the terminal turning `\n` into `\r\n`, so captured output keeps
 /// plain line endings.
 pub fn plainNewlines(fd: i32) void {
-    var attrs = posix.tcgetattr(fd) catch return;
+    var attrs = sys.tcgetattr(fd) orelse return;
     attrs.oflag.ONLCR = false;
-    posix.tcsetattr(fd, .NOW, attrs) catch {};
+    _ = sys.tcsetattrNow(fd, .NOW, attrs);
 }
 
 test "a pseudo-terminal pair carries bytes" {

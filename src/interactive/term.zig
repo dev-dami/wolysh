@@ -3,6 +3,7 @@
 const std = @import("std");
 const linux = std.os.linux;
 const posix = std.posix;
+const sys = @import("../sys.zig");
 const proc = @import("../proc.zig");
 
 /// Bracketed paste: the terminal wraps pasted text in `ESC[200~ ... ESC[201~`.
@@ -150,7 +151,7 @@ pub const RawMode = struct {
     /// Switches the terminal into raw mode. Returns null when `fd` is not a
     /// terminal, so callers can fall back to a plain line reader.
     pub fn enable(fd: i32) ?RawMode {
-        const saved = posix.tcgetattr(fd) catch return null;
+        const saved = sys.tcgetattr(fd) orelse return null;
 
         var raw = saved;
         // Input: no line editing, no echo, no signal generation, no flow control.
@@ -167,13 +168,13 @@ pub const RawMode = struct {
         raw.cc[@intFromEnum(posix.V.MIN)] = 1;
         raw.cc[@intFromEnum(posix.V.TIME)] = 0;
 
-        posix.tcsetattr(fd, .NOW, raw) catch return null;
+        if (!sys.tcsetattrNow(fd, .NOW, raw)) return null;
         return .{ .fd = fd, .saved = saved, .active = true };
     }
 
     pub fn disable(self: *RawMode) void {
         if (!self.active) return;
-        posix.tcsetattr(self.fd, .NOW, self.saved) catch {};
+        _ = sys.tcsetattrNow(self.fd, .NOW, self.saved);
         self.active = false;
     }
 };
