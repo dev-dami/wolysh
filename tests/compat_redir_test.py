@@ -132,6 +132,29 @@ class RedirectCompatibilityTests(unittest.TestCase):
     def test_dev_fd_of_a_descriptor_closed_by_the_command_fails(self):
         self.same_as_bash("exec 3>f\n/bin/echo hi 3>&- 1>/dev/fd/3\necho rc=$?\ncat f\n")
 
+    def test_dev_stdout_on_the_shells_own_file_truncates_as_bash_does(self):
+        # Bash opens /dev/stdout by path with O_TRUNC, so it truncates a regular
+        # file the shell's stdout points at, in a stage, a function or a group.
+        # wsh must do exactly the same, no more and no less.
+        for body in (
+            "echo a; echo b | cat >/dev/stdout; echo c",
+            "echo a; echo b | cat >/dev/fd/1; echo c",
+            "f(){ echo b >/dev/stdout; }; echo a; f; echo c",
+            "echo a; echo b >/dev/stdout; echo c",
+            "echo a; exec >/dev/stdout; echo b",
+        ):
+            with self.subTest(body=body):
+                self.same_as_bash("{ " + body + "\n} > o\ncat o | od -c\n")
+
+    def test_dev_stdout_append_and_noclobber_keep_the_shells_own_file(self):
+        for body in (
+            "echo a; echo b | cat >>/dev/stdout; echo c",
+            "set -C; echo a; echo b | cat >/dev/stdout; echo c",
+            "echo a; echo b | cat 2>/dev/null >/dev/stdout >/dev/null; echo c",
+        ):
+            with self.subTest(body=body):
+                self.same_as_bash("{ " + body + "\n} > o\ncat o | od -c\n")
+
     def test_noclobber_error_names_the_path_as_written(self):
         self.same_as_bash("echo old >f\n{ set -C; echo a >/dev/stdout; echo rc=$?; } >f\ncat f\n")
 
