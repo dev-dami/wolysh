@@ -307,6 +307,22 @@ class RedirectCompatibilityTests(unittest.TestCase):
             "echo out | { echo piped >&$v; } {v}>/dev/stdout | cat\n"
         )
 
+    def test_copy_of_a_named_descriptor_in_a_forked_stage_follows_the_stage(self):
+        # `3<&$v` and `/dev/fd/$v` name `v`'s descriptor as the child wires
+        # it, so they read the pipe rather than the shell's input.
+        self.same_as_bash(
+            "echo hi | { cat <&3; echo rc=$?; } {v}<&0 3<&$v\n"
+            "echo hi | { /bin/cat <&3; } {v}</dev/stdin 3<&$v\n"
+            "f() { cat <&3; echo rc=$?; }\n"
+            "echo hi | f {v}<&0 3<&$v\n"
+            "echo hi | ( cat <&3; echo rc=$? ) {v}<&0 3<&$v\n"
+            "echo hi | { cat </dev/fd/$v; } {v}<&0\n"
+            "echo hi | { cat <&3; echo rc=$?; } {v}<&0 3<&$v {v}<&-\n"
+            "echo hi | cat <&3 {v}<&0 3<&$v 2>/dev/null; echo rc=$?\n"
+            "echo hi | /bin/cat <&3 {v}<&0 3<&$v 2>/dev/null; echo rc=$?\n"
+            "{ cat <&3; echo rc=$?; } {v}<&0 3<&$v <<<here\n"
+        )
+
     def test_named_descriptor_stays_for_builtins_and_exec(self):
         self.same_as_bash(
             ": {v}>f; echo $v; ls /proc/$$/fd | grep -c '^1[0-9]$'\n"

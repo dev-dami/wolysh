@@ -247,6 +247,11 @@ pub fn apply(
                     // over `v`'s descriptor.
                     if (reopen.dup >= 0) try actions.append(arena, .{ .target = slot.fd, .source = reopen.dup });
                     if (reopen.fd >= 0) try actions.append(arena, .{ .target = slot.fd, .source = slot.fd, .reopen = reopen.fd, .reopen_flags = reopen.flags, .reopen_path = reopen.path });
+                    // Then `v`'s descriptor is one the child wires, so a later
+                    // copy of it (`{v}<&0 3<&$v`) or `/dev/fd/$v` names the
+                    // child's stream, not the parent's, as in Bash. Only a
+                    // forked stage runs these actions; `enter` never sees it.
+                    if (forked and (reopen.dup >= 0 or reopen.fd >= 0) and map.get(slot.fd) == null) try map.set(arena, slot.fd, slot.fd);
                     if (source.moved) |moved| try closeLogical(arena, moved, &map, &actions);
                 },
             }

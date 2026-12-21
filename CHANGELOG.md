@@ -166,6 +166,9 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 - The highlighter no longer paints a `case` pattern (`x)`, `(x)`, `a|b)`) as an
   unknown command, on one line or across lines; the word after `)` is a command
   again.
+- In a pipeline stage, a copy of a `{v}` descriptor made by the same command
+  (`echo hi | { cat <&3; } {v}<&0 3<&$v`) and `/dev/fd/$v` now read the
+  stage's pipe, as in Bash, instead of the shell's own input.
 - `wsh run wait --timeout` could return up to 1 ms before the full duration had
   passed, because the deadline came from a millisecond reading that rounds
   down. The deadline now rounds up.
