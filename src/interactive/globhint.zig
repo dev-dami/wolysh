@@ -497,6 +497,27 @@ fn skipAll(_: [:0]const u8) bool {
     return true;
 }
 
+test "the matcher budget stops the preview walk" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var dir_buf: [128]u8 = undefined;
+    const dir = try fixture(&dir_buf, 3, "m");
+    defer cleanup(dir, 3, "m");
+
+    const pattern = try std.fmt.allocPrint(arena, "{s}/m*.txt", .{dir});
+    // With no matching steps left nothing matches, and the count is a lower
+    // bound rather than a "no match" the preview would state as fact.
+    var budget: glob.Budget = .{ .max_entries = max_entries, .max_dirs = max_dirs, .max_steps = 1 };
+    try testing.expectEqual(@as(usize, 0), countBounded(arena, pattern, &budget, .{}));
+    try testing.expect(budget.truncated);
+    try testing.expect(budget.steps > 1);
+    // The default budget is far above what a plain pattern needs.
+    var fresh = newBudget();
+    try testing.expectEqual(@as(usize, 3), countBounded(arena, pattern, &fresh, .{}));
+    try testing.expect(!fresh.truncated);
+}
+
 test "a directory the skip hook refuses is not listed" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();

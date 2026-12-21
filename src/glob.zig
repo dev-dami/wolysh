@@ -21,19 +21,32 @@ const max_segments = 64;
 pub const MatchOptions = struct {
     nocase: bool = false,
     extglob: bool = true,
+    /// Non-null charges every matching step to a `Budget`, which stops a
+    /// pattern that nests badly from freezing the caller between two entries.
+    /// The line editor's preview passes its budget; command execution passes
+    /// nothing and gets the exact answer.
+    work: ?*Budget = null,
 };
 
+/// How many matching steps a `Budget` allows unless it says otherwise.
+pub const default_max_steps = 1 << 20;
+
 /// A traversal bound for callers that must stay cheap (the line editor's
-/// preview): entries read, directories opened, and directories to skip.
-/// Counters are filled in as the walk runs, so tests can read them.
+/// preview): entries read, directories opened, matching steps spent, and
+/// directories to skip. Counters are filled in as the walk runs, so tests can
+/// read them.
 pub const Budget = struct {
     max_entries: usize,
     max_dirs: usize,
     /// Called with each directory before it is listed; true skips it (a
     /// network file system, where a listing can block).
     skip_dir: ?*const fn (dir: [:0]const u8) bool = null,
+    /// One step is charged for each pattern position examined, so a pattern
+    /// whose work would grow without bound stops instead of spinning.
+    max_steps: usize = default_max_steps,
     entries: usize = 0,
     dirs: usize = 0,
+    steps: usize = 0,
     /// The walk stopped early or skipped a directory, so the matches found
     /// are a lower bound.
     truncated: bool = false,
@@ -52,7 +65,7 @@ pub const Options = struct {
     budget: ?*Budget = null,
 
     fn matching(self: Options) MatchOptions {
-        return .{ .nocase = self.nocase, .extglob = self.extglob };
+        return .{ .nocase = self.nocase, .extglob = self.extglob, .work = self.budget };
     }
 };
 
@@ -251,60 +264,95 @@ fn matchGroup(kind: u8, body: []const u8, pat: []const u8, after: usize, name: [
 fn matchFrom(pat: []const u8, pi_in: usize, name: []const u8, ni_in: usize, opts: MatchOptions) bool {
     var pi = pi_in;
     var ni = ni_in;
-    while (pi < pat.len) {
-        const c = pat[pi];
-        if (opts.extglob and isExtOpener(c) and pi + 1 < pat.len and pat[pi + 1] == '(') {
-            if (groupEnd(pat, pi + 1)) |close| {
-                return matchGroup(c, pat[pi + 2 .. close], pat, close + 1, name, ni, opts);
+    // The most recent `*`, as the pattern position just after it, and how much
+    // of the name it has taken. A mismatch gives that star one more character
+    // of the name instead of retrying every suffix of every star, which is
+    // exponential for `*a` repeated thirty times.
+    var star: ?usize = null;
+    var star_ni: usize = 0;
+    while (true) {
+        if (opts.work) |w| {
+            w.steps += 1;
+            if (w.steps > w.max_steps) {
+                w.truncated = true;
+                return false;
             }
         }
-        switch (c) {
-            '*' => {
-                var p = pi + 1;
-                while (p < pat.len and pat[p] == '*' and
-                    !(opts.extglob and p + 1 < pat.len and pat[p + 1] == '(')) p += 1;
-                if (p == pat.len) return true;
-                var k = ni;
-                while (k <= name.len) : (k += 1) {
-                    if (matchFrom(pat, p, name, k, opts)) return true;
-                }
-                return false;
-            },
-            '?' => {
-                if (ni >= name.len) return false;
-                pi += 1;
-                ni += 1;
-            },
-            '[' => {
-                if (matchBracket(pat, pi, if (ni < name.len) name[ni] else 0, opts.nocase)) |r| {
-                    if (ni >= name.len or !r.matched) return false;
-                    pi = r.next;
-                    ni += 1;
-                } else {
-                    if (ni >= name.len or name[ni] != '[') return false;
+        // One attempt: both sides advance, or the step fails and we backtrack.
+        const advanced = step: {
+            if (pi >= pat.len) {
+                if (ni == name.len) return true;
+                break :step false;
+            }
+            const c = pat[pi];
+            var close: ?usize = null;
+            if (opts.extglob and isExtOpener(c) and pi + 1 < pat.len and pat[pi + 1] == '(') {
+                close = groupEnd(pat, pi + 1);
+            }
+            if (close) |end| {
+                if (matchGroup(c, pat[pi + 2 .. end], pat, end + 1, name, ni, opts)) return true;
+                break :step false;
+            }
+            switch (c) {
+                '*' => {
+                    var p = pi + 1;
+                    while (p < pat.len and pat[p] == '*' and
+                        !(opts.extglob and p + 1 < pat.len and pat[p + 1] == '(')) p += 1;
+                    if (p == pat.len) return true;
+                    star = p;
+                    star_ni = ni;
+                    pi = p;
+                    continue;
+                },
+                '?' => {
+                    if (ni >= name.len) break :step false;
                     pi += 1;
                     ni += 1;
-                }
-            },
-            '\\' => {
-                if (pi + 1 < pat.len) {
-                    if (ni >= name.len or !charEq(name[ni], pat[pi + 1], opts.nocase)) return false;
-                    pi += 2;
-                    ni += 1;
-                } else {
-                    if (ni >= name.len or name[ni] != '\\') return false;
+                },
+                '[' => {
+                    if (matchBracket(pat, pi, if (ni < name.len) name[ni] else 0, opts.nocase)) |r| {
+                        if (ni >= name.len or !r.matched) break :step false;
+                        pi = r.next;
+                        ni += 1;
+                    } else if (ni >= name.len or name[ni] != '[') {
+                        break :step false;
+                    } else {
+                        pi += 1;
+                        ni += 1;
+                    }
+                },
+                '\\' => {
+                    if (pi + 1 < pat.len) {
+                        if (ni >= name.len or !charEq(name[ni], pat[pi + 1], opts.nocase)) break :step false;
+                        pi += 2;
+                        ni += 1;
+                    } else if (ni >= name.len or name[ni] != '\\') {
+                        break :step false;
+                    } else {
+                        pi += 1;
+                        ni += 1;
+                    }
+                },
+                else => {
+                    if (ni >= name.len or !charEq(name[ni], c, opts.nocase)) break :step false;
                     pi += 1;
                     ni += 1;
-                }
-            },
-            else => {
-                if (ni >= name.len or !charEq(name[ni], c, opts.nocase)) return false;
-                pi += 1;
-                ni += 1;
-            },
+                },
+            }
+            break :step true;
+        };
+        if (advanced) continue;
+        // Backtrack: the last star takes one more character of the name.
+        if (star) |after| {
+            if (star_ni < name.len) {
+                star_ni += 1;
+                pi = after;
+                ni = star_ni;
+                continue;
+            }
         }
+        return false;
     }
-    return ni == name.len;
 }
 
 /// Escape-aware match of a whole string against a pattern, with extended
@@ -441,7 +489,8 @@ fn walk(ctx: *Ctx, base: []const u8, segs: []const []const u8, si: usize) WalkEr
         var dir = fs.openDir(dir_z) orelse return;
         defer dir.close();
         while (dir.next()) |entry| {
-            if (ctx.full()) return;
+            // Out of entries or out of matching steps: stop reading.
+            if (ctx.full() or b.truncated) return;
             if (b.entries >= b.max_entries) {
                 b.truncated = true;
                 return;
@@ -630,6 +679,100 @@ test "extended patterns" {
     try std.testing.expect(!matchSegmentWith("@(a|b)", "a", .{ .extglob = false }));
     try std.testing.expect(matchSegmentWith("@(a|b)", "@(a|b)", .{ .extglob = false }));
     try std.testing.expect(!matchSegment("@\\(a\\)", "a"));
+}
+
+test "star backtracking agrees with trying every split" {
+    // The plain recursive matcher this replaces: after each `*` it retries
+    // every suffix of the name.
+    const naive = struct {
+        fn match(p: []const u8, n: []const u8) bool {
+            if (p.len == 0) return n.len == 0;
+            if (p[0] == '*') {
+                var k: usize = 0;
+                while (k <= n.len) : (k += 1) {
+                    if (match(p[1..], n[k..])) return true;
+                }
+                return false;
+            }
+            if (n.len == 0) return false;
+            if (p[0] == '?' or p[0] == n[0]) return match(p[1..], n[1..]);
+            return false;
+        }
+    }.match;
+
+    var pat_buf: [4]u8 = undefined;
+    var name_buf: [4]u8 = undefined;
+    const pat_alpha = "*ab?";
+    const name_alpha = "ab";
+    var pats: usize = pat_alpha.len;
+    var plen: usize = 1;
+    while (plen <= 4) : (plen += 1) {
+        var p: usize = 0;
+        while (p < pats) : (p += 1) {
+            var pv = p;
+            for (pat_buf[0..plen]) |*b| {
+                b.* = pat_alpha[pv % pat_alpha.len];
+                pv /= pat_alpha.len;
+            }
+            const pat = pat_buf[0..plen];
+            var names: usize = 1;
+            var nlen: usize = 0;
+            while (nlen <= 4) : (nlen += 1) {
+                var n: usize = 0;
+                while (n < names) : (n += 1) {
+                    var nv = n;
+                    for (name_buf[0..nlen]) |*b| {
+                        b.* = name_alpha[nv % name_alpha.len];
+                        nv /= name_alpha.len;
+                    }
+                    const name = name_buf[0..nlen];
+                    try std.testing.expectEqual(naive(pat, name), matchSegment(pat, name));
+                }
+                names *= name_alpha.len;
+            }
+        }
+        pats *= pat_alpha.len;
+    }
+}
+
+test "many stars match in bounded work" {
+    // `*a` thirty times then `b`: the old star branch retried every suffix of
+    // every star, 2^30 calls for the name below, which froze the preview.
+    var pat_buf: [64]u8 = undefined;
+    var name_buf: [64]u8 = undefined;
+    var plen: usize = 0;
+    var i: usize = 0;
+    while (i < 30) : (i += 1) {
+        pat_buf[plen] = '*';
+        pat_buf[plen + 1] = 'a';
+        plen += 2;
+    }
+    pat_buf[plen] = 'b';
+    plen += 1;
+    const pat = pat_buf[0..plen];
+    var nlen: usize = 0;
+    while (nlen < 30) : (nlen += 1) name_buf[nlen] = 'a';
+    const aaa = name_buf[0..30];
+
+    var budget: Budget = .{ .max_entries = 1, .max_dirs = 1 };
+    try std.testing.expect(!matchSegmentWith(pat, aaa, .{ .work = &budget }));
+    try std.testing.expect(!budget.truncated);
+    // Linear in pattern times name, not exponential.
+    try std.testing.expect(budget.steps < 10_000);
+
+    // The name with the `b` matches, and stays as cheap.
+    name_buf[30] = 'b';
+    budget = .{ .max_entries = 1, .max_dirs = 1 };
+    try std.testing.expect(matchSegmentWith(pat, name_buf[0..31], .{ .work = &budget }));
+    try std.testing.expect(!budget.truncated);
+    try std.testing.expect(budget.steps < 10_000);
+
+    // A pattern that still nests badly stops at the budget instead of
+    // spinning, and says the answer is a lower bound.
+    budget = .{ .max_entries = 1, .max_dirs = 1, .max_steps = 50 };
+    try std.testing.expect(!matchSegmentWith(pat, aaa, .{ .work = &budget }));
+    try std.testing.expect(budget.truncated);
+    try std.testing.expect(budget.steps > 50);
 }
 
 test "metacharacter detection" {
