@@ -236,8 +236,9 @@ user:
 
 `meta.json` is replaced atomically. While a run is active, its supervisor
 holds an exclusive `flock` on the run directory. If the supervisor dies, the
-run shows as `lost`, and the daemon writes `"state":"lost"` on its next pass.
-Finished runs are deleted after `WSH_RUN_TTL` seconds (default 24 hours).
+run shows as `lost`, and the next `run` command or daemon pass writes
+`"state":"lost"` and the time it noticed as `ended_ms`. Finished runs are
+deleted `WSH_RUN_TTL` seconds (default 24 hours) after their `ended_ms`.
 Idle sessions end after `WSH_SESSION_TTL` seconds (default 12 hours). The
 daemon stops after `WSH_DAEMON_IDLE` seconds (default 10 minutes) with no
 session, no active run and no client. The client protocol is one request per

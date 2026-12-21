@@ -304,7 +304,7 @@ fn anyRunning(self: *Daemon) bool {
 fn housekeeping(self: *Daemon) void {
     var arena_state = std.heap.ArenaAllocator.init(self.gpa);
     defer arena_state.deinit();
-    _ = runs.sweep(arena_state.allocator(), self.runs_dir, self.run_ttl_ms, true);
+    _ = runs.sweep(arena_state.allocator(), self.runs_dir, self.run_ttl_ms);
     const now = state.nowMs();
     for (self.sessions.items) |*session| {
         if (session.meta_dirty and !session.dying) writeSessionMeta(self, arena_state.allocator(), session);

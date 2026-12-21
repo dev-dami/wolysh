@@ -405,7 +405,12 @@ class RunTests(AgentTestCase):
         self.assertEqual(lost.returncode, 125)
         self.assertIn(b"lost", lost.stderr)
         os.killpg(meta["pgid"], signal.SIGKILL)
-        # A starting daemon rescans the runs and records the loss on disk.
+        # A `run` command's sweep records the loss and when it was noticed,
+        # so the run is kept for the full interval from then.
+        self.ok("run", "status")
+        self.assertEqual(self.meta("orphan")["state"], "lost")
+        self.assertIsNotNone(self.meta("orphan")["ended_ms"])
+        # A starting daemon rescans the runs too.
         self.ok("session", "new", "s")
         self.assertTrue(wait_until(lambda: self.meta("orphan")["state"] == "lost"))
         self.assertIsNotNone(self.meta("orphan")["ended_ms"])

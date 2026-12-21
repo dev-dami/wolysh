@@ -194,6 +194,10 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 - A running `wsh run wait NAME` stops with "removed while waiting" when its
   run is replaced by a new run of the same name, instead of reporting the
   new run's status.
+- A finished run whose final record never landed (its supervisor died, or the
+  write failed) is no longer deleted as soon as a `run` command sweeps it when
+  it was quiet: the sweep records the time it noticed the end and keeps the
+  run for the full `WSH_RUN_TTL` from then.
 - `wsh config get` and `wsh config list` report a setting stored as a
   universal variable (`universal workspace_exec=true`) with its value and
   `universal` as the source, instead of the default.
