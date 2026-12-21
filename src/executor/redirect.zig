@@ -156,7 +156,7 @@ pub fn apply(
             continue;
         }
 
-        const source = try openTarget(sh, arena, redirect, floor);
+        const source = try openTarget(sh, arena, redirect, floor, &map);
         try opened.append(arena, source);
         try bind(arena, &map, &actions, target_fd, source);
     }
@@ -188,7 +188,7 @@ fn duplicate(
     const text = try expand_mod.expandLiteral(sh, arena, redirect.target);
     const spec = parseDupTarget(text) orelse {
         if (redirect.kind != .out_dup or target_fd != 1) return reportAmbiguous(sh, text);
-        const source = try openPath(sh, arena, .out, text, floor);
+        const source = try openPath(sh, arena, .out, text, floor, map);
         try opened.append(arena, source);
         try bind(arena, map, actions, 1, source);
         try map.set(arena, 2, source);
@@ -333,7 +333,7 @@ pub fn errnoText(err: linux.E) []const u8 {
 
 /// Opens the file, here-document or here-string a redirection names, as a
 /// close-on-exec descriptor at or above `floor`.
-fn openTarget(sh: *Shell, arena: std.mem.Allocator, redirect: ast.Redirect, floor: i32) Error!i32 {
+fn openTarget(sh: *Shell, arena: std.mem.Allocator, redirect: ast.Redirect, floor: i32, map: ?*const Map) Error!i32 {
     switch (redirect.kind) {
         .here_doc, .here_string => {
             const body = if (redirect.kind == .here_doc)
@@ -348,13 +348,40 @@ fn openTarget(sh: *Shell, arena: std.mem.Allocator, redirect: ast.Redirect, floo
         },
         else => {
             const path = try expand_mod.expandLiteral(sh, arena, redirect.target);
-            return openPath(sh, arena, redirect.kind, path, floor);
+            return openPath(sh, arena, redirect.kind, path, floor, map);
         },
     }
 }
 
-fn openPath(sh: *Shell, arena: std.mem.Allocator, kind: ast.RedirectKind, path: []const u8, floor: i32) Error!i32 {
-    const z = try arena.dupeZ(u8, path);
+/// `/dev/stdin`, `/dev/stdout`, `/dev/stderr` and `/dev/fd/N` name the shell's
+/// own descriptors as a redirection sees them, as in Bash. A function or group
+/// redirection only repoints the shell's logical 0-2 (`default_in` and
+/// friends), so the literal path would reach the process's real descriptor
+/// instead. Reopen through `/proc/self/fd` on the descriptor the logical one
+/// stands for, which keeps open-by-path semantics (pipes, truncation).
+fn specialFdPath(sh: *const Shell, arena: std.mem.Allocator, map: ?*const Map, path: []const u8) Error!?[:0]const u8 {
+    const logical: i32 = if (std.mem.eql(u8, path, "/dev/stdin"))
+        0
+    else if (std.mem.eql(u8, path, "/dev/stdout"))
+        1
+    else if (std.mem.eql(u8, path, "/dev/stderr"))
+        2
+    else if (std.mem.startsWith(u8, path, "/dev/fd/"))
+        parseFd(path["/dev/fd/".len..]) orelse return null
+    else
+        return null;
+    const actual = if (map) |m| (m.resolve(logical) orelse switch (logical) {
+        0, 1, 2 => shellFd(sh, logical),
+        else => return null,
+    }) else switch (logical) {
+        0, 1, 2 => shellFd(sh, logical),
+        else => return null,
+    };
+    return try std.fmt.allocPrintSentinel(arena, "/proc/self/fd/{d}", .{actual}, 0);
+}
+
+fn openPath(sh: *Shell, arena: std.mem.Allocator, kind: ast.RedirectKind, path: []const u8, floor: i32, map: ?*const Map) Error!i32 {
+    const z = (try specialFdPath(sh, arena, map, path)) orelse try arena.dupeZ(u8, path);
     const base: linux.O = .{ .CLOEXEC = true };
     var flags = base;
     switch (kind) {
@@ -449,7 +476,7 @@ fn persistOne(sh: *Shell, arena: std.mem.Allocator, redirect: ast.Redirect) Erro
     try checkTarget(sh, target_fd);
 
     if (!redirect.kind.duplicates()) {
-        const source = try openTarget(sh, arena, redirect, temp_floor);
+        const source = try openTarget(sh, arena, redirect, temp_floor, null);
         defer _ = linux.close(source);
         return install(sh, source, target_fd);
     }
@@ -457,7 +484,7 @@ fn persistOne(sh: *Shell, arena: std.mem.Allocator, redirect: ast.Redirect) Erro
     const text = try expand_mod.expandLiteral(sh, arena, redirect.target);
     const spec = parseDupTarget(text) orelse {
         if (redirect.kind != .out_dup or target_fd != 1) return reportAmbiguous(sh, text);
-        const source = try openPath(sh, arena, .out, text, temp_floor);
+        const source = try openPath(sh, arena, .out, text, temp_floor, null);
         defer _ = linux.close(source);
         try install(sh, source, 1);
         return install(sh, source, 2);
@@ -506,7 +533,7 @@ fn openNamed(sh: *Shell, arena: std.mem.Allocator, redirect: ast.Redirect) Error
             },
         }
     } else {
-        source = try openTarget(sh, arena, redirect, temp_floor);
+        source = try openTarget(sh, arena, redirect, temp_floor, null);
         owned = true;
     }
     defer if (owned) {

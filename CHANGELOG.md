@@ -163,6 +163,10 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ### Fixed
 
+- `/dev/stdin`, `/dev/stdout`, `/dev/stderr` and `/dev/fd/N` in a redirection
+  follow the shell's own descriptors, as in Bash: `f(){ cat </dev/stdin; }; f
+  <file` and `read x </dev/stdin` inside a function or group now read the
+  redirected input instead of failing with "No such device or address".
 - `wait N` always takes a process id, never a job id, as in Bash: `wait 1`
   waits for the process with pid 1 (a job's process or any child of the
   shell) and reports 127 when it is no child. Use `wait %1` for a job.
