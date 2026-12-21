@@ -112,21 +112,51 @@ pub fn render(out: *std.Io.Writer, sh: *Shell, src: []const u8) !void {
 /// `render` for one line of a frame: `checks_left` is the frame's remaining
 /// `stat` budget for path feedback, spent across all of its lines.
 pub fn renderBudget(out: *std.Io.Writer, sh: *Shell, src: []const u8, checks_left: *u8) !void {
+    var carry: Carry = .{};
+    return renderCarry(out, sh, src, checks_left, &carry);
+}
+
+/// Open-delimiter state handed from one line of a frame to the next, so a
+/// closing `}` or `)` on a continuation line is not mistaken for a stray one.
+/// It is a few integers, so carrying it costs nothing per keystroke.
+pub const Carry = struct {
+    depth: u16 = 0,
+    group_depth: u16 = 0,
+    case_pattern: bool = false,
+    case_depth: u8 = 0,
+    /// `$(` groups the lexer scanned inside a word and left unclosed.
+    sub_depth: u8 = 0,
+};
+
+/// `renderBudget` for line N of a frame: `carry` holds the delimiters left
+/// open by lines 0..N-1 and is updated with this line's.
+pub fn renderCarry(out: *std.Io.Writer, sh: *Shell, src: []const u8, checks_left: *u8, carry: *Carry) !void {
     if (!colorEnabled(sh)) return out.writeAll(src);
 
     var ctx: Ctx = .{ .sh = sh, .theme = &sh.config.theme, .checks_left = checks_left };
+    // `case` blocks whose `)` pattern terminators are not unmatched.
+    var case_depth: u8 = carry.case_depth;
+    var sub_depth: u8 = carry.sub_depth;
     var lx = lexer.Lexer.init(src);
+    lx.depth = carry.depth;
+    lx.group_depth = carry.group_depth;
+    lx.case_pattern = carry.case_pattern;
+    defer {
+        carry.depth = lx.depth;
+        carry.group_depth = lx.group_depth;
+        carry.case_pattern = lx.case_pattern;
+        carry.case_depth = case_depth;
+        carry.sub_depth = sub_depth;
+    }
     var prev_end: usize = 0;
     var expect_command = true;
     var expect_filename = false;
     // Counts down the words of `for NAME in`, `case WORD in`.
     var in_countdown: u8 = 0;
-    // `case` blocks whose `)` pattern terminators are not unmatched.
-    var case_depth: u8 = 0;
 
     while (true) {
         // A `)` is unmatched only when the lexer holds no open group for it.
-        const stray_paren = lx.group_depth == 0 and !lx.case_pattern and case_depth == 0;
+        const stray_paren = lx.group_depth == 0 and !lx.case_pattern and case_depth == 0 and sub_depth == 0;
         const tok = lx.next();
         if (tok.tag == .eof) break;
 
@@ -136,6 +166,7 @@ pub fn renderBudget(out: *std.Io.Writer, sh: *Shell, src: []const u8, checks_lef
 
         switch (tok.tag) {
             .word => {
+                sub_depth = subOpen(tok.text, sub_depth);
                 if (expect_filename) {
                     try out.writeAll(yellow);
                     try out.writeAll(tok.text);
@@ -184,7 +215,10 @@ pub fn renderBudget(out: *std.Io.Writer, sh: *Shell, src: []const u8, checks_lef
                 expect_command = true;
                 in_countdown = 0;
             },
-            .rparen => if (stray_paren) {
+            .rparen => if (sub_depth > 0) {
+                sub_depth -= 1;
+                try out.writeAll(tok.text);
+            } else if (stray_paren) {
                 try paint(out, ctx.err(), tok.text);
             } else {
                 try out.writeAll(tok.text);
@@ -200,6 +234,20 @@ pub fn renderBudget(out: *std.Io.Writer, sh: *Shell, src: []const u8, checks_lef
     }
 
     if (prev_end < src.len) try writeGap(out, &ctx, src[prev_end..]);
+}
+
+/// `open` adjusted for the `$(` and `)` inside one word: a `$(` the line ends
+/// before closing stays open for the lines after it.
+fn subOpen(word: []const u8, open: u8) u8 {
+    var n: i32 = open;
+    var i: usize = 0;
+    while (i < word.len) : (i += 1) {
+        if (word[i] == '$' and i + 1 < word.len and word[i + 1] == '(') {
+            n += 1;
+            i += 1;
+        } else if (word[i] == ')' and n > 0) n -= 1;
+    }
+    return @intCast(@min(n, 255));
 }
 
 /// Colours a word in command position by how it would actually resolve.
@@ -539,6 +587,51 @@ test "theme variables override the built-in colours" {
     try std.testing.expect(std.mem.indexOf(u8, out, "\x1b[35mecho" ++ reset) != null);
     try std.testing.expect(std.mem.indexOf(u8, out, "\x1b[36mhi" ++ reset) != null);
     try std.testing.expect(std.mem.indexOf(u8, out, "\x1b[38;2;1;2;3m# note" ++ reset) != null);
+}
+
+fn renderLines(sh: *Shell, lines: []const []const u8) ![]u8 {
+    var allocating: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    errdefer allocating.deinit();
+    var budget: u8 = max_path_checks;
+    var carry: Carry = .{};
+    for (lines) |line| {
+        try renderCarry(&allocating.writer, sh, line, &budget, &carry);
+        try allocating.writer.writeAll("\n");
+    }
+    return allocating.toOwnedSlice();
+}
+
+test "a closing brace on a continuation line is not an error" {
+    var sh = try Shell.initBare(std.testing.allocator);
+    defer sh.deinit();
+    const out = try renderLines(&sh, &.{ "if true {", "echo hi", "}" });
+    defer std.testing.allocator.free(out);
+    try std.testing.expect(std.mem.indexOf(u8, out, red) == null);
+    // Without carried depth the same brace is still flagged.
+    const alone = try renderLines(&sh, &.{"}"});
+    defer std.testing.allocator.free(alone);
+    try std.testing.expect(std.mem.indexOf(u8, alone, red ++ "}") != null);
+}
+
+test "a closing paren, done and esac on continuation lines are not errors" {
+    var sh = try Shell.initBare(std.testing.allocator);
+    defer sh.deinit();
+    const cases = [_][]const []const u8{
+        &.{ "echo $(", "echo hi", ")" },
+        &.{ "for i in 1 2; do", "echo $i", "done" },
+        &.{ "case x in", "x) echo a ;;", "esac" },
+        &.{ "case x in", "x)", "echo a", ";;", "esac" },
+    };
+    for (cases) |lines| {
+        const out = try renderLines(&sh, lines);
+        defer std.testing.allocator.free(out);
+        // The pattern word `x)` is coloured as an unknown command, as it is
+        // on one line; what matters is that no closer is painted as stray.
+        try std.testing.expect(std.mem.indexOf(u8, out, red ++ ")") == null);
+        try std.testing.expect(std.mem.indexOf(u8, out, red ++ "}") == null);
+        try std.testing.expect(std.mem.indexOf(u8, out, red ++ "done") == null);
+        try std.testing.expect(std.mem.indexOf(u8, out, red ++ "esac") == null);
+    }
 }
 
 test "the path-check budget is shared by the lines of one frame" {

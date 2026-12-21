@@ -1346,6 +1346,8 @@ pub const Editor = struct {
         const colour = decoration != .plain and self.sh.config.highlight;
         // One stat budget for the whole frame, not for each line.
         var path_checks: u8 = highlight.max_path_checks;
+        // Delimiters left open by earlier lines, for the lines after them.
+        var carry: highlight.Carry = .{};
 
         while (true) : (line_index += 1) {
             const line_end = std.mem.indexOfScalarPos(u8, text, line_start, '\n') orelse text.len;
@@ -1357,7 +1359,7 @@ pub const Editor = struct {
 
             const shown = self.visible(line);
             if (colour) {
-                highlight.renderBudget(&self.frame.writer, self.sh, shown, &path_checks) catch {};
+                highlight.renderCarry(&self.frame.writer, self.sh, shown, &path_checks, &carry) catch {};
             } else {
                 self.frame.writer.writeAll(shown) catch {};
             }

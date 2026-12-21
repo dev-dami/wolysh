@@ -163,6 +163,9 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ### Fixed
 
+- The highlighter no longer paints a valid closing `}`, `)`, `done` or `esac`
+  on a continuation line as an error: the open-delimiter depth now carries
+  from the earlier lines of a multi-line buffer.
 - `read x <&-` no longer panics (or misbehaves in release builds): it prints
   `read error: 0: Bad file descriptor` and returns 1, as Bash does. Terminal
   mode checks treat any error as "not a terminal".

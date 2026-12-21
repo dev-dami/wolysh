@@ -406,6 +406,20 @@ class EditorRenderTests(unittest.TestCase):
         self.expect(t, ["  … echo 3", "  … echo 4", "  … echo 5",
                         "  … echo 6", "  … echo 7", "  … echo 8Y"], (5, 11))
 
+    def test_a_closing_brace_on_a_continuation_line_is_not_an_error(self):
+        t = self.term()
+        t.type("if true {\recho hi\r")
+        mark = len(t.raw)
+        t.type("}")
+        self.expect(t, ["$ if true {", "  … echo hi", "  … }"])
+        frame = bytes(t.raw[mark:])
+        self.assertIn(b"}", frame)
+        self.assertNotIn(b"\x1b[31m}", frame)
+        # A brace with nothing open is still flagged.
+        t2 = self.term()
+        t2.type("}")
+        self.assertIn(b"\x1b[31m}", bytes(t2.raw))
+
     def test_ctrl_c_on_an_earlier_line_keeps_the_later_ones(self):
         t = self.term()
         t.type("if true {\recho one\recho two")
