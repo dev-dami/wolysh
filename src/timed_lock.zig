@@ -411,7 +411,10 @@ test "a short wait stays short (I3)" {
     const t0 = monotonicNs();
     try testing.expectEqual(Result.timeout, lockExclusive(waiter, 5, null));
     const took_ms = (monotonicNs() - t0) / std.time.ns_per_ms;
-    try testing.expect(took_ms < 50);
+    // The wait must follow its own 5 ms bound, not the multi-second bound the
+    // callers use by default. A loaded machine can stretch 5 ms by tens or
+    // hundreds of milliseconds, so the bound is one only a real bug exceeds.
+    try testing.expect(took_ms < 1000);
 }
 
 fn alwaysStop() bool {

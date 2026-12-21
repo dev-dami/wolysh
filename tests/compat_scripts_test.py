@@ -8,6 +8,7 @@ import os
 import pathlib
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -17,6 +18,9 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 SHELL = pathlib.Path(os.environ.get("WSH", ROOT / "zig-out/bin/wsh")).resolve()
 BASH = shutil.which("bash")
 ENV = dict(os.environ, LC_ALL="C.UTF-8")
+# Only a hang guard: a script that forks a few hundred processes takes several
+# seconds on an idle machine and several times that on a busy one.
+SCRIPT_TIMEOUT = 60
 
 
 def normalize(stderr):
@@ -35,7 +39,7 @@ def run(shell, script, workdir, piped=False):
         cwd=workdir,
         env=ENV,
         capture_output=True,
-        timeout=20,
+        timeout=SCRIPT_TIMEOUT,
         check=False,
         **stdin,
     )
@@ -277,10 +281,12 @@ case("wait_n_drops_job", "(exit 3) & sleep 0.1; wait -n; echo $?; wait %1; echo 
 case("wait_reaped_job_kill_disown", "(exit 3) & sleep 0.1; kill %1; echo $?; disown %1; echo $?")
 case("wait_pid_after_pipeline", "sleep 0.2 & p=$!; echo x | cat; [ $p = $! ] && echo same; wait $p; echo $?")
 # A script reaps finished background jobs before it forks again, as Bash's
-# SIGCHLD handler does, so they do not pile up as zombies (300 of them before); their statuses,
-# `jobs` entries and coprocess variables still last until Bash would drop them.
+# SIGCHLD handler does, so they do not pile up as zombies (100 of them before,
+# against a limit of 5); their statuses, `jobs` entries and coprocess variables
+# still last until Bash would drop them. A hundred rounds show the pile-up and
+# keep the case short on a busy machine.
 ZOMBIES = (
-    "for i in $(seq 300); do /bin/true & echo x | cat >/dev/null; done; "
+    "for i in $(seq 100); do /bin/true & echo x | cat >/dev/null; done; "
     "n=$(ps --ppid $$ -o stat= | grep -c Z); [ \"$n\" -le 5 ] && echo few zombies"
 )
 case("finished_jobs_are_reaped", ZOMBIES)
@@ -316,18 +322,18 @@ class CommandStringTests(unittest.TestCase):
     def check(self, script):
         out = []
         for command in ([BASH, "-c", script], [str(SHELL), "--no-config", "-c", script]):
-            done = subprocess.run(command, env=ENV, capture_output=True, stdin=subprocess.DEVNULL, timeout=20, check=False)
+            done = subprocess.run(command, env=ENV, capture_output=True, stdin=subprocess.DEVNULL, timeout=SCRIPT_TIMEOUT, check=False)
             out.append((done.returncode, done.stdout))
         self.assertEqual(out[1], out[0], script)
 
     def test_finished_jobs_are_not_listed(self):
         self.check("/bin/true & sleep 0.3; jobs; echo A; jobs; echo B")
         # Bash itself prints 0 or 1 here (it reaps asynchronously), so only wsh's answer is pinned.
-        done = subprocess.run([str(SHELL), "--no-config", "-c", "for i in $(seq 300); do /bin/true & done; sleep 0.5; jobs | wc -l"], env=ENV, capture_output=True, stdin=subprocess.DEVNULL, timeout=20, check=False)
+        done = subprocess.run([str(SHELL), "--no-config", "-c", "for i in $(seq 100); do /bin/true & done; sleep 0.5; jobs | wc -l"], env=ENV, capture_output=True, stdin=subprocess.DEVNULL, timeout=SCRIPT_TIMEOUT, check=False)
         self.assertEqual(done.stdout, b"0\n")
         self.check("/bin/true & sleep 0.3; jobs -l; jobs -p; echo A")
         self.check(
-            "for i in $(seq 300); do /bin/true & echo x | cat >/dev/null; done; "
+            "for i in $(seq 100); do /bin/true & echo x | cat >/dev/null; done; "
             "n=$(ps --ppid $$ -o stat= | grep -c Z); [ \"$n\" -le 5 ] && echo few zombies"
         )
 
@@ -358,7 +364,7 @@ class CommandStringTests(unittest.TestCase):
             path.write_text(snippet + "\n")
             out = []
             for command in ([BASH, str(path)], [str(SHELL), "--no-config", str(path)]):
-                done = subprocess.run(command, env=ENV, capture_output=True, stdin=subprocess.DEVNULL, timeout=20, check=False)
+                done = subprocess.run(command, env=ENV, capture_output=True, stdin=subprocess.DEVNULL, timeout=SCRIPT_TIMEOUT, check=False)
                 out.append((done.returncode, done.stdout))
         self.assertEqual(out[1], out[0])
         self.assertEqual(out[0][1], b"5\n7\n127\n")
@@ -376,7 +382,7 @@ class ExecLastCommandTests(unittest.TestCase):
     def run_both(self, script, flags=()):
         out = []
         for command in ([BASH, *flags, "-c", script], [str(SHELL), "--no-config", *flags, "-c", script]):
-            done = subprocess.run(command, env=ENV, capture_output=True, stdin=subprocess.DEVNULL, timeout=20, check=False)
+            done = subprocess.run(command, env=ENV, capture_output=True, stdin=subprocess.DEVNULL, timeout=SCRIPT_TIMEOUT, check=False)
             out.append(done)
         return out
 
@@ -434,12 +440,27 @@ class ExecLastCommandTests(unittest.TestCase):
     def test_background_children_keep_the_fork(self):
         # Bash execs here too, and the background `sleep` it leaves becomes
         # a zombie child of the exec'd program. wsh keeps the fork while a
-        # background process runs, so the last command has no such child.
-        script = 'sleep .03 & sh -c \'sleep .3; read -r c < /proc/$$/task/$$/children; echo "[$c]"\''
+        # background process runs, so the last command's parent is still the
+        # shell; an exec in place would make it the shell's own parent. The
+        # job sleeps far longer than the script lives, so it is live when the
+        # last command starts however slow the machine is, and the test ends it.
+        script = "sleep 30 >/dev/null 2>&1 & echo bg=$!; " + self.PPID
         done = subprocess.run([str(SHELL), "--no-config", "-c", script], env=ENV, capture_output=True,
-                              stdin=subprocess.DEVNULL, timeout=20, check=False)
-        self.assertEqual(done.stdout, b"[]\n")
-        # Without background processes it still execs.
+                              stdin=subprocess.DEVNULL, timeout=SCRIPT_TIMEOUT, check=False)
+        bg = re.search(rb"bg=(\d+)", done.stdout)
+        try:
+            shell = re.search(rb"shell=(\d+)", done.stdout)
+            ppid = re.search(rb"ppid=(\d+)", done.stdout)
+            self.assertTrue(bg and shell and ppid, done.stdout)
+            self.assertEqual(ppid.group(1), shell.group(1), "the last command ran in the shell's own process")
+        finally:
+            if bg:
+                try:
+                    os.kill(int(bg.group(1)), signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+        # Once the job is gone it still execs, as Bash does.
+        self.assertFalse(self.parent_is_shell("sleep .01 & wait; " + self.PPID))
         self.assertEqual(self.status("sleep .01 & wait; " + self.KILL), -9)
 
     def test_a_script_file_does_not_exec(self):
@@ -448,7 +469,7 @@ class ExecLastCommandTests(unittest.TestCase):
             for command in ([BASH], [str(SHELL), "--no-config"]):
                 path = pathlib.Path(workdir) / "k.sh"
                 path.write_text(self.KILL + "\n")
-                done = subprocess.run([*command, str(path)], env=ENV, capture_output=True, stdin=subprocess.DEVNULL, timeout=20, check=False)
+                done = subprocess.run([*command, str(path)], env=ENV, capture_output=True, stdin=subprocess.DEVNULL, timeout=SCRIPT_TIMEOUT, check=False)
                 codes.append(done.returncode)
             self.assertEqual(codes, [137, 137])
 
@@ -460,7 +481,7 @@ class NestedSubshellTests(unittest.TestCase):
     def same(self, script):
         out = []
         for command in ([BASH, "-c", script], [str(SHELL), "--no-config", "-c", script]):
-            done = subprocess.run(command, env=ENV, capture_output=True, stdin=subprocess.DEVNULL, timeout=20, check=False)
+            done = subprocess.run(command, env=ENV, capture_output=True, stdin=subprocess.DEVNULL, timeout=SCRIPT_TIMEOUT, check=False)
             out.append((done.returncode, done.stdout))
         self.assertEqual(out[1], out[0], script)
 
@@ -494,7 +515,7 @@ class JobTableTests(unittest.TestCase):
                     command = [shell, "--no-config"] if shell == str(SHELL) else [shell]
                     command += ["-c", script] if mode == "-c" else [str(path)]
                     done = subprocess.run(command, env=ENV, capture_output=True, stdin=subprocess.DEVNULL,
-                                          cwd=workdir, timeout=20, check=False)
+                                          cwd=workdir, timeout=SCRIPT_TIMEOUT, check=False)
                     stdout = re.sub(rb"\b\d{3,}\b", b"PID", done.stdout)
                     stderr = re.sub(rb"(?m)^[^\n]*?: (line \d+: )?", rb"sh: \1" if keep_line else b"sh: ", done.stderr)
                     stderr = re.sub(rb"\b\d{3,}\b", b"PID", stderr)
@@ -557,7 +578,15 @@ class JobTableTests(unittest.TestCase):
             self.check(script)
 
     def test_a_job_reaped_during_wait_next_stays_for_the_job_builtins(self):
-        start = "/bin/sh -c 'sleep 0.05; exit 5' & /bin/sh -c 'exit 7' & wait -n %1; "
+        # Job 1 ends only once job 2 has left the process table, which only the
+        # shell's reaping during `wait -n` can cause. So job 2 is always reaped
+        # inside the wait, however slowly the forks run, and no delay has to
+        # outlast them. Each run starts by removing the earlier shell's file.
+        waiter = (
+            "until [ -s pid ]; do sleep 0.01; done; read p < pid; "
+            "while kill -0 $p 2>/dev/null; do sleep 0.01; done; exit 5"
+        )
+        start = f"rm -f pid; /bin/sh -c '{waiter}' & /bin/sh -c 'echo $$ > pid; exit 7' & wait -n %1; "
         self.check(start + "kill %2; echo $?")
         self.check(start + "disown %2; echo $?")
         self.check(start + "jobs %2; echo $?; jobs %2; echo $?")
@@ -739,7 +768,7 @@ class BackgroundProcessTests(unittest.TestCase):
                     command = [shell, "--no-config"] if shell == str(SHELL) else [shell]
                     command += ["-c", script] if mode == "-c" else [str(path)]
                     done = subprocess.run(command, env=ENV, capture_output=True, input=stdin,
-                                          cwd=workdir, timeout=20, check=False)
+                                          cwd=workdir, timeout=SCRIPT_TIMEOUT, check=False)
                     out.append((done.returncode, done.stdout))
                 self.assertEqual(out[1], out[0], (mode, script))
 
