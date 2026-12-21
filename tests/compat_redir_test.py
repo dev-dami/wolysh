@@ -221,6 +221,31 @@ class RedirectCompatibilityTests(unittest.TestCase):
             "exec {v}>&-\n[ -e /proc/self/fd/$v ]; echo rc=$?\n"
         )
 
+    def test_named_close_of_an_unopened_descriptor_leaves_later_files_alone(self):
+        # Closing a descriptor nobody opened does nothing, as in Bash; the
+        # command's own file may sit on that number while the shell sets up.
+        self.same_as_bash(
+            "v=64\n/bin/echo ext {v}>&- >f\necho rc=$?; cat f\n"
+            "echo builtin {v}>&- >g\necho rc=$?; cat g\n"
+        )
+
+    def test_named_close_of_a_standard_descriptor_closes_it_in_the_child(self):
+        self.same_as_bash(
+            "v=0\n/bin/sh -c '[ -e /proc/self/fd/0 ]; echo exists=$?' {v}<&-\n"
+            "/bin/sh -c '[ -e /proc/self/fd/0 ]; echo exists=$?' <&-\n"
+            "v=2\n/bin/sh -c '[ -e /proc/self/fd/2 ]; echo exists=$?' {v}>&-\n"
+            "cat <&-; echo rc=$?\n"
+        )
+
+    def test_later_named_descriptor_reuses_one_the_command_closed(self):
+        # `{w}` gets the lowest number free as the command sees it, so the
+        # descriptor `{v}>&-` just closed; the shell's own `v` is back after.
+        self.same_as_bash(
+            "exec {v}>f\n{ echo group >&$v; } {v}>&- {w}>g\necho \"v=$v w=$w\"\n"
+            "/bin/sh -c 'basename \"$(readlink /proc/self/fd/10)\"' {v}>&- {w}>h\n"
+            "echo after >&$v\necho f:; cat f; echo g:; cat g\n"
+        )
+
     def test_named_descriptor_on_an_external_command_does_not_leak(self):
         # Bash opens `{v}` in the forked child, so the shell keeps neither the
         # descriptor nor the variable.

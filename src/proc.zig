@@ -59,6 +59,8 @@ pub const Stage = struct {
 
 pub const Redirection = struct {
     target: i32,
+    /// Negative closes `target` (`N>&-`), standard descriptors included, as
+    /// Bash leaves them closed for the program it runs.
     source: i32,
     close_source: bool = false,
     /// A `/dev/stdout`-style path names the descriptor the stage itself has
@@ -75,6 +77,10 @@ pub const Redirection = struct {
 /// Puts one redirection in place in a forked child. Returns false, after
 /// reporting why, when a reopened path cannot be opened.
 fn applyRedirection(redirect: Redirection) bool {
+    if (redirect.source < 0) {
+        _ = linux.close(redirect.target);
+        return true;
+    }
     if (redirect.reopen >= 0) {
         var buf: [40]u8 = undefined;
         const path = std.fmt.bufPrintZ(&buf, "/proc/self/fd/{d}", .{redirect.reopen}) catch unreachable;

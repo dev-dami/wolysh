@@ -181,6 +181,10 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 - Redirections apply left to right when `{v}` ones follow: in `cmd
   >/dev/fd/$w {w}>&- {v}>file`, cmd writes to what `$w` held, not to `file`
   that took its number.
+- A command's `{v}>&-` works as in Bash: a later `{w}>file` of the same
+  command gets the number it closed, closing a descriptor nobody opened no
+  longer swallows the command's own output file (`v=64; cmd {v}>&- >f`), and
+  a closed 0, 1 or 2 is really closed in the program, also for `<&-`.
 - `wait N` always takes a process id, never a job id, as in Bash: `wait 1`
   waits for the process with pid 1 (a job's process or any child of the
   shell) and reports 127 when it is no child. Use `wait %1` for a job.
