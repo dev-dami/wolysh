@@ -444,10 +444,19 @@ class RunTests(AgentTestCase):
         self.ok("run", "status")
         self.assertEqual(self.meta("orphan")["state"], "lost")
         self.assertIsNotNone(self.meta("orphan")["ended_ms"])
-        # A starting daemon rescans the runs too.
+        # A starting daemon rescans the runs too. A second orphan, seen only
+        # by `run status NAME` (which does not persist), proves that the
+        # daemon's sweep is the one that records it.
+        self.ok("run", "-d", "--name", "orphan2", "sleep 30")
+        meta2 = self.meta("orphan2")
+        os.kill(meta2["supervisor"], signal.SIGKILL)
+        self.assertTrue(wait_until(lambda: self.status("orphan2")["state"] == "lost"))
+        os.killpg(meta2["pgid"], signal.SIGKILL)
+        self.assertEqual(self.meta("orphan2")["state"], "running")
+        self.assertIsNone(self.meta("orphan2").get("ended_ms"))
         self.ok("session", "new", "s")
-        self.assertTrue(wait_until(lambda: self.meta("orphan")["state"] == "lost"))
-        self.assertIsNotNone(self.meta("orphan")["ended_ms"])
+        self.assertTrue(wait_until(lambda: self.meta("orphan2")["state"] == "lost"))
+        self.assertIsNotNone(self.meta("orphan2")["ended_ms"])
 
 
 class SessionTests(AgentTestCase):
