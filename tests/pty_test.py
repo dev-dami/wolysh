@@ -749,16 +749,23 @@ def main():
     # no VIRTUAL_ENV and no virtualenv on PATH. The typed lines avoid `$`, so
     # the live completion list cannot add either name to the buffer.
     s.clear()
-    s.send("env | grep VIRTUAL_ENV; echo ENVDONE\r")
-    s.read_until(b"ENVDONE")
+    s.send("env | grep VIRTUAL_ENV; echo ENV\"\"DONE\r")
+    # The shell builds each marker from two quoted halves, so the echoed
+    # command never contains it: only the command's output can match, and
+    # the absence check below cannot run on the input alone.
+    env_done = s.read_until(b"ENVDONE")
     unset = strip_ansi(s.buf).replace(b"\r", b"")
-    check("leaving the project clears VIRTUAL_ENV", b"VIRTUAL_ENV=" not in unset, repr(unset[-200:]))
+    check("leaving the project clears VIRTUAL_ENV",
+          env_done and b"VIRTUAL_ENV=" not in unset,
+          f"marker seen={env_done} " + repr(unset[-200:]))
 
     s.clear()
-    s.send("command -v venvpython; echo PATHDONE\r")
-    s.read_until(b"PATHDONE")
+    s.send("command -v venvpython; echo PATH\"\"DONE\r")
+    path_done = s.read_until(b"PATHDONE")
     path = strip_ansi(s.buf).replace(b"\r", b"")
-    check("leaving the project takes its bin off PATH", b"venv/bin" not in path, repr(path[-200:]))
+    check("leaving the project takes its bin off PATH",
+          path_done and b"venv/bin" not in path,
+          f"marker seen={path_done} " + repr(path[-200:]))
 
     # 11c. failure hints: a failing `cd` names the directory that does exist,
     # a failing command on a busy port names the process holding it, and a
