@@ -420,6 +420,21 @@ class EditorRenderTests(unittest.TestCase):
         t2.type("}")
         self.assertIn(b"\x1b[31m}", bytes(t2.raw))
 
+    def test_a_case_pattern_is_not_painted_as_a_command(self):
+        t = self.term()
+        t.type("case x in\r")
+        mark = len(t.raw)
+        t.type("x) echo y")
+        frame = bytes(t.raw[mark:])
+        self.assertIn(b"x)", frame)
+        self.assertNotIn(b"\x1b[1m\x1b[31mx", frame)
+        # A bare subshell closed on a later line is not an error either.
+        t2 = self.term()
+        t2.type("(\recho hi\r")
+        mark = len(t2.raw)
+        t2.type(")")
+        self.assertNotIn(b"\x1b[31m)", bytes(t2.raw[mark:]))
+
     def test_ctrl_c_on_an_earlier_line_keeps_the_later_ones(self):
         t = self.term()
         t.type("if true {\recho one\recho two")

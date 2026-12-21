@@ -163,6 +163,9 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ### Fixed
 
+- The highlighter no longer paints a `case` pattern (`x)`, `(x)`, `a|b)`) as an
+  unknown command, on one line or across lines; the word after `)` is a command
+  again.
 - `wsh run wait --timeout` could return up to 1 ms before the full duration had
   passed, because the deadline came from a millisecond reading that rounds
   down. The deadline now rounds up.
