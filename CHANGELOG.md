@@ -130,6 +130,14 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ### Changed
 
+- Behaviour change: a background command (`cmd &`) in a shell without job
+  control (a script, `-c`, anything but an interactive shell or `set -m`)
+  now reads `/dev/null` as standard input, as POSIX asks and Bash does, so
+  `true && read x &` no longer competes with the script for its input. A
+  command whose input is redirected (`cmd < file &`, `{ cmd & } < file`) or
+  that sits in a pipeline after the first stage keeps it, and with job
+  control nothing changes. A script that relied on the old behaviour must
+  redirect the input explicitly.
 - History suggestions are ranked by frecency and context instead of a fixed
   order of tiers. Among prefix matches wsh scores recency (halving every week),
   frequency, the current directory, the same project, the command entered just
@@ -153,6 +161,42 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ### Fixed
 
+- `wait N` always takes a process id, never a job id, as in Bash: `wait 1`
+  waits for the process with pid 1 (a job's process or any child of the
+  shell) and reports 127 when it is no child. Use `wait %1` for a job.
+- A disowned job's processes are still reaped when they exit, as Bash does,
+  so `disown` no longer leaves zombies. They stay out of `jobs` and a bare
+  `wait`.
+- `wsh -c` keeps the fork for its last external command while a background
+  process is still running, so the shell can reap it. Bash execs there too
+  and leaves the process a zombie once it exits.
+- The `chmod +x` hint still shows for a non-executable file when
+  `shopt -u expand_aliases` makes a same-named alias inert.
+- Highlighting treats a backslash-escaped quote inside `$'...'` as part of
+  the string.
+- `path add` and `path remove` print their diagnostics after the store lock
+  is released, so a stalled stderr reader cannot make other shells fail with
+  a busy store. An interrupted `universal -e` stops at once instead of
+  erasing the remaining names.
+- A core dump is shown for the second of two processes killed by the same
+  signal in one job notice.
+- Under `set -b`, a session request and a `trap ... CHLD` handler wake the
+  editor, and a finished job is reported during reverse search.
+- A foreground launch that fails after forking kills and reaps the children
+  and takes the terminal back.
+- A job resets its signals before it takes the terminal, and they stay
+  blocked from fork until then, so an early Ctrl-Z always stops it.
+- `wait` and `jobs` inside a trap action drop finished jobs where Bash does,
+  and a trap action no longer drops a job the script already waited for.
+- The job text keeps `return` statements in a function body, and `! time !`
+  parses; the kill-notice line stays right after loops, lookahead and
+  continued words.
+- The supervisor fallback closes descriptors above 4095, and the store-lock
+  helper also closes inherited descriptors on kernels before 5.9 (the wait
+  then polls).
+- Cached zig step names are copied, and Cargo workspace member directories
+  are watched before their manifests are read.
+
 - `trap '' CHLD` no longer hangs the next foreground command. The shell
   keeps SIGCHLD at its default, so it still reads every child's status, and
   starts programs with it ignored, as Bash does.
@@ -174,11 +218,6 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
   either order and a repeated `time` reports once.
 - A backgrounded timed job (`time sleep 1 &`) prints its `time` report from
   the background child when the job ends, not immediately.
-- `select` with an empty list (`select x; do ...; done` with no positional
-  parameters) no longer prints the prompt: the loop does not run and exits 0,
-  as in Bash.
-- A last input line with no newline is end of input for `select` (prompt,
-  then a newline), not a choice, as in Bash.
 - `! time cmd` now times the pipeline and negates its status, as Bash does,
   instead of running an external `time` command; `time` and `!` can come in
   either order and a repeated `time` reports once.

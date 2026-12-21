@@ -428,6 +428,18 @@ a mark, as in Bash. `fg` and `bg` print `no job control` in a shell without it. 
 subshell, group or compound command is shown as Bash prints it: `( sleep 1; echo x )`,
 `{ sleep 1; }`, and `if`, `while`, `for` and `case` spread over lines.
 
+`wait N` takes a process id (a job's process or any child of the shell), never a
+job id: use `wait %N` for a job, as in Bash. A disowned job's processes are still
+reaped when they exit.
+
+In a shell without job control (a script, `-c`, anything but an interactive shell
+or `set -m`) a background command reads `/dev/null` as standard input, as POSIX
+asks and Bash does, unless its input is redirected (`cmd < file &`) or the shell's
+input is already a pipe or a redirection (later pipeline stages, `{ cmd & } < file`).
+With job control it keeps the terminal. `wsh -c` execs its last simple external
+command as Bash does, but keeps the fork while a background process is running so
+the shell can reap it.
+
 Interactive shells define `la` as `ls -A` and `lh` as `ls -lh` by default;
 configuration can override either alias.
 
