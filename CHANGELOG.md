@@ -163,8 +163,11 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ### Fixed
 
-- The glob preview stops the word at an unquoted `;`, `&`, `|`, `(`, `)` `<`
-  or `>`, so `ls *.txt;` previews `*.txt` instead of the word `*.txt;` and
+- The glob preview keeps a backslash inside double quotes unless it escapes
+  `$`, a backtick, `"`, `\` or a newline, as the shell does, so `"a\q"*`
+  previews `a\q.txt` instead of `aq.txt` (and no longer says `no match`).
+- The glob preview stops the word at an unquoted `;`, `&`, `|`, `(`, `)`,
+  `<` or `>`, so `ls *.txt;` previews `*.txt` instead of the word `*.txt;` and
   reporting `no match`. Quoted or escaped operators, and the parentheses of an
   extended pattern such as `@(a|b)*`, stay in the word.
 - `read x <&-` no longer panics (or misbehaves in release builds): it prints

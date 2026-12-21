@@ -113,8 +113,19 @@ pub fn patternOf(arena: std.mem.Allocator, word: []const u8) ?[]const u8 {
             if (c == '"') {
                 quote = 0;
             } else if (c == '\\' and i + 1 < word.len) {
-                i += 1;
-                escapeInto(arena, &out, word[i]) orelse return null;
+                // Inside double quotes the shell drops the backslash only
+                // before `$`, a backtick, `"`, `\` and a newline (expand.zig's
+                // `scanDouble`); before anything else it is a literal one, so
+                // `"a\q"*` matches `a\q.txt` and not `aq.txt`.
+                switch (word[i + 1]) {
+                    '$', '"', '\\', '`' => {
+                        i += 1;
+                        escapeInto(arena, &out, word[i]) orelse return null;
+                    },
+                    // A line continuation: the pair is not part of the word.
+                    '\n' => i += 1,
+                    else => escapeInto(arena, &out, c) orelse return null,
+                }
             } else {
                 escapeInto(arena, &out, c) orelse return null;
             }
@@ -309,6 +320,24 @@ test "patterns come from unquoted metacharacters only" {
     try testing.expect(patternOf(arena, "[ab]x") != null);
 }
 
+test "double quotes drop the backslash only before a special character" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // Before `q` the backslash is literal, as in expand.zig's `scanDouble`:
+    // the pattern needs a name with a real `\q` in it.
+    try testing.expectEqualStrings("a\\\\q*", patternOf(arena, "\"a\\q\"*").?);
+    // Before a metacharacter of the quoted text it stays literal too, and the
+    // metacharacter stays escaped: a literal `\` then a quoted `*`.
+    try testing.expectEqualStrings("a\\\\\\*x*", patternOf(arena, "\"a\\*x\"*").?);
+    // The characters the shell does escape lose the backslash.
+    try testing.expectEqualStrings("a\\\\b*", patternOf(arena, "\"a\\\\b\"*").?);
+    try testing.expectEqualStrings("a\"b*", patternOf(arena, "\"a\\\"b\"*").?);
+    try testing.expectEqualStrings("a`b*", patternOf(arena, "\"a\\`b\"*").?);
+    // A backslash-newline pair is a line continuation: it leaves nothing.
+    try testing.expectEqualStrings("ab*", patternOf(arena, "\"a\\\nb\"*").?);
+}
+
 /// A scratch directory with `files` empty files named `<stem><n>.txt`.
 fn fixture(buf: []u8, files: usize, stem: []const u8) ![:0]const u8 {
     const dir = try std.fmt.bufPrintZ(buf, "/tmp/wsh-globhint-test-{d}", .{linux.getpid()});
@@ -356,6 +385,32 @@ test "counting matches and the hint text" {
     try testing.expectEqualStrings("  → no match", hint(arena, &buf, miss, miss.len, .{}).?);
     try testing.expect(hint(arena, &buf, "ls plain", 8, .{}) == null);
     try testing.expect(hint(arena, &buf, "ls *", 0, .{}) == null);
+}
+
+test "a backslash kept inside double quotes reaches the file" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var dir_buf: [128]u8 = undefined;
+    const dir = try std.fmt.bufPrintZ(&dir_buf, "/tmp/wsh-globhint-bs-{d}", .{linux.getpid()});
+    _ = linux.mkdir(dir.ptr, 0o700);
+    defer _ = linux.rmdir(dir.ptr);
+    // `a\q.txt` next to `aq.txt`: `"a\q"*` names only the first one.
+    var name_buf: [160]u8 = undefined;
+    const backslashed = try std.fmt.bufPrintZ(&name_buf, "{s}/a\\q.txt", .{dir});
+    try testing.expect(fs.writeFile(backslashed, ""));
+    defer _ = fs.removeFile(backslashed);
+    var plain_buf: [160]u8 = undefined;
+    const plain = try std.fmt.bufPrintZ(&plain_buf, "{s}/aq.txt", .{dir});
+    try testing.expect(fs.writeFile(plain, ""));
+    defer _ = fs.removeFile(plain);
+
+    var buf: [64]u8 = undefined;
+    const line = try std.fmt.allocPrint(arena, "ls {s}/\"a\\q\"*", .{dir});
+    try testing.expectEqualStrings("  → 1 file", hint(arena, &buf, line, line.len, .{}).?);
+    // The plain name is reached without the backslash.
+    const loose = try std.fmt.allocPrint(arena, "ls {s}/aq*", .{dir});
+    try testing.expectEqualStrings("  → 1 file", hint(arena, &buf, loose, loose.len, .{}).?);
 }
 
 test "the preview follows dotglob, nocaseglob and extglob" {
