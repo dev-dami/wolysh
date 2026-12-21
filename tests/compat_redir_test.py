@@ -134,6 +134,15 @@ class RedirectCompatibilityTests(unittest.TestCase):
     def test_dev_fd_of_a_descriptor_closed_by_the_command_fails(self):
         self.same_as_bash("exec 3>f\n/bin/echo hi 3>&- 1>/dev/fd/3\necho rc=$?\ncat f\n")
 
+    def test_dev_fd_closed_while_a_temporary_holds_its_number_fails(self):
+        # `>f` puts a shell temporary at the free fd 64; `{v}>&-` closes 64 for
+        # the command, so /dev/fd/64 must not reach that temporary.
+        self.same_as_bash(
+            "v=64\n/bin/echo marker >f {v}>&- >/dev/fd/64\necho rc=$?\ncat f\n"
+            "echo builtin >g {v}>&- >/dev/fd/64\necho rc=$?\ncat g\n"
+            "/bin/echo again >h {v}>&- 64>h2 >/dev/fd/64\necho rc=$?\ncat h h2\n"
+        )
+
     def test_dev_stdout_on_the_shells_own_file_truncates_as_bash_does(self):
         # Bash opens /dev/stdout by path with O_TRUNC, so it truncates a regular
         # file the shell's stdout points at, in a stage, a function or a group.

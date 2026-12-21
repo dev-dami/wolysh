@@ -132,8 +132,14 @@ pub const Saved = struct {
 /// the command's redirections set them.
 const Map = struct {
     entries: std.ArrayList(High) = .empty,
+    /// Descriptors this command closed that it never saw open. Nothing is
+    /// closed for them, but a later `/dev/fd/N` must still find them closed
+    /// rather than a shell temporary that happens to hold the number
+    /// (`v=64; cmd >f {v}>&- >/dev/fd/64`), as in Bash.
+    closed: std.ArrayList(i32) = .empty,
 
     fn set(self: *Map, arena: std.mem.Allocator, fd: i32, actual: i32) Error!void {
+        self.reopen(fd);
         for (self.entries.items) |*entry| {
             if (entry.fd == fd) {
                 entry.actual = actual;
@@ -141,6 +147,25 @@ const Map = struct {
             }
         }
         try self.entries.append(arena, .{ .fd = fd, .actual = actual });
+    }
+
+    fn closeFree(self: *Map, arena: std.mem.Allocator, fd: i32) Error!void {
+        if (!self.isClosed(fd)) try self.closed.append(arena, fd);
+    }
+
+    fn reopen(self: *Map, fd: i32) void {
+        for (self.closed.items, 0..) |item, index| {
+            if (item == fd) {
+                _ = self.closed.swapRemove(index);
+                return;
+            }
+        }
+    }
+
+    /// True when this command closed `fd`, whether or not it was open.
+    fn isClosed(self: *const Map, fd: i32) bool {
+        if (self.get(fd)) |actual| return actual < 0;
+        return std.mem.indexOfScalar(i32, self.closed.items, fd) != null;
     }
 
     fn get(self: *const Map, fd: i32) ?i32 {
@@ -154,6 +179,7 @@ const Map = struct {
     /// a descriptor the shell keeps open for scripts.
     fn resolve(self: *const Map, fd: i32) ?i32 {
         if (self.get(fd)) |actual| return if (actual >= 0) actual else null;
+        if (std.mem.indexOfScalar(i32, self.closed.items, fd) != null) return null;
         if (fd > 2 and isScriptFd(fd)) return fd;
         return null;
     }
@@ -307,9 +333,10 @@ fn duplicate(
 /// descriptors included, and an in-process command finds it closed (`enter`).
 /// Closing what the command does not see open does nothing, as in Bash. No
 /// action is queued then, so a temporary that took the free number (`v=64;
-/// cmd {v}>&- >f`) is not closed before the child duplicates it.
+/// cmd {v}>&- >f`) is not closed before the child duplicates it; the map
+/// only notes that the number is closed for this command.
 fn closeLogical(arena: std.mem.Allocator, fd: i32, map: *Map, actions: *std.ArrayList(proc.Redirection)) Error!void {
-    if (map.resolve(fd) == null) return;
+    if (map.resolve(fd) == null) return map.closeFree(arena, fd);
     try map.set(arena, fd, -1);
     try actions.append(arena, .{ .target = fd, .source = -1 });
 }
@@ -457,11 +484,9 @@ fn specialFdPath(sh: *Shell, arena: std.mem.Allocator, map: ?*const Map, path: [
     // A descriptor this command closed (`3>&- >/dev/fd/3`) is not the parent's
     // descriptor of that number any more; as in Bash the open fails.
     if (map) |m| {
-        if (m.get(logical)) |entry| {
-            if (entry < 0) {
-                reportPath(sh, path, "No such file or directory");
-                return error.ExecutionFailed;
-            }
+        if (m.isClosed(logical)) {
+            reportPath(sh, path, "No such file or directory");
+            return error.ExecutionFailed;
         }
     }
     const actual = if (map) |m| (m.resolve(logical) orelse switch (logical) {
