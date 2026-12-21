@@ -2,6 +2,7 @@ const std = @import("std");
 const linux = std.os.linux;
 const ast = @import("../ast.zig");
 const expand_mod = @import("../expand.zig");
+const jobs_mod = @import("../jobs.zig");
 const proc = @import("../proc.zig");
 const shellmod = @import("../shell.zig");
 const sys = @import("../sys.zig");
@@ -326,7 +327,7 @@ fn runLastInShell(
     @memset(statuses, 0);
     statuses[stages.len] = last_status;
     if (launched) |started| {
-        const job = sh.jobs.add(sh.gpa, started.pgid, started.pids, text, true) catch return 1;
+        const job = trackLaunch(sh, started, text, true, -1) orelse return 1;
         const waited = sh.waitForegroundStages(job, statuses[0..stages.len]);
         sh.reportForegroundSignal(job);
         if (sh.jobs.indexOf(job)) |index| sh.jobs.removeAt(sh.gpa, index);
@@ -445,7 +446,7 @@ fn launchCoproc(
     const pid = launched.pids[launched.pids.len - 1];
     sh.last_bg_pid = pid;
     sh.reapJobs();
-    const job = sh.jobs.add(sh.gpa, launched.pgid, launched.pids, text, false) catch return 1;
+    const job = trackLaunch(sh, launched, text, false, -1) orelse return 1;
     if (sh.interactive) {
         var buf: [64]u8 = undefined;
         const line = std.fmt.bufPrint(&buf, "[{d}] {d}\n", .{ job.id, pid }) catch "";
@@ -678,6 +679,17 @@ fn aliasTooDeep(sh: *Shell) u8 {
     return 1;
 }
 
+/// Adds what `proc.launch` started to the job table. When that fails (out
+/// of memory) nothing would ever wait for the processes, so they are killed
+/// and reaped instead, and the command fails. `terminal_fd` is the terminal
+/// the launch handed to the job's group, or -1.
+fn trackLaunch(sh: *Shell, launched: proc.Launched, text: []const u8, foreground: bool, terminal_fd: i32) ?*jobs_mod.Job {
+    return sh.jobs.add(sh.gpa, launched.pgid, launched.pids, text, foreground) catch {
+        proc.abortLaunch(launched.pids, launched.pgid, terminal_fd);
+        return null;
+    };
+}
+
 fn startBackground(
     sh: *Shell,
     arena: std.mem.Allocator,
@@ -695,7 +707,7 @@ fn startBackground(
     sh.last_bg_pid = last_pid;
 
     sh.reapJobs();
-    const job = sh.jobs.add(sh.gpa, launched.pgid, launched.pids, text, false) catch return 1;
+    const job = trackLaunch(sh, launched, text, false, -1) orelse return 1;
     // As in bash, only an interactive shell announces the job.
     if (!sh.interactive) return 0;
     var buf: [64]u8 = undefined;
@@ -746,10 +758,7 @@ fn waitStages(
         return status;
     };
     @memset(statuses, 0);
-    const job = sh.jobs.add(sh.gpa, launched.pgid, launched.pids, text, true) catch {
-        proc.abortLaunch(launched.pids, launched.pgid, if (sh.job_control) sh.tty_fd else -1);
-        return 1;
-    };
+    const job = trackLaunch(sh, launched, text, true, if (sh.job_control) sh.tty_fd else -1) orelse return 1;
     const outcome = sh.waitForegroundStages(job, statuses);
 
     if (outcome.stopped) {
