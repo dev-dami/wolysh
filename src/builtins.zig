@@ -864,6 +864,11 @@ fn builtinKill(ctx: Ctx) u8 {
             ctx.errFmt("wsh: kill: `{s}': not a pid or valid job spec\n", .{target});
             continue;
         };
+        // Bash reaps a finished background child in its SIGCHLD handler, so
+        // `kill -0 $!` stops succeeding once it exits. Take the kernel's
+        // status of finished children here (the job and its status stay), or
+        // a builtin-only `until ! kill -0 $!` loop would see a zombie forever.
+        ctx.sh.collectExits();
         const err = proc.sendSignal(pid, sig);
         if (err == .SUCCESS) {
             delivered = true;
