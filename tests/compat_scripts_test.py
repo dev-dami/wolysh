@@ -431,6 +431,17 @@ class ExecLastCommandTests(unittest.TestCase):
         self.assertEqual(self.status(f"true && {self.KILL} || true"), 0)
         self.assertEqual(self.status("true && true; " + self.KILL), -9)
 
+    def test_background_children_keep_the_fork(self):
+        # Bash execs here too, and the background `sleep` it leaves becomes
+        # a zombie child of the exec'd program. wsh keeps the fork while a
+        # background process runs, so the last command has no such child.
+        script = 'sleep .03 & sh -c \'sleep .3; read -r c < /proc/$$/task/$$/children; echo "[$c]"\''
+        done = subprocess.run([str(SHELL), "--no-config", "-c", script], env=ENV, capture_output=True,
+                              stdin=subprocess.DEVNULL, timeout=20, check=False)
+        self.assertEqual(done.stdout, b"[]\n")
+        # Without background processes it still execs.
+        self.assertEqual(self.status("sleep .01 & wait; " + self.KILL), -9)
+
     def test_a_script_file_does_not_exec(self):
         with tempfile.TemporaryDirectory() as workdir:
             codes = []
@@ -701,6 +712,64 @@ class JobTableTests(unittest.TestCase):
 
     def test_fg_and_bg_without_job_control(self):
         self.check("fg; echo rc=$?; bg; echo rc=$?; sleep 5 & sleep 0.1; fg %1; echo rc=$?; bg %1; echo rc=$?; kill %1")
+
+
+class BackgroundProcessTests(unittest.TestCase):
+    """Background processes without job control: what `wait N` names, what
+    a disowned process leaves behind and what an asynchronous command reads.
+    Standard output and the status must match Bash, under -c and as a file."""
+
+    def check(self, script, stdin=b"hi\n"):
+        with tempfile.TemporaryDirectory() as workdir:
+            path = pathlib.Path(workdir) / "case.sh"
+            path.write_text(script + "\n")
+            (pathlib.Path(workdir) / "in.txt").write_bytes(b"from-file\n")
+            for mode in ("-c", "file"):
+                out = []
+                for shell in (BASH, str(SHELL)):
+                    command = [shell, "--no-config"] if shell == str(SHELL) else [shell]
+                    command += ["-c", script] if mode == "-c" else [str(path)]
+                    done = subprocess.run(command, env=ENV, capture_output=True, input=stdin,
+                                          cwd=workdir, timeout=20, check=False)
+                    out.append((done.returncode, done.stdout))
+                self.assertEqual(out[1], out[0], (mode, script))
+
+    def test_wait_with_a_number_names_a_pid_not_a_job(self):
+        # `wait 3` is pid 3, never job 3: that takes `%3`.
+        self.check("(sleep .1; exit 42) & p=$!; for i in 1 2 3 4; do sleep .3 & done; "
+                   "wait 3 2>/dev/null; echo r=$?; wait %3; echo j=$?; wait \"$p\"; echo p=$?")
+
+    def test_a_disowned_process_is_still_reaped(self):
+        # Bash keeps reaping it, so no zombie stays; `wait` reports 0 for it.
+        self.check("sleep .05 & p=$!; disown; sleep .3; "
+                   "[ -e /proc/$p ] && echo zombie || echo reaped; wait $p; echo w=$?; jobs; wait; echo end")
+        self.check("(sleep .1; exit 7) & p=$!; disown; wait $p; echo w=$?")
+
+    def test_an_asynchronous_command_reads_dev_null(self):
+        # POSIX: without job control an asynchronous list reads /dev/null
+        # unless its input is redirected, by itself or an enclosing command.
+        for script in (
+            "cat & wait",
+            "true && cat & wait",
+            "true && read v & wait; echo \"[$v]\"",
+            "true && { read v; echo \"[$v]\"; } & wait",
+            "(cat) & wait",
+            "{ cat; } & wait",
+            "f() { cat; }; f & wait",
+            "exec <in.txt; cat & wait",
+            "x=$(cat & wait); echo \"[$x]\"",
+            "{ cat & wait; } | cat",
+            # Input a redirection or a pipe gave it stays.
+            "cat <&0 & wait",
+            "cat <in.txt & wait",
+            "(cat) <in.txt & wait",
+            "{ cat & wait; } <in.txt",
+            "(cat & wait) <in.txt",
+            "( (cat) & wait ) <in.txt",
+            "echo piped | { true && cat & wait; }",
+            "cat | cat & wait",
+        ):
+            self.check(script)
 
 
 class NativeSyntaxTests(unittest.TestCase):

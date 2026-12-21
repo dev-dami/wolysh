@@ -223,6 +223,10 @@ pub const Table = struct {
     /// for and will wait for again. Bash drops them at its own points, not
     /// when a trap runs.
     sweep_held: u32 = 0,
+    /// Processes of disowned jobs that may still be running. They are still
+    /// this shell's children, so it keeps reaping them, as Bash does, or they
+    /// would stay zombies; they show in neither `jobs` nor a bare `wait`.
+    disowned: std.ArrayList(i32) = .empty,
 
     pub const Finished = struct { pid: i32 = 0, status: u8 = 0 };
 
@@ -240,6 +244,7 @@ pub const Table = struct {
     /// memory, so nothing is freed.
     pub fn forgetAll(self: *Table) void {
         self.jobs.clearRetainingCapacity();
+        self.disowned.clearRetainingCapacity();
         self.current_id = 0;
         self.previous_id = 0;
         self.forgetFinished();
@@ -252,9 +257,33 @@ pub const Table = struct {
     }
 
     fn remember(self: *Table, job: Job) void {
-        if (job.state != .done or job.last_pid <= 0) return;
-        self.finished[self.finished_next] = .{ .pid = job.last_pid, .status = job.status };
+        if (job.state != .done) return;
+        self.rememberPid(job.last_pid, job.status);
+    }
+
+    /// Keeps `status` for a finished `pid`, so `wait $pid` can report it.
+    pub fn rememberPid(self: *Table, pid: i32, status: u8) void {
+        if (pid <= 0) return;
+        self.finished[self.finished_next] = .{ .pid = pid, .status = status };
         self.finished_next = (self.finished_next + 1) % self.finished.len;
+    }
+
+    /// `disown`: drops the job at `index` but keeps its live pids, so the
+    /// shell still reaps them (see `disowned`).
+    pub fn disownAt(self: *Table, allocator: std.mem.Allocator, index: usize) void {
+        for (self.jobs.items[index].pids) |pid| {
+            if (pid > 0) self.disowned.append(allocator, pid) catch {};
+        }
+        self.removeAt(allocator, index);
+    }
+
+    /// True while the shell has a background process that has not exited.
+    pub fn hasLiveProcesses(self: *const Table) bool {
+        if (self.disowned.items.len != 0) return true;
+        for (self.jobs.items) |job| {
+            if (job.state != .done) return true;
+        }
+        return false;
     }
 
     /// Makes `id` the current job and picks the previous one, as Bash's
@@ -342,6 +371,7 @@ pub const Table = struct {
             allocator.free(job.command);
         }
         self.jobs.deinit(allocator);
+        self.disowned.deinit(allocator);
     }
 
     pub fn count(self: *const Table) usize {

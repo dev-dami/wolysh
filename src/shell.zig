@@ -281,6 +281,10 @@ pub const Shell = struct {
     default_in: i32 = 0,
     default_out: i32 = 1,
     default_err: i32 = 2,
+    /// Standard input is a pipe or a redirection made by an enclosing
+    /// command, in this process or before it forked. An asynchronous command
+    /// then keeps it instead of reading /dev/null (Bash's `stdin_redir`).
+    stdin_redirected: bool = false,
 
     /// Loop-control flags.
     break_pending: bool = false,
@@ -1720,6 +1724,33 @@ pub const Shell = struct {
     pub fn reapJobs(self: *Shell) void {
         self.reapJobStates(false);
         self.forgetFinishedCoprocs();
+        self.reapDisowned();
+    }
+
+    /// Reaps the processes of disowned jobs that have exited, as Bash does.
+    fn reapDisowned(self: *Shell) void {
+        const list = &self.jobs.disowned;
+        var i: usize = 0;
+        while (i < list.items.len) {
+            const pid = list.items[i];
+            var wstatus: u32 = 0;
+            const rc = linux.waitpid(pid, &wstatus, linux.W.NOHANG);
+            switch (linux.errno(rc)) {
+                .INTR => continue,
+                .SUCCESS => {
+                    if (rc == 0) {
+                        i += 1;
+                        continue;
+                    }
+                    // Bash keeps no status for a disowned job: `wait $pid`
+                    // reports 0, as it does while the process still runs.
+                    self.jobs.rememberPid(pid, 0);
+                },
+                // Reaped elsewhere (`wait $pid`) or not ours any more.
+                else => {},
+            }
+            _ = list.swapRemove(i);
+        }
     }
 
     /// `reapJobs` without the coprocess cleanup, optionally leaving the
@@ -1821,8 +1852,31 @@ pub const Shell = struct {
     /// even an ignoring one, and no signal with a handler (a signal
     /// `trap ''` ignores stays ignored across `execve`). The command must
     /// run on the shell's own descriptors, as it has no redirections.
+    /// True when an asynchronous command with `redirects` keeps the shell's
+    /// standard input: job control is on, or the input is already a pipe or
+    /// a redirection (`{ cmd & } <file`, `cmd <file &`). Otherwise it reads
+    /// /dev/null, as POSIX asks and Bash does.
+    pub fn asyncKeepsStdin(self: *const Shell, redirects: []const proc.Redirection) bool {
+        if (self.job_control or self.options.monitor) return true;
+        return self.stdinRedirected(redirects);
+    }
+
+    /// Whether standard input, after `redirects`, differs from the input the
+    /// shell itself started with.
+    pub fn stdinRedirected(self: *const Shell, redirects: []const proc.Redirection) bool {
+        if (self.stdin_redirected or self.default_in != 0) return true;
+        for (redirects) |redirect| {
+            if (redirect.target == 0) return true;
+        }
+        return false;
+    }
+
     pub fn mayExecInPlace(self: *const Shell, stage: proc.Stage) bool {
         if (!self.exec_candidate) return false;
+        // Bash execs even with background jobs still running, which leaves
+        // them to a program that will never reap them: they stay zombies
+        // once they exit. Keeping the fork lets this shell reap them.
+        if (self.jobs.hasLiveProcesses()) return false;
         if (stage.exec == null or stage.child_fn != null) return false;
         if (stage.redirects.len != 0 and !self.subshell_process) return false;
         if (stage.stdio.in != 0 or stage.stdio.out != 1 or stage.stdio.err != 2) return false;
@@ -1873,6 +1927,7 @@ pub const Shell = struct {
     /// marks a job done, reports it and unsets a coprocess's variables at its
     /// own later points, which stay where they are. Called before forks.
     pub fn collectExits(self: *Shell) void {
+        self.reapDisowned();
         for (self.jobs.jobs.items) |*job| {
             if (job.state == .done or job.foreground or job.exits.len != job.pids.len) continue;
             for (job.pids, job.exits) |pid, *slot| {
@@ -1940,6 +1995,7 @@ pub const Shell = struct {
     /// children and would still see the finished jobs as running. Any other
     /// shell only collects the exits there (`collectExits`).
     pub fn reapForCommandString(self: *Shell) void {
+        self.reapDisowned();
         if (self.jobs.count() == 0) return;
         if (!self.command_string or self.interactive or self.job_control) return self.collectExits();
         self.reapJobs();

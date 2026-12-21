@@ -751,7 +751,8 @@ fn builtinWait(ctx: Ctx) u8 {
     while (index < ctx.argv.len) : (index += 1) {
         const spec = ctx.argv[index];
 
-        // A bare number is a job id, a pid belonging to a job, or a raw pid.
+        // A bare number is always a pid (a job's or a raw child's), never a
+        // job id: that takes `%N`, as in Bash.
         if (isDigits(spec)) {
             const number = std.fmt.parseInt(i32, spec, 10) catch {
                 ctx.errFmt("wsh: wait: {s}: no such job\n", .{spec});
@@ -764,15 +765,14 @@ fn builtinWait(ctx: Ctx) u8 {
                 continue;
             }
             if (pid_var) |name| ctx.sh.setVar(name, .{ .int = number }) catch {};
-            if (ctx.sh.jobs.findById(@intCast(number))) |job| {
-                status = waitJob(ctx, job);
-                continue;
-            }
             if (jobForPid(ctx, number)) |job| {
                 status = waitJob(ctx, job);
                 continue;
             }
-            if (ctx.sh.jobs.finishedStatus(number)) |remembered| {
+            if (std.mem.indexOfScalar(i32, ctx.sh.jobs.disowned.items, number) != null) {
+                // Bash does not wait for a disowned job's process: 0 at once.
+                status = 0;
+            } else if (ctx.sh.jobs.finishedStatus(number)) |remembered| {
                 status = remembered;
             } else if (proc.waitPid(number, 0)) |st| {
                 status = st.exitCode();

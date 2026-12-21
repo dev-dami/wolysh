@@ -179,7 +179,7 @@ pub fn disownBuiltin(ctx: Ctx) u8 {
         if (keep) {
             job.no_hup = true;
         } else {
-            ctx.sh.jobs.removeAt(ctx.sh.gpa, ctx.sh.jobs.indexOf(job).?);
+            ctx.sh.jobs.disownAt(ctx.sh.gpa, ctx.sh.jobs.indexOf(job).?);
         }
     }
     return status;
