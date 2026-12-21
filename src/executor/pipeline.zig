@@ -367,7 +367,7 @@ fn makeStage(
     const autoloadable = command.isAutoloadable(sh, argv[0]);
     if (autoloadable or command.isInternal(sh, argv[0])) {
         const payload = try arena.create(ChildPayload);
-        payload.* = .{ .sh = sh, .argv = argv, .command_runtime = runtime.command, .scope = scope, .autoload = autoloadable, .stdin_redirected = sh.stdinRedirected(redirects) };
+        payload.* = .{ .sh = sh, .argv = argv, .command_runtime = runtime.command, .scope = scope, .autoload = autoloadable, .stdin_redirected = sh.stdin_redirected };
         return .{
             .child_fn = childExecute,
             .child_ctx = payload,
@@ -427,6 +427,11 @@ fn launchCoproc(
     defer scope.restore();
     const prepared = redirect.apply(sh, arena, cmd, opened) catch |err| return runtime.expression_error(sh, err);
 
+    // The coprocess reads the shell's pipe, so an asynchronous command inside
+    // it keeps that input (`coproc { cat & wait; }`), as in Bash.
+    const stdin_was_redirected = sh.stdin_redirected;
+    sh.stdin_redirected = true;
+    defer sh.stdin_redirected = stdin_was_redirected;
     var stage: proc.Stage = undefined;
     const body = stageBody(arena, cmd) catch |err| return runtime.expression_error(sh, err);
     if (body) |statements| {
@@ -566,10 +571,15 @@ fn runSingle(
         sh.default_in = prepared.fds.in;
         sh.default_out = prepared.fds.out;
         sh.default_err = prepared.fds.err;
+        // A compound command's input redirection (`{ cat & wait; } <file`)
+        // stays with its asynchronous commands, as Bash's `stdin_redir`.
+        const stdin_was_redirected = sh.stdin_redirected;
+        sh.stdin_redirected = sh.stdinRedirected(prepared.redirects);
         defer {
             sh.default_in = saved.in;
             sh.default_out = saved.out;
             sh.default_err = saved.err;
+            sh.stdin_redirected = stdin_was_redirected;
         }
         if (cmd.compound) |compound| return runtime.run_compound(sh, compound);
         return runtime.run_statements(sh, cmd.group.?);

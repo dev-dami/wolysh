@@ -134,9 +134,11 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
   control (a script, `-c`, anything but an interactive shell or `set -m`)
   now reads `/dev/null` as standard input, as POSIX asks and Bash does, so
   `true && read x &` no longer competes with the script for its input. A
-  command whose input is redirected (`cmd < file &`, `{ cmd & } < file`) or
-  that sits in a pipeline after the first stage keeps it, and with job
-  control nothing changes. A script that relied on the old behaviour must
+  command whose input is redirected (`cmd < file &`, `{ cmd & } < file`),
+  that sits in a pipeline after the first stage or that runs in a coprocess
+  keeps it, and with job control nothing changes. As in Bash, a simple
+  command's redirection does not count for the commands it runs: inside
+  `f < file` a `cmd &` reads `/dev/null` and leaves the file to `f`. A script that relied on the old behaviour must
   redirect the input explicitly.
 - History suggestions are ranked by frecency and context instead of a fixed
   order of tiers. Among prefix matches wsh scores recency (halving every week),

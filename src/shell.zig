@@ -1862,9 +1862,13 @@ pub const Shell = struct {
     }
 
     /// Whether standard input, after `redirects`, differs from the input the
-    /// shell itself started with.
+    /// shell itself started with. A simple command's own redirection
+    /// (`f <file`, `eval 'cat &' <file`) sets `default_in` but does not
+    /// count, as in Bash, where only a compound command's redirection sets
+    /// `stdin_redir`: an asynchronous command inside `f` reads /dev/null and
+    /// leaves the file to `f`'s foreground readers.
     pub fn stdinRedirected(self: *const Shell, redirects: []const proc.Redirection) bool {
-        if (self.stdin_redirected or self.default_in != 0) return true;
+        if (self.stdin_redirected) return true;
         for (redirects) |redirect| {
             if (redirect.target == 0) return true;
         }

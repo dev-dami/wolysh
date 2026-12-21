@@ -435,8 +435,9 @@ reaped when they exit.
 In a shell without job control (a script, `-c`, anything but an interactive shell
 or `set -m`) a background command reads `/dev/null` as standard input, as POSIX
 asks and Bash does, unless its input is redirected (`cmd < file &`) or the shell's
-input is already a pipe or a redirection (later pipeline stages, `{ cmd & } < file`).
-With job control it keeps the terminal. `wsh -c` execs its last simple external
+input is already a pipe or a redirection (later pipeline stages, a coprocess,
+`{ cmd & } < file`). As in Bash, only a compound command's redirection counts:
+inside `f < file` a `cmd &` reads `/dev/null` and leaves the file to `f`. With job control it keeps the terminal. `wsh -c` execs its last simple external
 command as Bash does, but keeps the fork while a background process is running so
 the shell can reap it.
 

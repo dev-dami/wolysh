@@ -806,8 +806,30 @@ class BackgroundProcessTests(unittest.TestCase):
             "( (cat) & wait ) <in.txt",
             "echo piped | { true && cat & wait; }",
             "cat | cat & wait",
+            "if :; then cat & wait; fi <in.txt",
+            "f() { cat & wait; } <in.txt; f",
+            "f() { cat & wait; }; { f; } <in.txt",
         ):
             self.check(script)
+
+    def test_a_simple_command_redirection_does_not_reach_its_async_commands(self):
+        # Only a compound command's redirection sets Bash's `stdin_redir`:
+        # inside `f <file` an asynchronous command reads /dev/null, so the
+        # file stays for f's foreground readers.
+        for script in (
+            "f() { read x & wait; read y; echo \"y=$y\"; }; f <in.txt",
+            "f() { cat & wait; }; f <in.txt; echo end",
+            "f() { cat & wait; }; f <in.txt & wait; echo end",
+            "f() { cat & wait; }; f <in.txt | cat; echo end",
+            "f() { cat & wait; }; g() { f; }; g <in.txt; echo end",
+            "eval 'cat & wait' <in.txt; echo end",
+        ):
+            self.check(script)
+
+    def test_a_coprocess_keeps_its_pipe_for_its_async_commands(self):
+        # The coprocess reads the shell's pipe, so `cat &` inside it does too.
+        self.check('coproc { cat & wait; }; echo abc >&"${COPROC[1]}"; '
+                   'read -t 2 x <&"${COPROC[0]}"; echo "x=$x"')
 
 
 class NativeSyntaxTests(unittest.TestCase):
