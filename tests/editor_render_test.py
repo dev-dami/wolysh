@@ -624,11 +624,15 @@ class EditorRenderTests(unittest.TestCase):
         t = self.term(cols=40, history=["echo old"])
         t.type("echo cancelled")
         t.send(b"\x03")
-        t.wait(lambda s: s.lines()[s.y].startswith("$") and s.y > 0)
+        self.assertTrue(t.wait(lambda s: s.lines()[s.y].startswith("$") and s.y > 0),
+                        "Ctrl-C leaves the cancelled line on screen and a fresh prompt below it\n"
+                        + t.screen.dump())
         t.send(UP)
-        t.wait(lambda s: "$ echo cancelled" in s.lines()[s.y])
+        self.assertTrue(t.wait(lambda s: "$ echo cancelled" in s.lines()[s.y]),
+                        "the first Up recalls the line Ctrl-C cancelled\n" + t.screen.dump())
         t.send(UP)
-        t.wait(lambda s: "$ echo old" in s.lines()[s.y])
+        self.assertTrue(t.wait(lambda s: "$ echo old" in s.lines()[s.y]),
+                        "the second Up recalls the older history entry\n" + t.screen.dump())
 
     def test_glob_hint_counts_matches_and_a_suggestion_wins(self):
         t = self.term(cols=40, files=["a1.txt", "a2.txt", "a3.txt"])
