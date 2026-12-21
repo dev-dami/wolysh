@@ -167,6 +167,10 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
   while its supervisor still relays output for other processes in the
   group, and falls back to the held run lock where pidfds are not
   available, instead of saying the supervisor is gone.
+- The interactive shell stops a background workspace helper (`zig build -l`
+  for Tab) by signalling its supervisor through a pidfd, which then kills
+  its own group, instead of signalling the group id, which may belong to an
+  unrelated group once the supervisor has exited.
 - The session daemon no longer waits for the runs directory lock during
   housekeeping, so a paused `run rm` or `run status` cannot stall its
   sessions; the daemon retries the busy runs on its next pass.

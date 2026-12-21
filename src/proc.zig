@@ -876,6 +876,9 @@ fn supervise(stage: Stage, alive: i32, limit_ms: u64) noreturn {
     setHandler(.CHLD, linux.SIG.DFL);
     // A trailer written to a reader that is gone fails with EPIPE instead.
     setHandler(.PIPE, linux.SIG.IGN);
+    // The shell's stop request (`Background.finish`, by pidfd): SIGTERM's
+    // default would end only the supervisor and leave the program running.
+    setHandler(.TERM, onSupervisorAlarm);
     var keep = [_]i32{ stage.stdio.in, stage.stdio.out, stage.stdio.err, alive };
     var kept: usize = 0;
     for (keep) |fd| {
