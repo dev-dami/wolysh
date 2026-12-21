@@ -473,11 +473,23 @@ class WorkspaceTests(unittest.TestCase):
         lines = log.read_text().splitlines() if log.exists() else []
         return [int(line.split()[0]) for line in lines if line.split(" ", 1)[1:] == [args]]
 
+    def assert_tab_returned_before_listing(self, session, log, latency, what):
+        """Tab never waits for the slow `zig build` listing. The fake sleeps
+        2 s on it, so a Tab that returns inside 1.5 s, while the fake has not
+        yet written its `.done` marker, did not wait for it. The bound is not
+        tighter because Tab also makes one synchronous `zig --help` lookup
+        (the general 1 s helper timeout), which a loaded machine can slow."""
+        self.assertLess(latency, 1.5, f"Tab waited for {what}")
+        self.assertFalse(
+            pathlib.Path(f"{log}.done").exists(),
+            f"{what} had already finished when Tab returned",
+        )
+
     def test_a_slow_zig_build_list_never_holds_tab(self):
         session, log = self.slow_zig_session("sleep 2")
         # The probe `Q` echoes only once Tab is handled.
         latency = session.tab_latency(b"zig build \t")
-        self.assertLess(latency, 1.0, "Tab waited for zig build -l")
+        self.assert_tab_returned_before_listing(session, log, latency, "zig build -l")
         first = session.read_for(0.3)
         self.assertNotIn("glowstep", first)
         self.assertEqual(1, len(self.awaited_pids(log, "build -l")))
@@ -496,7 +508,7 @@ class WorkspaceTests(unittest.TestCase):
     def test_tab_after_zig_build_dash_never_holds_tab(self):
         session, log = self.slow_zig_session("sleep 2")
         latency = session.tab_latency(b"zig build --gl\t")
-        self.assertLess(latency, 1.0, "Tab waited for zig build --help")
+        self.assert_tab_returned_before_listing(session, log, latency, "zig build --help")
         self.assertEqual(1, len(self.awaited_pids(log, "build --help")))
         session.write(b"\x03")
         self.assertTrue(self.awaited_finish(log), "the listing never finished")
