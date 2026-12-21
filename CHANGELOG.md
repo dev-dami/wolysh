@@ -173,6 +173,11 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 - The highlighter no longer paints a valid closing `}`, `)`, `done` or `esac`
   on a continuation line as an error: the open-delimiter depth now carries
   from the earlier lines of a multi-line buffer.
+- `benchmarks/ux_bench.py` no longer reports its own latency as the shell's:
+  a startup sample starts before the fork and ends at the last byte of the
+  first prompt, a keystroke sample counts the whole render rather than the
+  first pty read, and a shell that finishes no run is left out instead of
+  reported with every metric empty.
 - `read x <&-` no longer panics (or misbehaves in release builds): it prints
   `read error: 0: Bad file descriptor` and returns 1, as Bash does. Terminal
   mode checks treat any error as "not a terminal".

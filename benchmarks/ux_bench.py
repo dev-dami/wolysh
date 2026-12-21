@@ -167,6 +167,10 @@ class Session:
             # Size the terminal before the shell starts, so its first frame
             # already has the width the run is measured at.
             fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
+            # The child runs the moment the fork returns, so the clock starts
+            # here: a prompt written before the parent resumes is startup time,
+            # not time spent reading a prompt that was already buffered.
+            spawned = time.perf_counter()
             pid = os.fork()
         except BaseException:
             os.close(master)
@@ -188,6 +192,7 @@ class Session:
         os.close(slave)
         self.pid = pid
         self.fd = master
+        self.spawned = spawned
 
     def read(self, timeout):
         ready, _, _ = select.select([self.fd], [], [], timeout)
@@ -202,17 +207,33 @@ class Session:
             self.eof = True
         return chunk
 
-    def drain(self, quiet=0.03, limit=2.0):
-        """Reads until the shell has written nothing for `quiet` seconds."""
+    def settle(self, quiet=0.03, limit=2.0):
+        """Reads until the shell has written nothing for `quiet` seconds.
+        Returns everything read and the time its last byte arrived, which is
+        None when nothing arrived: the quiet wait only confirms the shell has
+        stopped, so a sample taken from this method ends at that last byte."""
+        chunks = []
+        last = None
         deadline = time.perf_counter() + limit
         while time.perf_counter() < deadline:
-            if not self.read(quiet):
-                return
+            chunk = self.read(quiet)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            last = time.perf_counter()
+        return b"".join(chunks), last
 
-    def time(self, data, needle=None, timeout=WAIT):
+    def drain(self, quiet=0.03, limit=2.0):
+        """Reads until the shell has written nothing for `quiet` seconds and
+        throws what it read away."""
+        self.settle(quiet, limit)
+
+    def time(self, data, needle=None, timeout=WAIT, start=None):
         """Milliseconds from writing `data` until `needle` is drawn, or until
-        any output arrives when `needle` is None. Returns the output read."""
-        start = time.perf_counter()
+        any output arrives when `needle` is None. Returns the output read.
+        `start` dates the sample from before the shell was forked."""
+        if start is None:
+            start = time.perf_counter()
         try:
             os.write(self.fd, data)
         except OSError:
@@ -240,15 +261,19 @@ class Session:
 
 
 def measure_startup(session):
-    """Milliseconds from exec to the first prompt."""
+    """Milliseconds from fork and exec to the first prompt."""
+    start = session.spawned
     if session.shell == "wsh":
-        elapsed, _ = session.time(b"", PROMPT)
+        elapsed, _ = session.time(b"", PROMPT, start=start)
         return elapsed
-    start = time.perf_counter()
-    if session.time(b"", None) is None or session.eof:
+    elapsed, _ = session.time(b"", None, start=start)
+    if elapsed is None or session.eof:
         return None
-    session.drain(quiet=0.02)
-    return (time.perf_counter() - start) * 1000
+    # No prompt marker to stop at: the sample ends where the output ends. The
+    # quiet interval that confirms the shell has stopped is harness latency
+    # and is not part of what the user waits for, so use the last byte read.
+    _, last = session.settle(quiet=0.02)
+    return elapsed if last is None else (last - start) * 1000
 
 
 def measure_keystrokes(session):
@@ -264,6 +289,11 @@ def measure_keystrokes(session):
         if elapsed is None:
             return None
         latencies.append(elapsed)
+        # The editor can finish the frame in a later read than the one that
+        # carried the character, so take the rest of the response before
+        # counting: otherwise both counts follow the pty read boundaries.
+        rest, _ = session.settle(quiet=0.005)
+        output += rest
         drawn.append(len(output))
         clears.append(len(FULL_CLEAR.findall(output)))
     return {
@@ -353,6 +383,11 @@ def bench_shell(shell, binary, fixture, runs, warmup):
         for metric, value in samples.items():
             if value is not None:
                 collected[metric].append(value)
+    # Every run missed its first prompt, so there is nothing to report: an
+    # all-None result would reach main() as a measured shell and pass its
+    # "no shell could be measured" check.
+    if not any(collected.values()):
+        return None
     results = {}
     for metric in METRICS:
         summary = summarise(collected[metric])
