@@ -6,7 +6,8 @@
 //! regenerates whole on every change; an interactive shell loads it after the
 //! config, so it wins. The user's config is never written: `get` and `list`
 //! only scan its top-level `let NAME = value` lines, read-only, to say where
-//! a value comes from.
+//! a value comes from. A setting stored as a universal variable counts too:
+//! the shell loads the store first, so it applies unless either file sets it.
 
 const std = @import("std");
 const linux = std.os.linux;
@@ -15,6 +16,7 @@ const sys = @import("sys.zig");
 const history = @import("history.zig");
 const state = @import("agent/state.zig");
 const settings = @import("settings.zig");
+const universal = @import("universal.zig");
 const timed_lock = @import("timed_lock.zig");
 
 const Allocator = std.mem.Allocator;
@@ -107,7 +109,12 @@ fn usageError(arena: Allocator, comptime format: []const u8, args: anytype) u8 {
     return 2;
 }
 
-const Paths = struct { config: []const u8, settings: []const u8 };
+const Paths = struct {
+    config: []const u8,
+    settings: []const u8,
+    /// The universal store, which an interactive shell loads before both.
+    universal: ?[]const u8 = null,
+};
 
 fn dispatch(arena: Allocator, args: []const [:0]const u8, envp: Envp) Allocator.Error!u8 {
     const sub: []const u8 = if (args.len > 0) args[0] else "list";
@@ -120,6 +127,7 @@ fn dispatch(arena: Allocator, args: []const [:0]const u8, envp: Envp) Allocator.
     const paths: Paths = .{
         .config = try std.fmt.allocPrint(arena, "{s}/config", .{dir}),
         .settings = try std.fmt.allocPrint(arena, "{s}/" ++ settings.settings_file, .{dir}),
+        .universal = try universalPath(arena, envp),
     };
 
     if (eql(sub, "list")) {
@@ -172,6 +180,35 @@ fn configDir(arena: Allocator, envp: Envp) Allocator.Error!?[]const u8 {
     if (state.envLookup(envp, "XDG_CONFIG_HOME")) |dir| return try std.fmt.allocPrint(arena, "{s}/wsh", .{dir});
     const home = state.envLookup(envp, "HOME") orelse return null;
     return try std.fmt.allocPrint(arena, "{s}/.config/wsh", .{home});
+}
+
+/// The universal store, found as `universal.storePath` finds it: an empty
+/// XDG_CONFIG_HOME falls back to HOME there.
+fn universalPath(arena: Allocator, envp: Envp) Allocator.Error!?[]const u8 {
+    if (state.envLookup(envp, "XDG_CONFIG_HOME")) |dir| {
+        if (dir.len != 0) return try std.fmt.allocPrint(arena, "{s}/wsh/universal", .{dir});
+    }
+    const home = state.envLookup(envp, "HOME") orelse return null;
+    if (home.len == 0) return null;
+    return try std.fmt.allocPrint(arena, "{s}/.config/wsh/universal", .{home});
+}
+
+/// What the universal store sets, by setting. An interactive shell applies it
+/// before settings.wsh and the config, so either of those overrides it. A
+/// store that cannot be read sets nothing, as at startup.
+fn readUniversal(arena: Allocator, path: ?[]const u8) Allocator.Error!settings.Values {
+    var values: settings.Values = @splat(null);
+    const p = path orelse return values;
+    const z = try arena.dupeZ(u8, p);
+    const data = fs.readRegularChecked(arena, z, universal.max_store_bytes) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return values,
+    };
+    for (try universal.parse(arena, data)) |e| {
+        const s = settings.lookup(e.name) orelse continue;
+        values[@intFromEnum(s.id)] = e.value;
+    }
+    return values;
 }
 
 /// The whole of `path` (empty when missing), or null after saying why it
@@ -301,30 +338,34 @@ const Source = union(enum) {
     wsh_config,
     config_line: usize,
     computed_line: usize,
+    universal,
     default,
 };
 
-fn effective(arena: Allocator, s: settings.Setting, own: settings.Values, hits: settings.Hits) Allocator.Error!Effective {
+fn effective(arena: Allocator, s: settings.Setting, own: settings.Values, hits: settings.Hits, stored: settings.Values) Allocator.Error!Effective {
     const i = @intFromEnum(s.id);
     if (own[i]) |v| return .{ .value = v, .source = .wsh_config };
     if (hits[i]) |found| {
         if (!found.literal) return .{ .value = "", .source = .{ .computed_line = found.line } };
         return .{ .value = try settings.unescape(arena, found), .source = .{ .config_line = found.line } };
     }
+    if (stored[i]) |v| return .{ .value = v, .source = .universal };
     return .{ .value = s.default, .source = .default };
 }
 
 fn list(arena: Allocator, paths: Paths) Allocator.Error!u8 {
     const own = (try readSettings(arena, paths.settings)) orelse return 1;
     const hits = try scanUserConfig(arena, paths.config);
+    const stored = try readUniversal(arena, paths.universal);
     var out: std.ArrayList(u8) = .empty;
     try out.print(arena, "{s:<18} {s:<10} {s:<12} {s:<9} {s}\n", .{ "NAME", "VALUE", "FROM", "DEFAULT", "DESCRIPTION" });
     for (settings.all) |s| {
-        const e = try effective(arena, s, own.values, hits);
+        const e = try effective(arena, s, own.values, hits, stored);
         const from = switch (e.source) {
             .wsh_config => "wsh config",
             .config_line => |n| try std.fmt.allocPrint(arena, "line {d}", .{n}),
             .computed_line => |n| try std.fmt.allocPrint(arena, "line {d}", .{n}),
+            .universal => "universal",
             .default => "default",
         };
         const shown: []const u8 = switch (e.source) {
@@ -347,11 +388,14 @@ fn get(arena: Allocator, paths: Paths, setting: settings.Setting) Allocator.Erro
     const own = (try readSettings(arena, paths.settings)) orelse return 1;
     // settings.wsh wins, so the user's config need not even be opened.
     const hits: settings.Hits = if (own.values[@intFromEnum(setting.id)] != null) @splat(null) else try scanUserConfig(arena, paths.config);
-    const e = try effective(arena, setting, own.values, hits);
+    const i = @intFromEnum(setting.id);
+    const stored: settings.Values = if (own.values[i] != null or hits[i] != null) @splat(null) else try readUniversal(arena, paths.universal);
+    const e = try effective(arena, setting, own.values, hits, stored);
     const source = switch (e.source) {
         .wsh_config => "(set by wsh config)",
         .config_line => |n| try std.fmt.allocPrint(arena, "(config line {d})", .{n}),
         .computed_line => |n| try std.fmt.allocPrint(arena, "(computed in config line {d})", .{n}),
+        .universal => "(universal variable)",
         .default => "(default)",
     };
     if (e.source != .computed_line) {

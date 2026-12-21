@@ -142,6 +142,20 @@ class ConfigCommandTests(unittest.TestCase):
         self.assertNotIn("git_prompt", self.settings.read_text())
         self.assertIn("not set by wsh config", self.wsh("unset", "git_prompt").stdout)
 
+    def test_get_reports_a_setting_stored_as_a_universal_variable(self):
+        store = self.home / "cfg" / "wsh" / "universal"
+        store.parent.mkdir(parents=True, exist_ok=True)
+        store.write_text("-\tworkspace_exec\ttrue\n")
+        r = self.wsh("get", "workspace_exec")
+        self.assertEqual((r.stdout, r.stderr), ("true\n", "(universal variable)\n"))
+        row = [l.split() for l in self.wsh().stdout.splitlines() if l.startswith("workspace_exec")][0]
+        self.assertEqual(row[1:3], ["true", "universal"])
+        self.assertEqual(self.interactive('echo "$workspace_exec"').stdout, "true\n")
+        # settings.wsh and the config are loaded after the store and win.
+        self.wsh("set", "workspace_exec", "false")
+        r = self.wsh("get", "workspace_exec")
+        self.assertEqual((r.stdout, r.stderr), ("false\n", "(set by wsh config)\n"))
+
     def test_the_user_config_is_never_written(self):
         examples = (ROOT / "examples" / "config").read_text()
         configs = {

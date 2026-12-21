@@ -169,6 +169,9 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 - A running `wsh run wait NAME` stops with "removed while waiting" when its
   run is replaced by a new run of the same name, instead of reporting the
   new run's status.
+- `wsh config get` and `wsh config list` report a setting stored as a
+  universal variable (`universal workspace_exec=true`) with its value and
+  `universal` as the source, instead of the default.
 - `read x <&-` no longer panics (or misbehaves in release builds): it prints
   `read error: 0: Bad file descriptor` and returns 1, as Bash does. Terminal
   mode checks treat any error as "not a terminal".
