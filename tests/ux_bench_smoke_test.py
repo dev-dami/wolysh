@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Checks the interactive benchmark runs and reports every metric."""
+import importlib.util
 import json
 import os
 import pathlib
@@ -62,6 +63,34 @@ class UxBenchSmokeTest(unittest.TestCase):
         self.assertIn("completion_cold", result.stdout)
         self.assertIn("verdict", result.stdout)
         self.assertTrue("PASS" in result.stdout or "FAIL" in result.stdout, result.stdout)
+
+
+class UxBenchResultTest(unittest.TestCase):
+    """The harness must not report a shell whose runs produced no numbers."""
+
+    def setUp(self):
+        spec = importlib.util.spec_from_file_location("ux_bench", BENCH)
+        self.module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.module)
+        self.measure_run = self.module.measure_run
+
+    def tearDown(self):
+        self.module.measure_run = self.measure_run
+
+    def result(self, samples):
+        self.module.measure_run = lambda *args: samples
+        # starts_ok only runs the binary with `-c :`, which /bin/true ignores.
+        return self.module.bench_shell("wsh", pathlib.Path("/bin/true"), None, runs=2, warmup=0)
+
+    def test_a_shell_whose_every_run_misses_is_not_reported(self):
+        self.assertIsNone(self.result(None))
+
+    def test_a_partial_run_keeps_the_metrics_it_has(self):
+        samples = {metric: (1.0 if metric == "startup" else None) for metric in self.module.METRICS}
+        result = self.result(samples)
+        self.assertIsNotNone(result)
+        self.assertEqual(result["metrics"]["startup"]["median"], 1.0)
+        self.assertIsNone(result["metrics"]["keystroke"])
 
 
 if __name__ == "__main__":

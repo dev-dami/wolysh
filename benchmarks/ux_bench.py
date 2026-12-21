@@ -383,6 +383,11 @@ def bench_shell(shell, binary, fixture, runs, warmup):
         for metric, value in samples.items():
             if value is not None:
                 collected[metric].append(value)
+    # Every run missed its first prompt, so there is nothing to report: an
+    # all-None result would reach main() as a measured shell and pass its
+    # "no shell could be measured" check.
+    if not any(collected.values()):
+        return None
     results = {}
     for metric in METRICS:
         summary = summarise(collected[metric])
