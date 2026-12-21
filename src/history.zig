@@ -1555,7 +1555,9 @@ test "history -w keeps the branch of entries loaded from the file" {
     const a = std.testing.allocator;
     var dir: TestDir = .{};
     try dir.init("wbranch");
-    const path = try dir.file("history");
+    // `file` reuses one buffer, so the first path needs its own copy.
+    const path = try a.dupe(u8, try dir.file("history"));
+    defer a.free(path);
     const copy = try dir.file("copy");
     defer dir.deinit(&.{ "history", "copy" });
     var w = History{};
