@@ -736,19 +736,38 @@ pub fn supervisorTrailer(buf: *[8]u8, code: u8) []const u8 {
 var supervisor_leads_group = false;
 /// The program the supervisor started, 0 until it has one.
 var supervisor_child: i32 = 0;
+/// A pidfd for `supervisor_child`, -1 until it has one. Once the program is
+/// reaped its pid may belong to an unrelated process, but a signal through
+/// the pidfd still reaches only the program (or nothing, ESRCH).
+var supervisor_pidfd: i32 = -1;
 
-/// What the supervisor's cleanup sends SIGKILL to: its whole group (0) when
-/// it leads that group, else only the program it started, null when there
-/// is none yet.
-fn supervisorKillTarget(leads_group: bool, child: i32) ?i32 {
-    if (leads_group) return 0;
-    if (child > 0) return child;
+const KillTarget = union(enum) {
+    /// The supervisor's whole process group.
+    group,
+    /// The program, through its pidfd.
+    pidfd: i32,
+    /// The program by pid: only before the pidfd exists, while the program
+    /// is not yet reaped and so still owns the pid.
+    pid: i32,
+};
+
+/// What the supervisor's cleanup sends SIGKILL to: its whole group when it
+/// leads that group, else only the program it started, through the pidfd
+/// once there is one, never a pid it has reaped. Null when there is none yet.
+fn supervisorKillTarget(leads_group: bool, child: i32, pidfd: i32) ?KillTarget {
+    if (leads_group) return .group;
+    if (pidfd >= 0) return .{ .pidfd = pidfd };
+    if (child > 0) return .{ .pid = child };
     return null;
 }
 
 fn killSupervised() void {
-    const target = supervisorKillTarget(supervisor_leads_group, supervisor_child) orelse return;
-    _ = linux.kill(target, .KILL);
+    const target = supervisorKillTarget(supervisor_leads_group, supervisor_child, supervisor_pidfd) orelse return;
+    switch (target) {
+        .group => _ = linux.kill(0, .KILL),
+        .pidfd => |fd| _ = linux.pidfd_send_signal(fd, .KILL, null, 0),
+        .pid => |pid| _ = linux.kill(pid, .KILL),
+    }
 }
 
 /// Kills the caller's whole process group, the caller included, or only
@@ -834,6 +853,9 @@ fn supervise(stage: Stage, alive: i32, limit_ms: u64) noreturn {
 
     const pidfd_rc = linux.pidfd_open(child, 0);
     if (linux.errno(pidfd_rc) != .SUCCESS) killOwnGroup();
+    // From here on cleanup signals the pidfd: after `wait4` below the pid is
+    // free for reuse, and the trailer write or the alarm may still kill.
+    supervisor_pidfd = @intCast(pidfd_rc);
     var fds = [_]linux.pollfd{
         .{ .fd = @intCast(pidfd_rc), .events = linux.POLL.IN, .revents = 0 },
         .{ .fd = alive, .events = linux.POLL.IN, .revents = 0 },
@@ -1066,11 +1088,29 @@ test "trap '' CHLD keeps the shell's SIGCHLD at its default" {
 }
 
 test "the supervisor kills its group only when it leads that group" {
-    try std.testing.expectEqual(@as(?i32, 0), supervisorKillTarget(true, 0));
-    try std.testing.expectEqual(@as(?i32, 0), supervisorKillTarget(true, 4242));
+    try std.testing.expectEqual(@as(?KillTarget, .group), supervisorKillTarget(true, 0, -1));
+    try std.testing.expectEqual(@as(?KillTarget, .group), supervisorKillTarget(true, 4242, 7));
     // Still in the shell's group: never `kill(0)`, only the program.
-    try std.testing.expectEqual(@as(?i32, 4242), supervisorKillTarget(false, 4242));
-    try std.testing.expectEqual(@as(?i32, null), supervisorKillTarget(false, 0));
+    try std.testing.expectEqual(@as(?KillTarget, .{ .pid = 4242 }), supervisorKillTarget(false, 4242, -1));
+    try std.testing.expectEqual(@as(?KillTarget, null), supervisorKillTarget(false, 0, -1));
+}
+
+test "the supervisor signals its reaped program only through the pidfd" {
+    // Once the pidfd exists the program may be reaped and its pid reused,
+    // so the bare pid is never a target again.
+    try std.testing.expectEqual(@as(?KillTarget, .{ .pidfd = 7 }), supervisorKillTarget(false, 4242, 7));
+
+    // A pidfd of a reaped child signals nothing, where its old pid might.
+    const rc = linux.fork();
+    if (rc == 0) linux.exit(0);
+    const child: i32 = @intCast(rc);
+    const fd_rc = linux.pidfd_open(child, 0);
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(fd_rc));
+    const fd: i32 = @intCast(fd_rc);
+    defer _ = linux.close(fd);
+    var status: u32 = 0;
+    while (linux.errno(linux.wait4(child, &status, 0, null)) == .INTR) {}
+    try std.testing.expectEqual(linux.E.SRCH, linux.errno(linux.pidfd_send_signal(fd, .KILL, null, 0)));
 }
 
 test "recording entry dispositions skips signals that cannot have handlers" {
