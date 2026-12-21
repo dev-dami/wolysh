@@ -1724,6 +1724,33 @@ pub const Shell = struct {
 
     /// `reapJobs` without the coprocess cleanup, optionally leaving the
     /// foreground job to its own wait.
+        self.reapDisowned();
+    }
+
+    /// Reaps the processes of disowned jobs that have exited, as Bash does.
+    fn reapDisowned(self: *Shell) void {
+        const list = &self.jobs.disowned;
+        var i: usize = 0;
+        while (i < list.items.len) {
+            const pid = list.items[i];
+            var wstatus: u32 = 0;
+            const rc = linux.waitpid(pid, &wstatus, linux.W.NOHANG);
+            switch (linux.errno(rc)) {
+                .INTR => continue,
+                .SUCCESS => {
+                    if (rc == 0) {
+                        i += 1;
+                        continue;
+                    }
+                    // Bash keeps no status for a disowned job: `wait $pid`
+                    // reports 0, as it does while the process still runs.
+                    self.jobs.rememberPid(pid, 0);
+                },
+                // Reaped elsewhere (`wait $pid`) or not ours any more.
+                else => {},
+            }
+            _ = list.swapRemove(i);
+        }
     fn reapJobStates(self: *Shell, skip_foreground: bool) void {
         for (self.jobs.jobs.items) |*job| {
             if (job.state == .done or (skip_foreground and job.foreground)) continue;
@@ -1900,6 +1927,7 @@ pub const Shell = struct {
     /// The status of `job.pids[idx]`: the exit `collectExits` kept, else
     /// what `waitpid` with `flags` returns.
     fn takeExit(job: *jobs.Job, idx: usize, flags: u32) ?proc.Status {
+        self.reapDisowned();
         if (idx < job.exits.len) {
             if (job.exits[idx]) |kept| {
                 job.exits[idx] = null;
@@ -1959,6 +1987,7 @@ pub const Shell = struct {
             // A newer coprocess under the same name owns the variables now.
             const current = (self.vars.get(pid_name) orelse continue).asInt() orelse continue;
             if (current != entry.pid) continue;
+        self.reapDisowned();
             if (self.vars.get(entry.name)) |ends| switch (ends) {
                 .list => |items| for (items) |item| {
                     const number = item.asInt() orelse continue;

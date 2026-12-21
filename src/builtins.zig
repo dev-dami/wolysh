@@ -769,7 +769,10 @@ fn builtinWait(ctx: Ctx) u8 {
                 status = waitJob(ctx, job);
                 continue;
             }
-            if (ctx.sh.jobs.finishedStatus(number)) |remembered| {
+            if (std.mem.indexOfScalar(i32, ctx.sh.jobs.disowned.items, number) != null) {
+                // Bash does not wait for a disowned job's process: 0 at once.
+                status = 0;
+            } else if (ctx.sh.jobs.finishedStatus(number)) |remembered| {
                 status = remembered;
             } else if (proc.waitPid(number, 0)) |st| {
                 status = st.exitCode();
