@@ -163,6 +163,12 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ### Fixed
 
+- A `{varname}` redirection on an external command no longer leaks a
+  descriptor in the shell.
+- A redirection that fails (`cmd {v}>file <missing`) now closes the
+  `{varname}` descriptors and any other descriptors the command had already
+  opened, and leaves `v` as it was, instead of leaking them in the shell.
+
 - `/dev/stdin`, `/dev/stdout`, `/dev/stderr` and `/dev/fd/N` in a redirection
   follow the shell's own descriptors, as in Bash: `f(){ cat </dev/stdin; }; f
   <file` and `read x </dev/stdin` inside a function or group now read the

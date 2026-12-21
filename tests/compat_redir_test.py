@@ -161,6 +161,23 @@ class RedirectCompatibilityTests(unittest.TestCase):
     def test_named_descriptor_sees_the_commands_own_descriptors(self):
         self.same_as_bash("true 4>f {v}>&4\necho rc=$?\ntrue 4>f {w}>/dev/fd/4\necho rc=$?\n")
 
+    def test_failed_redirection_after_a_named_descriptor_leaks_no_fd(self):
+        script = (
+            "n(){ c=0; for f in /proc/$$/fd/*; do case ${f##*/} in 1[0-9]) c=$((c+1));; esac; done; echo $c; }\n"
+            "before=$(n)\n"
+            "for i in 1 2 3; do\n"
+            "  /bin/true {v}>/dev/null </nonexistent 2>/dev/null\n"
+            "  : {w}>/dev/null </nonexistent 2>/dev/null\n"
+            "  /bin/true {x}>/dev/null 3>/dev/null </nonexistent 2>/dev/null\n"
+            "done\n"
+            "echo grew=$(( $(n) - before ))\n"
+            "echo \"[${v-unset}]\"\n"
+        )
+        result = run_shell(script)
+        self.assertIn(b"grew=0\n", result.stdout, result.stderr)
+        # Bash drops the variable for an external command.
+        self.assertIn(b"[unset]", result.stdout)
+
     def test_dev_stdout_in_a_piped_stage_leaves_the_shells_file_alone(self):
         # The stage's fd 1 is the pipe, so Bash truncates nothing the shell's
         # own stdout points at.

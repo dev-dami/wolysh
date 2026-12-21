@@ -188,6 +188,10 @@ pub fn apply(
     const floor = tempFloor(cmd.redirects);
     var actions: std.ArrayList(proc.Redirection) = .empty;
     var named: std.ArrayList(Named) = .empty;
+    // A later redirection may fail (`{v}>file <missing`): nothing is returned
+    // for the caller to release, so give back what was allocated so far. Bash
+    // forks first, so the shell keeps neither the descriptor nor `v`.
+    errdefer releaseNamed(sh, named.items);
 
     for (cmd.redirects) |redirect| {
         if (redirect.fd_var.len != 0) {
