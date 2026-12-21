@@ -61,7 +61,31 @@ pub const Redirection = struct {
     target: i32,
     source: i32,
     close_source: bool = false,
+    /// A `/dev/stdout`-style path names the descriptor the stage itself has
+    /// once its pipes and earlier redirections are in place, which the parent
+    /// cannot see. When set, the child opens `/proc/self/fd/<reopen>` with
+    /// `reopen_flags` and puts the result on `target`; `source`, opened by the
+    /// parent against its own descriptors, is the fallback if that fails.
+    reopen: i32 = -1,
+    reopen_flags: u32 = 0,
 };
+
+/// Puts one redirection in place in a forked child.
+fn applyRedirection(redirect: Redirection) void {
+    if (redirect.reopen >= 0) reopen: {
+        var buf: [40]u8 = undefined;
+        const path = std.fmt.bufPrintZ(&buf, "/proc/self/fd/{d}", .{redirect.reopen}) catch break :reopen;
+        const rc = linux.openat(linux.AT.FDCWD, path.ptr, @bitCast(redirect.reopen_flags), 0o644);
+        if (linux.errno(rc) != .SUCCESS) break :reopen;
+        const fd: i32 = @intCast(rc);
+        sys.dup2(fd, redirect.target);
+        if (fd != redirect.target) sys.closeFd(fd);
+        if (redirect.close_source) sys.closeFd(redirect.source);
+        return;
+    }
+    sys.dup2(redirect.source, redirect.target);
+    if (redirect.close_source) sys.closeFd(redirect.source);
+}
 
 pub const LaunchOptions = struct {
     /// Put the job in its own process group. Real job control needs this;
@@ -545,10 +569,7 @@ fn childRun(stage: Stage, fd_in: i32, fd_out: i32, pipes: []const [2]i32, group:
     }
     for (stage.close_in_child) |fd| _ = linux.close(fd);
 
-    for (stage.redirects) |redirect| {
-        sys.dup2(redirect.source, redirect.target);
-        if (redirect.close_source) sys.closeFd(redirect.source);
-    }
+    for (stage.redirects) |redirect| applyRedirection(redirect);
 
     if (stage.child_fn) |f| f(stage.child_ctx.?);
 
@@ -573,10 +594,7 @@ pub fn execReplace(e: *const Exec) noreturn {
 pub fn execInPlace(stage: Stage) u8 {
     for (stage.close_in_child) |fd| _ = linux.close(fd);
     // Only a subshell's last command has any: the shell is a forked child.
-    for (stage.redirects) |redirect| {
-        sys.dup2(redirect.source, redirect.target);
-        if (redirect.close_source) sys.closeFd(redirect.source);
-    }
+    for (stage.redirects) |redirect| applyRedirection(redirect);
     resetSignals();
     return tryExec(stage.exec.?);
 }

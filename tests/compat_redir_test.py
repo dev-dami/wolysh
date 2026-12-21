@@ -126,6 +126,18 @@ class RedirectCompatibilityTests(unittest.TestCase):
             "v(){ echo both 2>/dev/stdout >&2; }\nv 2>&1 >/dev/null | cat\n"
         )
 
+    def test_dev_fd_in_a_pipeline_stage_follows_the_pipe(self):
+        self.same_as_bash("/bin/echo x 3>&1 >/dev/fd/3 | wc -c\n/bin/echo y 3>&1 >/dev/stdout | wc -c\n")
+
+    def test_dev_fd_of_a_descriptor_closed_by_the_command_fails(self):
+        self.same_as_bash("exec 3>f\n/bin/echo hi 3>&- 1>/dev/fd/3\necho rc=$?\ncat f\n")
+
+    def test_noclobber_error_names_the_path_as_written(self):
+        self.same_as_bash("echo old >f\n{ set -C; echo a >/dev/stdout; echo rc=$?; } >f\ncat f\n")
+
+    def test_named_descriptor_sees_the_commands_own_descriptors(self):
+        self.same_as_bash("true 4>f {v}>&4\necho rc=$?\ntrue 4>f {w}>/dev/fd/4\necho rc=$?\n")
+
     # --- exec ----------------------------------------------------------------
 
     def test_exec_keeps_a_numbered_descriptor_open(self):

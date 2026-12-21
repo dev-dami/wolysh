@@ -934,8 +934,20 @@ pub const Shell = struct {
                 // runs the trap once for each; here background children are
                 // reaped now, and the kernel's coalesced signal is expanded
                 // to one run per child reaped since the last run.
-                self.reapJobs();
-                var runs = proc.takeReapedCount();
+                //
+                // The pending bit is cleared before each reap, so an exit that
+                // lands after the bit was taken is reaped and counted here
+                // and its own bit is dropped by the next round, not left to
+                // run the fallback a second time for the same child. Traps
+                // run only after the rounds, so a trap that starts children
+                // cannot keep them going.
+                var runs: u32 = 0;
+                while (true) {
+                    discardPendingSignal(sig);
+                    self.reapJobs();
+                    runs += proc.takeReapedCount();
+                    if (!signalPending(sig)) break;
+                }
                 if (runs == 0) runs = 1;
                 while (runs > 0) : (runs -= 1) strict.signalArrived(self, sig);
                 continue;

@@ -60,6 +60,13 @@ pub const Prepared = struct {
     }
 };
 
+/// What the child must reopen itself when the path named one of the shell's
+/// descriptors (`/dev/stdout`, `/dev/fd/N`): see `proc.Redirection.reopen`.
+const Reopen = struct {
+    fd: i32 = -1,
+    flags: u32 = 0,
+};
+
 const SavedFd = struct { fd: i32, saved: i32, cloexec: bool };
 
 pub const Saved = struct {
@@ -145,7 +152,7 @@ pub fn apply(
 
     for (cmd.redirects) |redirect| {
         if (redirect.fd_var.len != 0) {
-            try openNamed(sh, arena, redirect);
+            try openNamed(sh, arena, redirect, &map);
             continue;
         }
         const target_fd = redirect.targetFd();
@@ -156,9 +163,10 @@ pub fn apply(
             continue;
         }
 
-        const source = try openTarget(sh, arena, redirect, floor, &map);
+        var reopen: Reopen = .{};
+        const source = try openTarget(sh, arena, redirect, floor, &map, &reopen);
         try opened.append(arena, source);
-        try bind(arena, &map, &actions, target_fd, source);
+        try bind(arena, &map, &actions, target_fd, source, reopen);
     }
 
     return .{ .fds = current(&map), .redirects = try actions.toOwnedSlice(arena), .high = try map.high(arena) };
@@ -167,9 +175,9 @@ pub fn apply(
 /// Dups `source` onto `target_fd` in the child, then releases the temporary
 /// descriptor immediately: later duplications name a descriptor by its
 /// logical number, which the child has already put in place by then.
-fn bind(arena: std.mem.Allocator, map: *Map, actions: *std.ArrayList(proc.Redirection), target_fd: i32, source: i32) Error!void {
+fn bind(arena: std.mem.Allocator, map: *Map, actions: *std.ArrayList(proc.Redirection), target_fd: i32, source: i32, reopen: Reopen) Error!void {
     try map.set(arena, target_fd, source);
-    try actions.append(arena, .{ .target = target_fd, .source = source });
+    try actions.append(arena, .{ .target = target_fd, .source = source, .reopen = reopen.fd, .reopen_flags = reopen.flags });
     try actions.append(arena, .{ .target = source, .source = source, .close_source = true });
 }
 
@@ -188,9 +196,10 @@ fn duplicate(
     const text = try expand_mod.expandLiteral(sh, arena, redirect.target);
     const spec = parseDupTarget(text) orelse {
         if (redirect.kind != .out_dup or target_fd != 1) return reportAmbiguous(sh, text);
-        const source = try openPath(sh, arena, .out, text, floor, map);
+        var reopen: Reopen = .{};
+        const source = try openPath(sh, arena, .out, text, floor, map, &reopen);
         try opened.append(arena, source);
-        try bind(arena, map, actions, 1, source);
+        try bind(arena, map, actions, 1, source, reopen);
         try map.set(arena, 2, source);
         try actions.append(arena, .{ .target = 2, .source = 1 });
         return;
@@ -241,7 +250,7 @@ fn closeLogical(
     if (err != .SUCCESS) return reportFd(sh, fd, errnoText(err));
     const source = try moveAbove(sh, @intCast(rc), floor);
     try opened.append(arena, source);
-    try bind(arena, map, actions, fd, source);
+    try bind(arena, map, actions, fd, source, .{});
 }
 
 fn current(map: *const Map) Fds {
@@ -333,7 +342,7 @@ pub fn errnoText(err: linux.E) []const u8 {
 
 /// Opens the file, here-document or here-string a redirection names, as a
 /// close-on-exec descriptor at or above `floor`.
-fn openTarget(sh: *Shell, arena: std.mem.Allocator, redirect: ast.Redirect, floor: i32, map: ?*const Map) Error!i32 {
+fn openTarget(sh: *Shell, arena: std.mem.Allocator, redirect: ast.Redirect, floor: i32, map: ?*const Map, reopen: ?*Reopen) Error!i32 {
     switch (redirect.kind) {
         .here_doc, .here_string => {
             const body = if (redirect.kind == .here_doc)
@@ -348,7 +357,7 @@ fn openTarget(sh: *Shell, arena: std.mem.Allocator, redirect: ast.Redirect, floo
         },
         else => {
             const path = try expand_mod.expandLiteral(sh, arena, redirect.target);
-            return openPath(sh, arena, redirect.kind, path, floor, map);
+            return openPath(sh, arena, redirect.kind, path, floor, map, reopen);
         },
     }
 }
@@ -359,7 +368,7 @@ fn openTarget(sh: *Shell, arena: std.mem.Allocator, redirect: ast.Redirect, floo
 /// friends), so the literal path would reach the process's real descriptor
 /// instead. Reopen through `/proc/self/fd` on the descriptor the logical one
 /// stands for, which keeps open-by-path semantics (pipes, truncation).
-fn specialFdPath(sh: *const Shell, arena: std.mem.Allocator, map: ?*const Map, path: []const u8) Error!?[:0]const u8 {
+fn specialFdPath(sh: *Shell, arena: std.mem.Allocator, map: ?*const Map, path: []const u8) Error!?SpecialFd {
     const logical: i32 = if (std.mem.eql(u8, path, "/dev/stdin"))
         0
     else if (std.mem.eql(u8, path, "/dev/stdout"))
@@ -370,6 +379,16 @@ fn specialFdPath(sh: *const Shell, arena: std.mem.Allocator, map: ?*const Map, p
         parseFd(path["/dev/fd/".len..]) orelse return null
     else
         return null;
+    // A descriptor this command closed (`3>&- >/dev/fd/3`) is not the parent's
+    // descriptor of that number any more; as in Bash the open fails.
+    if (map) |m| {
+        if (m.get(logical)) |entry| {
+            if (entry < 0) {
+                reportPath(sh, path, "No such file or directory");
+                return error.ExecutionFailed;
+            }
+        }
+    }
     const actual = if (map) |m| (m.resolve(logical) orelse switch (logical) {
         0, 1, 2 => shellFd(sh, logical),
         else => return null,
@@ -377,11 +396,14 @@ fn specialFdPath(sh: *const Shell, arena: std.mem.Allocator, map: ?*const Map, p
         0, 1, 2 => shellFd(sh, logical),
         else => return null,
     };
-    return try std.fmt.allocPrintSentinel(arena, "/proc/self/fd/{d}", .{actual}, 0);
+    return .{ .path = try std.fmt.allocPrintSentinel(arena, "/proc/self/fd/{d}", .{actual}, 0), .logical = logical };
 }
 
-fn openPath(sh: *Shell, arena: std.mem.Allocator, kind: ast.RedirectKind, path: []const u8, floor: i32, map: ?*const Map) Error!i32 {
-    const z = (try specialFdPath(sh, arena, map, path)) orelse try arena.dupeZ(u8, path);
+const SpecialFd = struct { path: [:0]const u8, logical: i32 };
+
+fn openPath(sh: *Shell, arena: std.mem.Allocator, kind: ast.RedirectKind, path: []const u8, floor: i32, map: ?*const Map, reopen: ?*Reopen) Error!i32 {
+    const special = try specialFdPath(sh, arena, map, path);
+    const z = if (special) |s| s.path else try arena.dupeZ(u8, path);
     const base: linux.O = .{ .CLOEXEC = true };
     var flags = base;
     switch (kind) {
@@ -396,7 +418,7 @@ fn openPath(sh: *Shell, arena: std.mem.Allocator, kind: ast.RedirectKind, path: 
             flags.APPEND = true;
         },
         .out, .err_out, .out_dup => {
-            if (sh.options.noclobber) return openNoClobber(sh, z, floor);
+            if (sh.options.noclobber) return finishSpecial(openNoClobber(sh, z, path, floor), special, reopen, flags, .out);
             flags.ACCMODE = .WRONLY;
             flags.CREAT = true;
             flags.TRUNC = true;
@@ -413,12 +435,33 @@ fn openPath(sh: *Shell, arena: std.mem.Allocator, kind: ast.RedirectKind, path: 
         reportPath(sh, path, errnoText(err));
         return error.ExecutionFailed;
     }
-    return moveAbove(sh, @intCast(rc), floor);
+    return finishSpecial(moveAbove(sh, @intCast(rc), floor), special, reopen, flags, kind);
+}
+
+/// Tells the caller to have the child reopen the descriptor a special path
+/// named, against the child's own descriptors. The child never creates or
+/// truncates: the parent's open already did.
+fn finishSpecial(result: Error!i32, special: ?SpecialFd, reopen: ?*Reopen, flags: linux.O, kind: ast.RedirectKind) Error!i32 {
+    const fd = try result;
+    const note = reopen orelse return fd;
+    const info = special orelse return fd;
+    var child = flags;
+    child.CREAT = false;
+    child.TRUNC = false;
+    child.EXCL = false;
+    child.CLOEXEC = false;
+    switch (kind) {
+        .in, .in_dup => child.ACCMODE = .RDONLY,
+        .read_write => child.ACCMODE = .RDWR,
+        else => child.ACCMODE = .WRONLY,
+    }
+    note.* = .{ .fd = info.logical, .flags = @bitCast(child) };
+    return fd;
 }
 
 /// `set -C`: `>` creates a new file but refuses to truncate an existing
 /// regular one. Devices such as /dev/null stay writable.
-fn openNoClobber(sh: *Shell, z: [:0]const u8, floor: i32) Error!i32 {
+fn openNoClobber(sh: *Shell, z: [:0]const u8, path: []const u8, floor: i32) Error!i32 {
     const create: linux.O = .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true, .CLOEXEC = true };
     const rc = linux.openat(linux.AT.FDCWD, z.ptr, create, 0o644);
     var err = linux.errno(rc);
@@ -428,14 +471,14 @@ fn openNoClobber(sh: *Shell, z: [:0]const u8, floor: i32) Error!i32 {
         if (linux.errno(linux.statx(linux.AT.FDCWD, z.ptr, 0, .{ .TYPE = true, .MODE = true }, &st)) == .SUCCESS and
             st.mode & linux.S.IFMT == linux.S.IFREG)
         {
-            reportPath(sh, z, "cannot overwrite existing file");
+            reportPath(sh, path, "cannot overwrite existing file");
             return error.ExecutionFailed;
         }
         const existing = linux.openat(linux.AT.FDCWD, z.ptr, .{ .ACCMODE = .WRONLY, .CLOEXEC = true }, 0);
         err = linux.errno(existing);
         if (err == .SUCCESS) return moveAbove(sh, @intCast(existing), floor);
     }
-    reportPath(sh, z, errnoText(err));
+    reportPath(sh, path, errnoText(err));
     return error.ExecutionFailed;
 }
 
@@ -471,12 +514,12 @@ pub fn applyPersistent(sh: *Shell, arena: std.mem.Allocator, redirects: []const 
 }
 
 fn persistOne(sh: *Shell, arena: std.mem.Allocator, redirect: ast.Redirect) Error!void {
-    if (redirect.fd_var.len != 0) return openNamed(sh, arena, redirect);
+    if (redirect.fd_var.len != 0) return openNamed(sh, arena, redirect, null);
     const target_fd = redirect.targetFd();
     try checkTarget(sh, target_fd);
 
     if (!redirect.kind.duplicates()) {
-        const source = try openTarget(sh, arena, redirect, temp_floor, null);
+        const source = try openTarget(sh, arena, redirect, temp_floor, null, null);
         defer _ = linux.close(source);
         return install(sh, source, target_fd);
     }
@@ -484,7 +527,7 @@ fn persistOne(sh: *Shell, arena: std.mem.Allocator, redirect: ast.Redirect) Erro
     const text = try expand_mod.expandLiteral(sh, arena, redirect.target);
     const spec = parseDupTarget(text) orelse {
         if (redirect.kind != .out_dup or target_fd != 1) return reportAmbiguous(sh, text);
-        const source = try openPath(sh, arena, .out, text, temp_floor, null);
+        const source = try openPath(sh, arena, .out, text, temp_floor, null, null);
         defer _ = linux.close(source);
         try install(sh, source, 1);
         return install(sh, source, 2);
@@ -514,7 +557,7 @@ fn install(sh: *Shell, source: i32, target_fd: i32) Error!void {
 
 /// `{name}>file`: a fresh descriptor at 10 or above, recorded in `name` and
 /// left open after the command. `{name}>&-` closes the one `name` holds.
-fn openNamed(sh: *Shell, arena: std.mem.Allocator, redirect: ast.Redirect) Error!void {
+fn openNamed(sh: *Shell, arena: std.mem.Allocator, redirect: ast.Redirect, map: ?*const Map) Error!void {
     var source: i32 = -1;
     var owned = false;
     if (redirect.kind.duplicates()) {
@@ -527,13 +570,18 @@ fn openNamed(sh: *Shell, arena: std.mem.Allocator, redirect: ast.Redirect) Error
                 return;
             },
             .fd, .move => |source_fd| {
-                source = shellFd(sh, source_fd);
-                const usable = if (source_fd > 2) isScriptFd(source) else linux.errno(linux.fcntl(source, linux.F.GETFD, 0)) == .SUCCESS;
-                if (!usable) return reportFd(sh, source_fd, "Bad file descriptor");
+                if (map) |m| {
+                    // What an earlier redirection of this command made of it.
+                    source = m.resolve(source_fd) orelse return reportFd(sh, source_fd, "Bad file descriptor");
+                } else {
+                    source = shellFd(sh, source_fd);
+                    const usable = if (source_fd > 2) isScriptFd(source) else linux.errno(linux.fcntl(source, linux.F.GETFD, 0)) == .SUCCESS;
+                    if (!usable) return reportFd(sh, source_fd, "Bad file descriptor");
+                }
             },
         }
     } else {
-        source = try openTarget(sh, arena, redirect, temp_floor, null);
+        source = try openTarget(sh, arena, redirect, temp_floor, map, null);
         owned = true;
     }
     defer if (owned) {
