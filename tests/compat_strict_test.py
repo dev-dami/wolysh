@@ -282,6 +282,16 @@ class TrapTests(BashComparison):
         self.assertEqual(runs[0].stdout, runs[1].stdout)
         self.assertIn(b"trap -- '' SIGTSTP", runs[0].stdout)
 
+    def test_an_ignored_chld_still_lets_the_shell_wait(self):
+        # Bash keeps reaping its own children after `trap '' CHLD` and starts
+        # programs with SIGCHLD ignored.
+        self.assert_like_bash("trap '' CHLD; /bin/true; echo done $?")
+        self.assert_like_bash("trap '' CHLD; /bin/false; echo $?; sh -c 'exit 3'; echo $?")
+        self.assert_like_bash("trap '' CHLD; (exit 4); echo $?; x=$(exit 5); echo $?")
+        self.assert_like_bash("trap '' CHLD; sleep 0.05 & wait $!; echo $?")
+        self.assert_like_bash("trap '' CHLD; grep SigIgn /proc/self/status")
+        self.assert_like_bash("trap '' CHLD; trap - CHLD; grep SigIgn /proc/self/status")
+
     def test_exit_trap_runs_once_at_the_end(self):
         self.assert_like_bash("trap 'echo bye $?' EXIT; echo body")
         self.assert_like_bash("trap 'echo bye $?' EXIT; false")

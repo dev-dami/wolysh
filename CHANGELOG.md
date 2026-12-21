@@ -153,6 +153,13 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ### Fixed
 
+- `trap '' CHLD` no longer hangs the next foreground command. The shell
+  keeps SIGCHLD at its default, so it still reads every child's status, and
+  starts programs with it ignored, as Bash does.
+- A run's supervisor that could not get its own process group kills only
+  the program it started, never the shell's group.
+- A background job, coprocess or `lastpipe` writer whose job record cannot
+  be allocated is killed and reaped instead of left untracked.
 - `kill PID` collects the exit of a finished background child first (the job
   and its status stay), so a builtin-only loop such as
   `sleep 1 & until ! kill -0 $!; do :; done` ends as in Bash instead of
