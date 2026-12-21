@@ -142,6 +142,7 @@ const Save = struct {
     heredoc_len: usize,
     heredoc_next: usize,
     heredoc_failed: bool,
+    prev_line: u32,
     err_msg: []const u8,
     err_tok: lexer.Token,
 };
@@ -237,6 +238,7 @@ pub const Parser = struct {
             .heredoc_len = self.pending_heredocs.items.len,
             .heredoc_next = self.heredoc_next,
             .heredoc_failed = self.heredoc_failed,
+            .prev_line = self.prev_line,
             .err_msg = self.err_msg,
             .err_tok = self.err_tok,
         };
@@ -248,6 +250,7 @@ pub const Parser = struct {
         self.pending_heredocs.items.len = s.heredoc_len;
         self.heredoc_next = s.heredoc_next;
         self.heredoc_failed = s.heredoc_failed;
+        self.prev_line = s.prev_line;
         self.err_msg = s.err_msg;
         self.err_tok = s.err_tok;
     }
@@ -255,7 +258,10 @@ pub const Parser = struct {
     fn advance(self: *Parser) void {
         // Here-document bodies start on the line after their operator.
         if (self.tok.tag == .newline) self.readHereDocBodies();
-        self.prev_line = lineOf(self.tok) +| @as(u32, @intCast(std.mem.count(u8, self.tok.text, "\n")));
+        // A word's token already carries the line it ends on, even when it spans
+        // lines (`a\<newline>b`, a quoted string); a newline token carries its
+        // own line, and the reader is on the next one after it.
+        self.prev_line = lineOf(self.tok) +| @as(u32, if (self.tok.tag == .newline) 1 else 0);
         self.tok = self.lex.next();
     }
 
@@ -1196,13 +1202,14 @@ pub const Parser = struct {
                     self.advance();
                 }
                 if (isKeyword(self.tok, "--")) self.advance();
-                // A bare `time` reports on nothing, like bash.
-                if (self.atPipelineEnd()) return .{ .commands = &.{}, .line = line, .time = time, .negate = negate };
             } else if (isKeyword(self.tok, "!")) {
                 negate = !negate;
                 self.advance();
             } else break;
         }
+        // A timed pipeline with no command reports on nothing, like bash,
+        // whatever prefixes came last (`time`, `! time !`).
+        if (time != .none and self.atPipelineEnd()) return .{ .commands = &.{}, .line = line, .time = time, .negate = negate };
         var cmds: std.ArrayList(ast.Command) = .empty;
         try cmds.append(self.arena, try self.parseCommand());
         while (self.tok.tag == .pipe or self.tok.tag == .pipe_amp) {
@@ -2530,6 +2537,35 @@ test "time prefixes a pipeline" {
     try std.testing.expectEqual(ast.TimeMode.posix, prog.stmts[1].pipeline.time);
     try std.testing.expect(prog.stmts[1].pipeline.negate);
     try std.testing.expectEqual(@as(usize, 0), prog.stmts[2].pipeline.commands.len);
+}
+
+test "a timed pipeline may end after a trailing bang" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    var p = Parser.init(arena_state.allocator(), "! time !; echo after\n");
+    const prog = try p.parseProgram();
+    try std.testing.expectEqual(@as(usize, 2), prog.stmts.len);
+    try std.testing.expectEqual(@as(usize, 0), prog.stmts[0].pipeline.commands.len);
+    try std.testing.expectEqual(ast.TimeMode.default, prog.stmts[0].pipeline.time);
+}
+
+test "a snapshot restores the line the parser had reached" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    var p = Parser.init(arena_state.allocator(), "a\n\n\nb\n");
+    const snap = p.save();
+    while (p.tok.tag != .eof) p.advance();
+    try std.testing.expect(p.prev_line > 1);
+    p.restore(snap);
+    try std.testing.expectEqual(@as(u32, 0), p.prev_line);
+}
+
+test "a word continued over a line ends on its own line" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    var p = Parser.init(arena_state.allocator(), "ec\\\nho hi && true\n");
+    const prog = try p.parseProgram();
+    try std.testing.expectEqual(@as(u32, 2), prog.stmts[0].pipeline.end_line);
 }
 
 test "here-documents inside compound commands and their conditions" {
