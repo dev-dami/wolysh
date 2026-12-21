@@ -172,6 +172,9 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
   cannot open such a path reports why and fails with status 1.
 - `{v}>&N-` and `{v}<&N-` move descriptor N as in Bash: the command runs
   without N (`exec {v}>&N-` closes it for good) instead of keeping a copy.
+- Redirections apply left to right when `{v}` ones follow: in `cmd
+  >/dev/fd/$w {w}>&- {v}>file`, cmd writes to what `$w` held, not to `file`
+  that took its number.
 - `wait N` always takes a process id, never a job id, as in Bash: `wait 1`
   waits for the process with pid 1 (a job's process or any child of the
   shell) and reports 127 when it is no child. Use `wait %1` for a job.

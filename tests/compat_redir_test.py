@@ -182,6 +182,15 @@ class RedirectCompatibilityTests(unittest.TestCase):
             "true 4>f {v}>&4\n/bin/sh -c 'echo dup >&4' 4>f {v}>&4\ncat f\n"
         )
 
+    def test_later_named_redirections_keep_earlier_descriptors(self):
+        # `{w}>&-` and `{v}>wb` run left to right: /dev/fd/$w and 4>&3 already
+        # named what those descriptors held, as in Bash.
+        self.same_as_bash(
+            "exec {w}>wa\n/bin/echo X >/dev/fd/$w {w}>&- {v}>wb\necho wa:; cat wa; echo wb:; cat wb\n"
+            "exec 3>x\n/bin/sh -c 'echo Y >&4' 4>&3 {v}>&3-\necho rc=$?\ncat x\n"
+            "exec 3>y\n/bin/echo Z 4>&3 >/dev/fd/4 {v}>&3- | cat\ncat y\n"
+        )
+
     # --- exec ----------------------------------------------------------------
 
     def test_exec_keeps_a_numbered_descriptor_open(self):

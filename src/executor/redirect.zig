@@ -412,15 +412,24 @@ fn specialFdPath(sh: *Shell, arena: std.mem.Allocator, map: ?*const Map, path: [
         0, 1, 2 => shellFd(sh, logical),
         else => return null,
     };
-    return .{ .path = try std.fmt.allocPrintSentinel(arena, "/proc/self/fd/{d}", .{actual}, 0), .logical = logical };
+    return .{
+        .path = try std.fmt.allocPrintSentinel(arena, "/proc/self/fd/{d}", .{actual}, 0),
+        .logical = logical,
+        // A script descriptor the command has not redirected is the shell's
+        // own in the child too. Later `{v}` redirections, which the parent
+        // performs, may close or reuse its number before the child starts,
+        // so only what the child wires itself is reopened there.
+        .child_wired = logical <= 2 or (if (map) |m| m.get(logical) != null else false),
+    };
 }
 
-const SpecialFd = struct { path: [:0]const u8, logical: i32 };
+const SpecialFd = struct { path: [:0]const u8, logical: i32, child_wired: bool };
 
 fn openPath(sh: *Shell, arena: std.mem.Allocator, kind: ast.RedirectKind, path: []const u8, floor: i32, map: ?*const Map, reopen: ?*Reopen) Error!i32 {
     const special = try specialFdPath(sh, arena, map, path);
     const z = if (special) |s| s.path else try arena.dupeZ(u8, path);
-    const child = special;
+    // Only what the child wires itself is reopened there (see `SpecialFd`).
+    const child = if (special) |s| (if (s.child_wired) s else null) else null;
     const base: linux.O = .{ .CLOEXEC = true };
     var flags = base;
     switch (kind) {
