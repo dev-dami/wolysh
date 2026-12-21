@@ -198,7 +198,7 @@ class ShellCompatibilityTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="wsh-wait-") as temp_dir:
             release = pathlib.Path(temp_dir) / "release"
             result = run_shell(
-                f"/bin/sh -c 'while [ ! -e {release} ]; do sleep 0.01; done; exit 5' & "
+                f"/bin/sh -c 'i=0; while [ ! -e {release} ] && [ $i -lt 1500 ]; do i=$((i+1)); sleep 0.01; done; exit 5' & "
                 "/bin/sh -c 'exit 7' & "
                 f"wait -n; echo $?; : > {release}; wait %1; echo $?"
             )
@@ -225,10 +225,10 @@ class ShellCompatibilityTests(unittest.TestCase):
             "wait_job": cont + "/bin/sh -c 'kill -STOP $$; exit 7' & p=$!; cont $p & wait %1; echo wait=$?",
             "wait_pid": cont + "/bin/sh -c 'kill -STOP $$; exit 7' & p=$!; cont $p & wait $p; echo wait=$?",
             "command": cont + "d=$(mktemp -d); "
-            "{ while [ ! -s \"$d/pid\" ]; do sleep 0.02; done; cont $(cat \"$d/pid\"); } & "
+            "{ i=0; while [ ! -s \"$d/pid\" ] && [ $i -lt 750 ]; do i=$((i+1)); sleep 0.02; done; cont $(cat \"$d/pid\"); } & "
             "command " + stopper + "; echo command=$?; rm -r \"$d\"",
             "stage": cont + "d=$(mktemp -d); "
-            "{ while [ ! -s \"$d/pid\" ]; do sleep 0.02; done; cont $(cat \"$d/pid\"); } & "
+            "{ i=0; while [ ! -s \"$d/pid\" ] && [ $i -lt 750 ]; do i=$((i+1)); sleep 0.02; done; cont $(cat \"$d/pid\"); } & "
             ": | " + stopper + "; echo stage=$?; rm -r \"$d\"",
         }
         for name, script in scripts.items():

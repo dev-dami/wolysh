@@ -274,8 +274,10 @@ class WorkspaceTests(unittest.TestCase):
             os.write(fd, b"\x03\x04")
             pump(0.5)
         finally:
+            # pty.fork made the shell a session leader, so its group also holds a
+            # `zig build -l` it started: kill that too, or it outlives the test.
             try:
-                os.kill(pid, 9)
+                os.killpg(pid, 9)
             except OSError:
                 pass
             os.waitpid(pid, 0)
