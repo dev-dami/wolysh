@@ -16,6 +16,7 @@ const sys = @import("sys.zig");
 const history = @import("history.zig");
 const state = @import("agent/state.zig");
 const settings = @import("settings.zig");
+const theme = @import("interactive/theme.zig");
 const universal = @import("universal.zig");
 const timed_lock = @import("timed_lock.zig");
 
@@ -194,8 +195,9 @@ fn universalPath(arena: Allocator, envp: Envp) Allocator.Error!?[]const u8 {
 }
 
 /// What the universal store sets, by setting. An interactive shell applies it
-/// before settings.wsh and the config, so either of those overrides it. A
-/// store that cannot be read sets nothing, as at startup.
+/// before settings.wsh and the config, so either of those overrides it, and
+/// its reader ignores a value it cannot use, so that entry sets nothing here.
+/// A store that cannot be read sets nothing, as at startup.
 fn readUniversal(arena: Allocator, path: ?[]const u8) Allocator.Error!settings.Values {
     var values: settings.Values = @splat(null);
     const p = path orelse return values;
@@ -206,9 +208,57 @@ fn readUniversal(arena: Allocator, path: ?[]const u8) Allocator.Error!settings.V
     };
     for (try universal.parse(arena, data)) |e| {
         const s = settings.lookup(e.name) orelse continue;
-        values[@intFromEnum(s.id)] = e.value;
+        values[@intFromEnum(s.id)] = try universalValue(arena, s, e.value) orelse continue;
     }
     return values;
+}
+
+/// The cap `Shell.applySetting` puts on `autocomplete_rows`.
+const max_autocomplete_rows: i64 = 100;
+
+/// What a universal entry holding `text` really gives `s`, or null when the
+/// shell's reader ignores it and the next source, or the default, stands.
+/// Every universal entry reaches the reader as a string, so each arm mirrors
+/// that setting's arm in `Shell.applySetting` for a string, and returns the
+/// value as the shell ends up holding it: not always the text stored (`yes` is
+/// `true`, 500 rows are 100). A blanket `settings.validate` would be wrong:
+/// it rejects a value the reader takes, such as a `prompt` holding a newline.
+fn universalValue(arena: Allocator, s: settings.Setting, text: []const u8) Allocator.Error!?[]const u8 {
+    return switch (s.id) {
+        // Any string is the prompt, newline and all.
+        .prompt => text,
+        // `Shell.settingBool`: Bash's spellings, else the default stands.
+        .git_prompt, .autosuggest, .highlight, .completion, .node_bin, .node_switch, .recovery_hints, .python_venv, .workspace_exec => boolValue(text),
+        // `recent` ranks by recency and `context` by directory; every other
+        // word is read as `context`, the default.
+        .suggest => if (std.mem.eql(u8, text, "recent") or std.mem.eql(u8, text, "context")) text else null,
+        // `settings.AutoMode.parse`, else `auto`, the default.
+        .autocomplete => if (settings.AutoMode.parse(text) == null) null else text,
+        // `value.Value.asInt` on a string; a count that is not positive is
+        // ignored and `autocomplete_rows` is capped.
+        .history_limit => try countedValue(arena, text, null),
+        .autocomplete_rows => try countedValue(arena, text, max_autocomplete_rows),
+        // `Shell.setColor`: an unusable spec leaves the built-in colour.
+        .color_command, .color_error, .color_param, .color_quote, .color_operator, .color_comment, .color_suggestion, .color_path => if (theme.specUsable(text)) text else null,
+    };
+}
+
+/// Bash's spellings of a boolean, as `Shell.settingBool` reads them, in the
+/// shell's own spelling; null when the reader keeps the default.
+fn boolValue(text: []const u8) ?[]const u8 {
+    const on = [_][]const u8{ "true", "1", "yes", "on" };
+    const off = [_][]const u8{ "false", "0", "no", "off" };
+    for (on) |w| if (std.ascii.eqlIgnoreCase(text, w)) return "true";
+    for (off) |w| if (std.ascii.eqlIgnoreCase(text, w)) return "false";
+    return null;
+}
+
+/// A count as `Shell.applySetting` reads one: blanks trimmed, base 10 digits,
+/// positive, and no more than `cap` when there is one.
+fn countedValue(arena: Allocator, text: []const u8, cap: ?i64) Allocator.Error!?[]const u8 {
+    const n = std.fmt.parseInt(i64, std.mem.trim(u8, text, " \t"), 10) catch return null;
+    if (n <= 0) return null;
+    return try std.fmt.allocPrint(arena, "{d}", .{if (cap) |c| @min(n, c) else n});
 }
 
 /// The whole of `path` (empty when missing), or null after saying why it
@@ -485,4 +535,48 @@ fn edit(arena: Allocator, path: []const u8, envp: Envp) Allocator.Error!u8 {
 fn nonEmpty(value: ?[]const u8) ?[]const u8 {
     const v = value orelse return null;
     return if (v.len == 0) null else v;
+}
+
+const testing = std.testing;
+
+test "the universal path keeps only what the shell's reader applies" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const Case = struct { name: []const u8, text: []const u8, want: ?[]const u8 };
+    const cases = [_]Case{
+        // A count the reader ignores leaves the default, 5000.
+        .{ .name = "history_limit", .text = "0", .want = null },
+        .{ .name = "history_limit", .text = "x", .want = null },
+        .{ .name = "history_limit", .text = " -3", .want = null },
+        .{ .name = "history_limit", .text = " 77 ", .want = "77" },
+        // The live list is capped at 100 rows.
+        .{ .name = "autocomplete_rows", .text = "500", .want = "100" },
+        .{ .name = "autocomplete_rows", .text = "0", .want = null },
+        // A boolean in Bash's spelling applies, in the shell's own spelling.
+        .{ .name = "workspace_exec", .text = "YES", .want = "true" },
+        .{ .name = "git_prompt", .text = "off", .want = "false" },
+        .{ .name = "highlight", .text = "banana", .want = null },
+        // Only the two rankings the reader knows; anything else is `context`.
+        .{ .name = "suggest", .text = "recent", .want = "recent" },
+        .{ .name = "suggest", .text = "newest", .want = null },
+        .{ .name = "autocomplete", .text = "maybe", .want = null },
+        .{ .name = "autocomplete", .text = "tab", .want = "tab" },
+        // A prompt keeps its newline: `settings.validate` would reject it.
+        .{ .name = "prompt", .text = "a\nb", .want = "a\nb" },
+        .{ .name = "prompt", .text = "", .want = "" },
+        // An unusable colour spec leaves the built-in colour.
+        .{ .name = "color_command", .text = "#zzzzzz", .want = null },
+        .{ .name = "color_path", .text = "bold #ff0000", .want = "bold #ff0000" },
+    };
+    for (cases) |c| {
+        const s = settings.lookup(c.name).?;
+        const got = try universalValue(arena, s, c.text);
+        if (c.want) |want| {
+            try testing.expect(got != null);
+            try testing.expectEqualStrings(want, got.?);
+        } else {
+            try testing.expect(got == null);
+        }
+    }
 }

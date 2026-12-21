@@ -52,6 +52,14 @@ pub const Slot = struct {
     }
 };
 
+/// Whether `spec` names a colour: an unusable one leaves the slot unset, so
+/// the slot keeps the built-in colour.
+pub fn specUsable(spec: []const u8) bool {
+    var slot: Slot = .{};
+    slot.set(spec);
+    return slot.len != 0;
+}
+
 pub const Theme = struct {
     command: Slot = .{},
     @"error": Slot = .{},

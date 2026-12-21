@@ -168,6 +168,14 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
   removes only syntactic quotes from them (`<<'a"b'` is `a"b`).
 - The highlighter ignores a `$(` in single quotes or after a backslash, so a
   later stray `)` is flagged again.
+- `wsh config get` and `wsh config list` no longer report a universal variable
+  the shell's reader ignores, such as `universal history_limit=0`: they now
+  apply the reader's own rule for each setting, so the value and its source
+  fall through to the next one (`history_limit` 5000, default) instead of
+  showing `0 (universal variable)`. A value the reader takes is shown as the
+  shell holds it (`yes` as `true`, 500 `autocomplete_rows` as 100), and those
+  it takes that `settings.validate` would refuse, such as a `prompt` with a
+  newline, still apply.
 - The highlighter no longer paints a `case` pattern (`x)`, `(x)`, `a|b)`) as an
   unknown command, on one line or across lines; the word after `)` is a command
   again.
