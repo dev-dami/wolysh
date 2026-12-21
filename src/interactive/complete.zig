@@ -2019,13 +2019,17 @@ pub fn resetCaches() void {
 /// pays a timeout once; a later Tab tries again.
 fn cachedHelper(sh: *Shell, arena: Allocator, key: []const u8, argv: []const []const u8, parse: *const fn (Allocator, []const u8) Allocator.Error![]const Option) ![]const Option {
     if (option_cache.get(key)) |cached| return cached;
-    if (helper_failed.get(key)) |retry_at| {
+    // Failures are keyed by the invocation, not the cache key: option
+    // discovery and the subcommand fallback run the same `tool --help` under
+    // different cache keys, and one Tab must not time out on it twice.
+    const fail_key = try failureKey(arena, argv);
+    if (helper_failed.get(fail_key)) |retry_at| {
         if (helper_proc.monotonicMs() < retry_at) return &.{};
     }
     const output = runHelper(sh, arena, argv, helper_timeout_ms, true) orelse {
         // Not failures: hints run no helpers, and `zig build --help` answers
         // null while its background run is still going. A later Tab reads it.
-        if (helpers_allowed and !isZigBuild(argv)) rememberFailure(key);
+        if (helpers_allowed and !isZigBuild(argv)) rememberFailure(fail_key);
         return &.{};
     };
     const parsed = try parse(arena, output);
@@ -2041,6 +2045,10 @@ fn cachedHelper(sh: *Shell, arena: Allocator, key: []const u8, argv: []const []c
 
 fn isZigBuild(argv: []const []const u8) bool {
     return argv.len >= 2 and eql(basename(argv[0]), "zig") and eql(argv[1], "build");
+}
+
+fn failureKey(arena: Allocator, argv: []const []const u8) ![]const u8 {
+    return std.mem.join(arena, "\x00", argv);
 }
 
 /// Notes that the helper for `key` just failed. Out of memory only means it
@@ -3241,18 +3249,41 @@ test "a helper that failed is not run again at once, but is after its backoff" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    const key = "subcommands wsh-no-such-helper";
     const argv = &[_][]const u8{ "wsh-no-such-helper", "--help" };
-    try testing.expectEqual(@as(usize, 0), (try cachedHelper(&sh, arena, key, argv, parseSubcommands)).len);
+    const key = try failureKey(arena, argv);
+    try testing.expectEqual(@as(usize, 0), (try cachedHelper(&sh, arena, "subcommands wsh-no-such-helper", argv, parseSubcommands)).len);
     try testing.expect(helper_failed.get(key) != null);
     // Within the backoff the helper is not even looked for: a script that
     // appears now stays unrun.
     helper_failed.getPtr(key).?.* = helper_proc.monotonicMs() + 60_000;
-    try testing.expectEqual(@as(usize, 0), (try cachedHelper(&sh, arena, key, argv, parseSubcommands)).len);
+    try testing.expectEqual(@as(usize, 0), (try cachedHelper(&sh, arena, "subcommands wsh-no-such-helper", argv, parseSubcommands)).len);
     // Past it, the run is tried (and fails again here), with a new deadline.
     helper_failed.getPtr(key).?.* = helper_proc.monotonicMs() - 1;
-    try testing.expectEqual(@as(usize, 0), (try cachedHelper(&sh, arena, key, argv, parseSubcommands)).len);
+    try testing.expectEqual(@as(usize, 0), (try cachedHelper(&sh, arena, "subcommands wsh-no-such-helper", argv, parseSubcommands)).len);
     try testing.expect(helper_failed.get(key).? > helper_proc.monotonicMs());
+}
+
+test "one failing invocation is not rerun under another cache key" {
+    var sh = try Shell.initBare(testing.allocator);
+    defer sh.deinit();
+    defer resetCaches();
+    try sh.setEnv("PATH", "/usr/bin:/bin");
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // Option discovery keys its cache by `tool`, the subcommand fallback by
+    // `subcommands tool`; both run `tool --help`.
+    const argv = &[_][]const u8{ "wsh-no-such-helper", "--help" };
+    const key = try failureKey(arena, argv);
+    try testing.expectEqual(@as(usize, 0), (try cachedHelper(&sh, arena, "wsh-no-such-helper", argv, parseOptions)).len);
+    try testing.expectEqual(@as(u32, 1), helper_failed.count());
+    const marker = helper_proc.monotonicMs() + 60_000;
+    helper_failed.getPtr(key).?.* = marker;
+    try testing.expectEqual(@as(usize, 0), (try cachedHelper(&sh, arena, "subcommands wsh-no-such-helper", argv, parseSubcommands)).len);
+    // A rerun would have replaced the marker with a fresh short deadline.
+    try testing.expectEqual(marker, helper_failed.get(key).?);
+    try testing.expectEqual(@as(u32, 1), helper_failed.count());
 }
 
 test "menu descriptions name each command's kind" {
