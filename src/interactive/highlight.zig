@@ -282,7 +282,16 @@ fn subOpen(word: []const u8, open: u8) u8 {
             if (c == '\'') quote = 0;
             continue;
         }
+        if (quote == 'c') {
+            // `$'...'`: a backslash escapes the next character, so `\'` stays
+            // inside the string, as in the lexer and Bash.
+            if (c == '\\') i += 1 else if (c == '\'') quote = 0;
+            continue;
+        }
         if (c == '\\') {
+            i += 1;
+        } else if (c == '$' and quote == 0 and i + 1 < word.len and word[i + 1] == '\'') {
+            quote = 'c';
             i += 1;
         } else if (c == '"') {
             quote = if (quote == '"') 0 else '"';
@@ -740,6 +749,14 @@ test "a $( in single quotes, escaped or literal does not open a group" {
     try std.testing.expectEqual(@as(u8, 0), subOpen("\\$(", 0));
     try std.testing.expectEqual(@as(u8, 1), subOpen("\"$(\"", 0));
     try std.testing.expectEqual(@as(u8, 1), subOpen("x$(", 0));
+    // `$'...'` honours `\'`, so the `$(` stays inside the string.
+    try std.testing.expectEqual(@as(u8, 0), subOpen("$'a\\'b$('", 0));
+    try std.testing.expectEqual(@as(u8, 1), subOpen("$'a'$(", 0));
+    {
+        const out = try renderLines(&sh, &.{"echo $'a\\'b$(' )"});
+        defer std.testing.allocator.free(out);
+        try std.testing.expect(std.mem.indexOf(u8, out, red ++ ")") != null);
+    }
     // A real unfinished group still carries across lines.
     const out = try renderLines(&sh, &.{ "echo $(", ")" });
     defer std.testing.allocator.free(out);

@@ -153,6 +153,9 @@ pub fn find(sh: *const Shell, buf: []const u8, cursor: usize) ?Match {
     var stack: [max_depth]Group = undefined;
     var depth: usize = 0;
     var subst_next = false;
+    // Where the last `$(...)` ended: a `#` right there continues that word
+    // (`$(pwd)#x`), so it is not a comment, as in Bash.
+    var subst_end: usize = std.math.maxInt(usize);
     while (i < text.len) {
         const c = text[i];
         if (isBlank(c)) {
@@ -179,7 +182,7 @@ pub fn find(sh: *const Shell, buf: []const u8, cursor: usize) ?Match {
             redir_target = true;
             continue;
         }
-        if (c == '#') {
+        if (c == '#' and i != subst_end) {
             // A `#` at the start of a word begins a comment that runs to the
             // newline, which still ends the command. A `#` inside a word
             // (`a#b`) or in quotes never gets here.
@@ -195,6 +198,7 @@ pub fn find(sh: *const Shell, buf: []const u8, cursor: usize) ?Match {
             } else if (c == ')') {
                 if (depth > 0) {
                     depth -= 1;
+                    if (depth < max_depth and stack[depth].subst) subst_end = i;
                     command = if (depth < max_depth and stack[depth].subst) stack[depth].command else true;
                 } else command = true;
             } else command = true;
@@ -380,4 +384,15 @@ test "a parenthesis closing a substitution restores command position" {
     try std.testing.expect(findEnd(&sh, "(pwd) gco") != null);
     try std.testing.expect(findEnd(&sh, "(gco") != null);
     try std.testing.expect(findEnd(&sh, "echo $(pwd); gco") != null);
+}
+
+test "a # right after a substitution continues the word, not a comment" {
+    var sh = try testShell();
+    defer sh.deinit();
+    try std.testing.expect(findEnd(&sh, "echo $(pwd)#x gco") == null);
+    // The `;` is not swallowed by a comment, so `gco` is a command again.
+    try std.testing.expect(findEnd(&sh, "echo $(pwd)#x; gco") != null);
+    // After whitespace a `#` still starts a comment.
+    try std.testing.expect(findEnd(&sh, "echo $(pwd) #x; gco") == null);
+    try std.testing.expect(findEnd(&sh, "echo #x; gco") == null);
 }

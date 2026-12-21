@@ -163,6 +163,11 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ### Fixed
 
+- Abbreviation expansion treats a `#` right after a `$(...)` as part of
+  the word, not a comment, so `echo $(pwd)#x; gco` still expands `gco`.
+- The highlighter reads `$'...'` strings with `\'` escapes, so a `$(` inside
+  one no longer opens a substitution and hides a stray `)`.
+
 - A run sweep or `run rm` no longer deletes or rewrites a different run
   that took over a run's name after it was loaded: the act now locks the
   run directory and rechecks its start time and supervisor first.
