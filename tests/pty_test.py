@@ -121,6 +121,29 @@ class Session:
                 return True
         return ready()
 
+    def job_pid(self, num):
+        """The pid from the `[num] PID` line the shell printed when it started
+        background job `num`, read from what has been buffered so far."""
+        m = re.findall(rb"\[%d\] (\d+)" % num, self.buf)
+        return int(m[-1]) if m else None
+
+    @staticmethod
+    def wait_pid_dead(pid, timeout=TIMEOUT):
+        """Waits until `pid` is a zombie or gone. `kill -9` only queues the
+        signal; on a loaded machine the process can still be running when the
+        next prompt checks for finished jobs, which is the same race Bash has.
+        Waiting here makes the notice check deterministic."""
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            try:
+                with open("/proc/%d/stat" % pid) as f:
+                    if f.read().rsplit(")", 1)[1].split()[0] in ("Z", "X"):
+                        return True
+            except (FileNotFoundError, ProcessLookupError):
+                return True
+            time.sleep(0.002)
+        return False
+
     def wait_for_job_terminal(self, timeout=TIMEOUT):
         """Waits until a job rather than the shell owns the terminal, so a
         control key sent next reaches that job instead of the editor.
@@ -823,10 +846,13 @@ def main():
           j.read_until(rb"\[1\]\+  Stopped {17}sleep 10", regex=True))
     j.clear()
     j.send("sleep 10 &\r")
+    j.read_until(rb"\[2\] \d+", regex=True)
     j.read_until(b"\xe2\x9d\xaf")
+    bg_pid = j.job_pid(2)
     j.clear()
     j.send("kill %2\r")
     j.drain(0.5)
+    j.wait_pid_dead(bg_pid)
     j.send("jobs\r")
     check("a killed background job reports Terminated with the minus mark",
           j.read_until(rb"\[2\]-  Terminated {14}sleep 10", regex=True))
@@ -851,10 +877,13 @@ def main():
     k = Session()
     k.read_until(b"\xe2\x9d\xaf")
     k.send("sleep 10 &\r")
+    k.read_until(rb"\[1\] \d+", regex=True)
     k.read_until(b"\xe2\x9d\xaf")
+    bg_pid = k.job_pid(1)
     k.clear()
     k.send("kill -9 %1\r")
     k.read_until(b"\xe2\x9d\xaf")
+    k.wait_pid_dead(bg_pid)
     k.send("echo after\r")
     check("a background job killed by a signal is reported before the next prompt",
           k.read_until(rb"\[1\]\+ {2}Killed {18}sleep 10", regex=True))
