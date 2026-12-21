@@ -868,6 +868,76 @@ def main():
     check("a foreground job ended by SIGTERM prints a bare Terminated", k.read_until(b"Terminated"))
     k.close()
 
+    # 11b. terminal modes after a job stops or is killed, as Bash's
+    # get_tty_state / set_tty_state: a raw-mode program that stops or dies
+    # does not leave the next command's terminal raw, but modes a job set
+    # before exiting normally stay.
+    t = Session()
+    t.read_until(b"\xe2\x9d\xaf")
+
+    def settled():
+        """Waits for the command-end mark and the prompt drawn after it."""
+        return t.read_until(rb"\x1b\]133;D[\s\S]*\xe2\x9d\xaf", regex=True)
+
+    def modes_at_next_command(tag):
+        """(icanon, echo, opost) as `stty -a` in the next command reports
+        them, or None when it printed nothing."""
+        t.clear()
+        t.send(f"stty -a; echo {tag}''_DONE\r")
+        if not t.read_until(f"{tag}_DONE".encode()):
+            return None
+        settled()
+        # Only the command's output: the echoed line has the word "echo".
+        out = strip_ansi(t.buf.split(b"\x1b]133;C", 1)[-1]).decode(errors="replace")
+        words = set(out.replace(";", " ").split())
+        if "icanon" not in words and "-icanon" not in words:
+            return None
+        return ("icanon" in words, "echo" in words, "opost" in words)
+
+    t.clear()
+    t.send("sh -c 'stty raw -echo; kill -9 $$'\r")
+    t.read_until(b"Killed")
+    settled()
+    seen = modes_at_next_command("KILLED")
+    check("the terminal's modes are restored after a raw-mode job is killed",
+          seen == (True, True, True), repr(seen))
+
+    fg_modes = os.path.join(t.data_home.name, "fg-modes")
+    t.clear()
+    t.send(f"sh -c 'stty raw -echo; kill -STOP $$; stty -a > {fg_modes}'\r")
+    t.read_until(b"Stopped")
+    settled()
+    seen = modes_at_next_command("STOPPED")
+    check("the terminal's modes are restored after a raw-mode job stops",
+          seen == (True, True, True), repr(seen))
+    t.clear()
+    t.send("fg; echo FG''_DONE\r")
+    t.read_until(b"FG_DONE")
+    settled()
+    try:
+        with open(fg_modes) as f:
+            words = f.read().replace(";", " ").split()
+    except OSError:
+        words = []
+    check("fg does not give a stopped job back its own modes, as Bash does",
+          "icanon" in words and "echo" in words, repr(words[:40]))
+
+    t.clear()
+    t.send("sh -c 'stty -echo'\r")
+    settled()
+    seen = modes_at_next_command("NORMAL")
+    check("modes a job sets before exiting normally are kept",
+          seen == (True, False, True), repr(seen))
+
+    t.clear()
+    t.send("sh -c 'stty raw; kill -9 $$'\r")
+    t.read_until(b"Killed")
+    settled()
+    seen = modes_at_next_command("KEPT")
+    check("a killed job's terminal goes back to the modes the last normal exit left",
+          seen == (True, False, True), repr(seen))
+    t.close()
+
     # 12. exit
     s.clear()
     s.send("exit\r")
