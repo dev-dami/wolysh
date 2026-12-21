@@ -348,31 +348,43 @@ pub const ProcessIds = struct {
     /// Field 22, clock ticks after boot: with the pid it names one process,
     /// since a pid reused later has a later start. Null if not readable.
     start: ?u64 = null,
+    zombie: bool = false,
 };
 
 /// The parent, group, session and start time of `pid` from
 /// `/proc/<pid>/stat`, or null for a zombie or a process that is gone.
 pub fn processIds(pid: i32) ?ProcessIds {
+    const ids = processStat(pid) orelse return null;
+    return if (ids.zombie) null else ids;
+}
+
+/// Like `processIds`, but a zombie is returned too, with `zombie` set: its
+/// parent and group still say whose child it was until it is reaped.
+pub fn processStat(pid: i32) ?ProcessIds {
     var path_buf: [32]u8 = undefined;
     const path = std.fmt.bufPrintSentinel(&path_buf, "/proc/{d}/stat", .{pid}, 0) catch return null;
     const fd = sys.openRead(path) orelse return null;
     defer sys.closeFd(fd);
     var buf: [512]u8 = undefined;
     const n = sys.readAll(fd, &buf);
-    return parseStat(buf[0..n]);
+    return parseStatAny(buf[0..n]);
 }
 
 /// The fields after the command name start: state, ppid, pgrp, session,
 /// then (as field 22 of the line) the start time.
 fn parseStat(stat: []const u8) ?ProcessIds {
+    const ids = parseStatAny(stat) orelse return null;
+    return if (ids.zombie) null else ids;
+}
+
+fn parseStatAny(stat: []const u8) ?ProcessIds {
     const close = std.mem.lastIndexOfScalar(u8, stat, ')') orelse return null;
     var fields = std.mem.tokenizeScalar(u8, stat[close + 1 ..], ' ');
     const run_state = fields.next() orelse return null;
-    if (std.mem.eql(u8, run_state, "Z")) return null;
     const parent = std.fmt.parseInt(i32, fields.next() orelse return null, 10) catch return null;
     const group = std.fmt.parseInt(i32, fields.next() orelse return null, 10) catch return null;
     const session = std.fmt.parseInt(i32, fields.next() orelse return null, 10) catch return null;
-    var ids: ProcessIds = .{ .parent = parent, .group = group, .session = session };
+    var ids: ProcessIds = .{ .parent = parent, .group = group, .session = session, .zombie = std.mem.eql(u8, run_state, "Z") };
     // Fields 7 to 21 lie between the session and the start time.
     for (0..15) |_| _ = fields.next() orelse return ids;
     ids.start = std.fmt.parseInt(u64, fields.next() orelse return ids, 10) catch null;
@@ -477,6 +489,9 @@ test "the session id comes from the end of /proc stat" {
     try testing.expectEqual(@as(?u64, 98765), full.start);
     try testing.expect(processIds(linux.getpid()).?.start != null);
     try testing.expect(parseStat("12 (gone) Z 1 70 77 0") == null);
+    const zombie = parseStatAny("12 (gone) Z 1 70 77 0").?;
+    try testing.expect(zombie.zombie);
+    try testing.expectEqual(@as(i32, 70), zombie.group);
     try testing.expect(parseStat("garbage") == null);
     try testing.expectEqual(getsid(), processIds(linux.getpid()).?.session);
 }

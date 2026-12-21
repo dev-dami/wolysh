@@ -235,11 +235,12 @@ fn leaderState(pid: i32) LeaderState {
 /// and `parallel` can neither reap it nor wait for it, `jobs` and `$!` never
 /// show it, and init reaps it, so it never becomes the shell's zombie. Its
 /// exit is seen on a pidfd, and the helper's exit status arrives as a trailer
-/// after its output (`splitTrailer`). The group is killed only while the
-/// supervisor is alive or the output is still open, so the group id is still
-/// in use by the run when the signal goes out. The shell kills it when it
-/// exits (`stop`); if the shell dies by SIGKILL, the supervisor sees the
-/// `alive` pipe close and kills the group, and its alarm does at the limit.
+/// after its output (`splitTrailer`). The shell never signals the group by
+/// its id, which may be reused once the supervisor is gone: it sends SIGTERM
+/// through the supervisor's pidfd, and the supervisor kills its own group.
+/// The shell does that when it exits (`stop`); if the shell dies by SIGKILL,
+/// the supervisor sees the `alive` pipe close and kills the group, and its
+/// alarm does at the limit.
 pub const Background = struct {
     /// The leader and its group; 0 once it is done with.
     pid: i32,
@@ -380,16 +381,14 @@ pub const Background = struct {
         self.eof = true;
     }
 
-    /// With `kill`, kills the group, so a descendant that outlived the leader
-    /// goes too, but only while the leader is alive or something still holds
-    /// the output open: then the group id is still the run's. Releases both
-    /// descriptors.
+    /// With `kill`, asks the supervisor to kill its group, so a descendant
+    /// that outlived the leader goes too. The request goes through the
+    /// supervisor's pidfd, never to the group id: once the supervisor has
+    /// exited that id may name an unrelated group, and the supervisor killed
+    /// its own group on the way out. A supervisor that is gone gets nothing
+    /// (ESRCH). Releases both descriptors.
     fn finish(self: *Background, kill: bool) void {
-        if (kill) {
-            if (!self.exited) self.exited = pidfdReady(self.pidfd, 0);
-            const open = !self.eof and !pipeClosed(self.out_fd);
-            if (!self.exited or open) proc.signalGroup(self.pid, .KILL);
-        }
+        if (kill) _ = linux.pidfd_send_signal(self.pidfd, .TERM, null, 0);
         self.closeOutput();
         sys.closeFd(self.pidfd);
         sys.closeFd(self.alive_fd);
@@ -448,13 +447,6 @@ fn pidfdReady(fd: i32, wait_ms: i32) bool {
             else => return true,
         }
     }
-}
-
-/// Whether every writer of the pipe whose read end is `fd` has gone.
-fn pipeClosed(fd: i32) bool {
-    var fds = [_]linux.pollfd{.{ .fd = fd, .events = linux.POLL.IN, .revents = 0 }};
-    const rc = linux.poll(&fds, 1, 0);
-    return linux.errno(rc) == .SUCCESS and fds[0].revents & linux.POLL.HUP != 0;
 }
 
 // --- tests -----------------------------------------------------------------
@@ -704,6 +696,26 @@ test "a background run whose shell is gone ends with its group" {
     // What a shell killed by SIGKILL leaves: the `alive` pipe closes.
     sys.closeFd(bg.alive_fd);
     try expectGone(bg.pid);
+    try expectGone(child);
+}
+
+test "stopping a background run ends its group through the supervisor" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const pidfile = try std.fmt.allocPrintSentinel(arena, "/tmp/wsh-helper-{d}-stopped.pid", .{linux.getpid()}, 0);
+    defer _ = linux.unlink(pidfile.ptr);
+    const body = try replacePid(arena, "sleep 30 &\necho $! > %s\nwait\n", pidfile);
+    const script = try scriptPath(arena, "stopped", body);
+    defer _ = linux.unlink(script.ptr);
+    var bg = Background.start(arena, "/bin/sh", &.{ "sh", script }, try testEnvp(arena), 60_000, 4096) orelse return error.NoStart;
+    const supervisor = bg.pid;
+    const child = try readPidWithin(pidfile, 2000);
+    // A forked subshell's copy keeps `alive` open, so only the signal ends it.
+    const copy: i32 = @intCast(linux.dup(bg.alive_fd));
+    defer sys.closeFd(copy);
+    bg.stop(testing.allocator);
+    try expectGone(supervisor);
     try expectGone(child);
 }
 
