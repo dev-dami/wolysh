@@ -327,6 +327,17 @@ pub const Shell = struct {
     /// Set for `-c` until its text starts running: its last command is
     /// where Bash execs instead of forking.
     exec_last: bool = false,
+    /// Set in a forked `( ... )` subshell until its list starts running: Bash execs the last external command there too, and the
+    /// command may carry redirections, as the subshell is a process of its
+    /// own.
+    subshell_exec: bool = false,
+    /// This process is the shell of a command or process substitution: Bash
+    /// tells nothing there about jobs a signal killed (a `( ... )` subshell
+    /// inside it does).
+    quiet_notices: bool = false,
+    /// This process is such a subshell, so its exec'd command may have
+    /// redirections to apply first.
+    subshell_process: bool = false,
     /// The last command of `-c` is running and may be one Bash execs
     /// (`exec.forkFree`).
     exec_candidate: bool = false,
@@ -1750,7 +1761,7 @@ pub const Shell = struct {
     /// The job is then marked reported, so it leaves the table at the next
     /// sweep. Jobs that ended normally stay unreported, as in Bash.
     pub fn notifyKilledJobs(self: *Shell) void {
-        if (self.interactive or self.final_exec or self.jobs.count() == 0) return;
+        if (self.interactive or self.final_exec or self.quiet_notices or self.jobs.count() == 0) return;
         self.reapJobStates(true);
         for (self.jobs.jobs.items) |*job| {
             if (job.foreground or job.state != .done or job.notified or job.signal == null) continue;
@@ -1765,6 +1776,7 @@ pub const Shell = struct {
         if (self.interactive) return;
         const sig = job.signal orelse return;
         job.notified = true;
+        if (self.quiet_notices) return;
         if (sig == 2 or sig == 13 or sig == 15 or self.getTrap(sig) != null) return;
         self.writeKilledNotice(job);
     }
@@ -1778,7 +1790,7 @@ pub const Shell = struct {
         const sig = job.signal orelse return;
         job.state = .done;
         // Bash exec'd this command, so its own parent reports the signal.
-        if (sig == 2 or sig == 13 or self.final_exec) return;
+        if (sig == 2 or sig == 13 or self.final_exec or self.quiet_notices) return;
         if (self.interactive or sig == 15 or self.getTrap(sig) != null) {
             var buf: [64]u8 = undefined;
             const core: []const u8 = if (job.core) " (core dumped)" else "";
@@ -1797,7 +1809,8 @@ pub const Shell = struct {
     /// run on the shell's own descriptors, as it has no redirections.
     pub fn mayExecInPlace(self: *const Shell, stage: proc.Stage) bool {
         if (!self.exec_candidate) return false;
-        if (stage.exec == null or stage.child_fn != null or stage.redirects.len != 0) return false;
+        if (stage.exec == null or stage.child_fn != null) return false;
+        if (stage.redirects.len != 0 and !self.subshell_process) return false;
         if (stage.stdio.in != 0 or stage.stdio.out != 1 or stage.stdio.err != 2) return false;
         if (self.traps[exit_trap] != null or self.traps[err_trap] != null) return false;
         for (self.traps[1 .. max_signal + 1]) |trap| {

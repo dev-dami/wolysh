@@ -475,14 +475,44 @@ class JobTableTests(unittest.TestCase):
     def test_a_finished_job_stays_until_bash_drops_it(self):
         # A plain `jobs` drops reported jobs before listing, `jobs %N` after;
         # `kill` marks a job unreported; `wait` drops a job it reports twice.
-        self.check("/bin/sh -c 'exit 3' & sleep 0.1; wait %1; jobs; echo end")
-        self.check("/bin/sh -c 'exit 3' & sleep 0.1; jobs; jobs; jobs %1; echo $?")
-        self.check("/bin/sh -c 'exit 3' & sleep 0.1; jobs; wait %1; echo $?; wait %1; echo $?")
-        self.check("/bin/sh -c 'exit 3' & sleep 0.1; jobs; jobs %1; echo $?; jobs %1; echo $?")
-        self.check("/bin/sh -c 'exit 3' & sleep 0.1; jobs; kill %1; echo $?; jobs; jobs; echo end")
-        self.check("/bin/sh -c 'exit 3' & sleep 0.1; jobs; disown %1; echo $?; jobs; echo end")
-        self.check("/bin/sh -c 'exit 3' & sleep 0.1; wait %1; echo $?; wait %1; echo $?; wait %1; echo $?")
-        self.check("/bin/sh -c 'exit 3' & sleep 0.1; wait %1; jobs %1; kill %1; echo $?")
+        # The job sleeps first: Bash itself races when a child exits before it
+        # has registered the job, and then varies the `+` mark run to run. The
+        # parent then sleeps well past the job: polling `kill -0` cannot stand
+        # in, since Bash reaps in its SIGCHLD handler and wsh reaps with the
+        # next foreground command, and a foreground `sleep` poll makes Bash
+        # itself vary with where the exit lands.
+        settle = "sleep 1"
+        self.check(f"/bin/sh -c 'sleep 0.1; exit 3' & {settle}; wait %1; jobs; echo end")
+        self.check(f"/bin/sh -c 'sleep 0.1; exit 3' & {settle}; jobs; jobs; jobs %1; echo $?")
+        self.check(f"/bin/sh -c 'sleep 0.1; exit 3' & {settle}; jobs; wait %1; echo $?; wait %1; echo $?")
+        self.check(f"/bin/sh -c 'sleep 0.1; exit 3' & {settle}; jobs; jobs %1; echo $?; jobs %1; echo $?")
+        self.check(f"/bin/sh -c 'sleep 0.1; exit 3' & {settle}; jobs; kill %1; echo $?; jobs; jobs; echo end")
+        self.check(f"/bin/sh -c 'sleep 0.1; exit 3' & {settle}; jobs; disown %1; echo $?; jobs; echo end")
+        self.check(f"/bin/sh -c 'sleep 0.1; exit 3' & {settle}; wait %1; echo $?; wait %1; echo $?; wait %1; echo $?")
+        self.check(f"/bin/sh -c 'sleep 0.1; exit 3' & {settle}; wait %1; jobs %1; kill %1; echo $?")
+
+    def test_kill_notices_name_a_subshell_or_coproc_and_substitutions_stay_quiet(self):
+        # A forked `( )` execs its last external command as Bash does, so the
+        # parent's notice shows the `( ... )` text; a nested `( ( K ) )` runs in
+        # place, and command and process substitutions print no notice.
+        k = "sh -c 'kill -9 $$'"
+        for script in (
+            f"( {k} )",
+            f"( true; {k} )",
+            f"( {k} ) >/dev/null",
+            f"( {k} ) 2>&1",
+            f"( ( {k} ) )",
+            f"( ( true; {k} ) )",
+            f"( {k}; )",
+            f"( {k} ) | cat",
+            f"( {k} ) &\nwait",
+            f"( {k} ) && echo no",
+            f"x=$( {k} ); echo x",
+            f"cat <( {k} )\nsleep 0.2",
+            f"coproc {k}\nsleep 0.3\nwait",
+            f"coproc {{ {k}; echo hi; }}\nsleep 0.3\nwait",
+        ):
+            self.check(script)
 
     def test_a_job_reaped_during_wait_next_stays_for_the_job_builtins(self):
         start = "/bin/sh -c 'sleep 0.05; exit 5' & /bin/sh -c 'exit 7' & wait -n %1; "

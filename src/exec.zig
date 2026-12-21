@@ -120,8 +120,9 @@ fn runList(sh: *Shell, stmts: []const ast.Stmt, top: ?ast.Tail) u8 {
     var previous_line: u32 = 0;
     const top_level = top != null;
     // Only the text of `-c` itself, not an `eval`, `.` or function body in it.
-    const exec_last = if (top) |tail| sh.exec_last and tail.at_end and !tail.after_amp else false;
+    const exec_last = if (top) |tail| sh.exec_last and tail.at_end and !tail.after_amp else sh.subshell_exec;
     sh.exec_last = false;
+    sh.subshell_exec = false;
     // A list run while the last command of `-c` is being prepared (a command
     // substitution in its words, a DEBUG trap) leaves it a candidate.
     const outer_candidate = sh.exec_candidate;
@@ -130,7 +131,7 @@ fn runList(sh: *Shell, stmts: []const ast.Stmt, top: ?ast.Tail) u8 {
     for (stmts, 0..) |stmt, stmt_index| {
         if (sh.interrupted) return 130;
         sh.runPendingTraps();
-        if (exec_last and stmt_index + 1 == stmts.len) sh.exec_candidate = forkFree(stmt, top.?.starts_line);
+        if (exec_last and stmt_index + 1 == stmts.len) sh.exec_candidate = forkFree(stmt, if (top) |tail| tail.starts_line else true, sh.subshell_process);
         // A coprocess that has exited loses its variables only where Bash
         // reaps jobs: before each top-level command of a parsed text, in
         // loops (`runFor`, `runWhile`, ...) and after waiting for a foreground
@@ -177,8 +178,9 @@ fn stopRequested(sh: *const Shell) bool {
 /// line, the last command of an `&&`/`||` list counts too, as Bash execs the
 /// second command of the last connection it parsed. The traps are checked
 /// when the command runs (`pipeline.execAllowed`), as `trap ... && cmd` may
-/// set one.
-fn forkFree(stmt: ast.Stmt, starts_line: bool) bool {
+/// set one. `redirects_ok` is for a forked subshell, which may exec a command
+/// that has redirections or run a nested `( ... )` in place.
+fn forkFree(stmt: ast.Stmt, starts_line: bool, redirects_ok: bool) bool {
     const chain = switch (stmt) {
         .pipeline => |p| p,
         else => return false,
@@ -188,7 +190,8 @@ fn forkFree(stmt: ast.Stmt, starts_line: bool) bool {
     if (line.background or line.negate or line.time != .none) return false;
     if (line.commands.len != 1) return false;
     const cmd = line.commands[0];
-    return cmd.subshell == null and cmd.group == null and cmd.compound == null and cmd.coproc == null and cmd.redirects.len == 0;
+    if (redirects_ok and cmd.subshell != null) return cmd.redirects.len == 0;
+    return cmd.subshell == null and cmd.group == null and cmd.compound == null and cmd.coproc == null and (redirects_ok or cmd.redirects.len == 0);
 }
 
 /// The line of a statement's last token, 0 when the parser did not record
