@@ -454,9 +454,23 @@ pub fn waitAny(flags: u32) ?ChildEvent {
     }
 }
 
+/// Signals the terminal sends the foreground group for a typed Ctrl-Z, Ctrl-C
+/// or Ctrl-Backslash. The shell hands a job the terminal (`tcsetpgrp`) as soon as the
+/// job is forked, often before the child has run, while the child still has
+/// the shell's TSTP/INT/QUIT dispositions (ignored or caught). A key typed in
+/// that window would be lost, so `launch` blocks these signals across `fork`:
+/// the child starts with them held pending and releases them only after
+/// `resetSignals`, when a pending one takes its default action. A signal
+/// blocked at generation is queued even if ignored, so none is dropped.
+fn jobControlSignals() linux.sigset_t {
+    var set = linux.sigemptyset();
+    for ([_]linux.SIG{ .INT, .QUIT, .TSTP }) |sig| linux.sigaddset(&set, sig);
+    return set;
+}
+
 /// `group` is the process group to join: 0 makes this child the leader of a
 /// new one, null keeps the shell's.
-fn childRun(stage: Stage, fd_in: i32, fd_out: i32, pipes: []const [2]i32, group: ?i32, terminal_fd: i32, ignore_interrupts: bool) noreturn {
+fn childRun(stage: Stage, fd_in: i32, fd_out: i32, pipes: []const [2]i32, group: ?i32, terminal_fd: i32, ignore_interrupts: bool, unblock_mask: *const linux.sigset_t) noreturn {
     // Both parent and child call setpgid so neither has to win the race.
     if (group) |pgid| {
         _ = linux.setpgid(0, pgid);
@@ -471,6 +485,8 @@ fn childRun(stage: Stage, fd_in: i32, fd_out: i32, pipes: []const [2]i32, group:
         setHandler(.INT, linux.SIG.IGN);
         setHandler(.QUIT, linux.SIG.IGN);
     }
+    // Only now may a held Ctrl-Z or Ctrl-C act, with the default disposition.
+    _ = linux.sigprocmask(linux.SIG.SETMASK, unblock_mask, null);
 
     const sources = [3]i32{ fd_in, fd_out, stage.stdio.err };
     var cross_standard = false;
@@ -728,7 +744,8 @@ fn supervise(stage: Stage, alive: i32, limit_ms: u64) noreturn {
     if (linux.errno(rc) != .SUCCESS) killOwnGroup();
     if (rc == 0) {
         sys.closeFd(alive);
-        childRun(stage, stage.stdio.in, stage.stdio.out, &.{}, null, -1, false);
+        const none = std.mem.zeroes(linux.sigset_t);
+        childRun(stage, stage.stdio.in, stage.stdio.out, &.{}, null, -1, false, &none);
     }
     const child: i32 = @intCast(rc);
     // A forked child has no timer, so only the supervisor carries it. The
@@ -808,6 +825,10 @@ pub fn launch(arena: std.mem.Allocator, stages: []const Stage, options: LaunchOp
 
     const pids = try arena.alloc(i32, stages.len);
     var pgid: i32 = 0;
+    const held = jobControlSignals();
+    var old_mask: linux.sigset_t = undefined;
+    _ = linux.sigprocmask(linux.SIG.BLOCK, &held, &old_mask);
+    defer _ = linux.sigprocmask(linux.SIG.SETMASK, &old_mask, null);
 
     for (stages, 0..) |stage, idx| {
         const fd_in = if (idx == 0) stage.stdio.in else pipes.items[idx - 1][0];
@@ -822,7 +843,7 @@ pub fn launch(arena: std.mem.Allocator, stages: []const Stage, options: LaunchOp
             return error.ForkFailed;
         }
         const pid: i32 = @intCast(rc);
-        if (pid == 0) childRun(stage, fd_in, fd_out, pipes.items, if (options.new_group) pgid else null, options.terminal_fd, options.ignore_interrupts);
+        if (pid == 0) childRun(stage, fd_in, fd_out, pipes.items, if (options.new_group) pgid else null, options.terminal_fd, options.ignore_interrupts, &old_mask);
 
         pids[idx] = pid;
         if (options.new_group) {
