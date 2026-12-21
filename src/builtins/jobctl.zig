@@ -77,7 +77,7 @@ pub fn jobsBuiltin(ctx: Ctx) u8 {
     // still shows job 2), but drops the reported jobs after listing, as
     // Bash's `list_one_job` does.
     if (specs.len == 0) {
-        ctx.sh.jobs.sweep(ctx.sh.gpa);
+        ctx.sh.jobs.sweepNow(ctx.sh.gpa);
         ctx.sh.reapForCommandString();
         for (ctx.sh.jobs.jobs.items) |*job| {
             if (select.wants(job)) show(ctx, job, format);
@@ -93,7 +93,7 @@ pub fn jobsBuiltin(ctx: Ctx) u8 {
     }
     // After a plain `jobs`, a script keeps what it listed until the line
     // ends (`jobs; wait %1` still finds the job), as in Bash.
-    if (specs.len != 0 or ctx.sh.interactive) ctx.sh.jobs.sweep(ctx.sh.gpa);
+    if (specs.len != 0 or ctx.sh.interactive) ctx.sh.jobs.sweepNow(ctx.sh.gpa);
     return status;
 }
 

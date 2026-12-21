@@ -440,6 +440,12 @@ pub const Table = struct {
     /// Drops jobs that finished and have already been reported.
     pub fn sweep(self: *Table, allocator: std.mem.Allocator) void {
         if (self.sweep_held != 0) return;
+        self.sweepNow(allocator);
+    }
+
+    /// `sweep` for a job builtin (`wait`, `jobs`): the script asked for the
+    /// cleanup, so a running trap action does not hold it back.
+    pub fn sweepNow(self: *Table, allocator: std.mem.Allocator) void {
         var i: usize = 0;
         while (i < self.jobs.items.len) {
             const job = &self.jobs.items[i];

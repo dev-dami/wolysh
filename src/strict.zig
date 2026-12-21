@@ -77,7 +77,7 @@ fn runHandler(sh: *Shell, handler: []const u8) void {
     running_traps += 1;
     sh.jobs.sweep_held += 1;
     _ = runner(sh, text, @max(saved_line, 1));
-    sh.jobs.sweep_held -= 1;
+    sh.jobs.sweep_held -|= 1;
     running_traps -= 1;
     sh.return_pending = saved_return;
     sh.return_code = saved_code;
@@ -222,6 +222,8 @@ fn syncFatalHandlers(sh: *Shell) void {
 /// unless `set -E`) are dropped. Traps the child sets itself still run.
 pub fn enterSubshell(sh: *Shell) void {
     sh.subshell_depth += 1;
+    // The parent's trap action does not run in this process: no hold to keep.
+    sh.jobs.sweep_held = 0;
     var sig: u32 = 1;
     while (sig <= Shell.max_signal) : (sig += 1) {
         // A signal the parent has yet to handle is the parent's business.
