@@ -5,6 +5,7 @@ const expand_mod = @import("../expand.zig");
 const proc = @import("../proc.zig");
 const shellmod = @import("../shell.zig");
 const sys = @import("../sys.zig");
+const value_mod = @import("../value.zig");
 
 const Shell = shellmod.Shell;
 
@@ -31,18 +32,19 @@ pub const High = struct {
 };
 
 /// A `{name}>file` descriptor allocated in the shell, and what `name` held
-/// before (null when it was unset).
+/// before (null when it was unset). `previous` is the whole value, so an
+/// array named by `{v}` comes back as an array.
 pub const Named = struct {
     fd: i32,
     name: []const u8,
-    previous: ?[]const u8,
+    previous: ?value_mod.Value,
 
     /// Bash performs the redirection in the forked child, so the shell keeps
     /// neither the descriptor nor the variable once the child has started.
     pub fn release(self: Named, sh: *Shell) void {
         _ = linux.close(self.fd);
-        if (self.previous) |text| {
-            sh.assignVar(self.name, .{ .string = text }) catch {};
+        if (self.previous) |previous| {
+            sh.assignVar(self.name, previous) catch {};
         } else {
             _ = sh.unsetVar(self.name);
         }
@@ -99,6 +101,9 @@ const Reopen = struct {
     fd: i32 = -1,
     flags: u32 = 0,
     path: []const u8 = "",
+    /// `{v}<&N`: the logical descriptor the child duplicates onto `v`'s, when
+    /// the parent's copy may not be what the child has at `N`.
+    dup: i32 = -1,
 };
 
 const SavedFd = struct { fd: i32, saved: i32, cloexec: bool };
@@ -195,10 +200,21 @@ pub fn apply(
 
     for (cmd.redirects) |redirect| {
         if (redirect.fd_var.len != 0) {
-            const previous: ?[]const u8 = if (sh.getVar(redirect.fd_var)) |v| v.renderAlloc(arena) catch null else null;
+            const previous: ?value_mod.Value = if (sh.getVar(redirect.fd_var)) |v| try shellmod.cloneValue(arena, v) else null;
+            // Room first: once `openNamed` has allocated the descriptor, an
+            // allocation failure would abandon it.
+            try named.ensureUnusedCapacity(arena, 1);
             var allocated: i32 = -1;
-            const moved = try openNamed(sh, arena, redirect, &map, &allocated);
-            if (allocated >= 0) try named.append(arena, .{ .fd = allocated, .name = redirect.fd_var, .previous = previous });
+            var reopen: Reopen = .{ .forked = forked };
+            const moved = try openNamed(sh, arena, redirect, &map, &allocated, &reopen);
+            if (allocated >= 0) {
+                named.appendAssumeCapacity(.{ .fd = allocated, .name = redirect.fd_var, .previous = previous });
+                // `{v}</dev/stdin` in a forked stage names the stream the stage
+                // wires, which only the child sees: it reopens it over `v`'s
+                // descriptor, which it inherits.
+                if (reopen.dup >= 0) try actions.append(arena, .{ .target = allocated, .source = reopen.dup });
+                if (reopen.fd >= 0) try actions.append(arena, .{ .target = allocated, .source = allocated, .reopen = reopen.fd, .reopen_flags = reopen.flags, .reopen_path = reopen.path });
+            }
             if (moved) |source| {
                 try closeLogical(sh, arena, source, floor, &map, opened, &actions);
             }
@@ -589,7 +605,7 @@ pub fn applyPersistent(sh: *Shell, arena: std.mem.Allocator, redirects: []const 
 fn persistOne(sh: *Shell, arena: std.mem.Allocator, redirect: ast.Redirect) Error!void {
     if (redirect.fd_var.len != 0) {
         // `exec {v}>&4-` leaves the shell without 4, as Bash does.
-        if (try openNamed(sh, arena, redirect, null, null)) |moved| _ = linux.close(shellFd(sh, moved));
+        if (try openNamed(sh, arena, redirect, null, null, null)) |moved| _ = linux.close(shellFd(sh, moved));
         return;
     }
     const target_fd = redirect.targetFd();
@@ -636,7 +652,7 @@ fn install(sh: *Shell, source: i32, target_fd: i32) Error!void {
 /// left open after the command. `{name}>&-` closes the one `name` holds.
 /// Returns the source descriptor of a move (`{name}>&N-`), which the caller
 /// must close.
-fn openNamed(sh: *Shell, arena: std.mem.Allocator, redirect: ast.Redirect, map: ?*const Map, allocated: ?*i32) Error!?i32 {
+fn openNamed(sh: *Shell, arena: std.mem.Allocator, redirect: ast.Redirect, map: ?*const Map, allocated: ?*i32, reopen: ?*Reopen) Error!?i32 {
     var source: i32 = -1;
     var owned = false;
     var moved: ?i32 = null;
@@ -651,6 +667,11 @@ fn openNamed(sh: *Shell, arena: std.mem.Allocator, redirect: ast.Redirect, map: 
             },
             .fd, .move => |source_fd| {
                 if (spec == .move) moved = source_fd;
+                // As `duplicate` does: the child's 0-2 are wired by the
+                // stage (pipes), so it duplicates its own, not the parent's.
+                if (reopen) |note| if (map) |m| {
+                    if (source_fd <= 2 or m.get(source_fd) != null) note.dup = source_fd;
+                };
                 if (map) |m| {
                     // What an earlier redirection of this command made of it.
                     source = m.resolve(source_fd) orelse return reportFd(sh, source_fd, "Bad file descriptor");
@@ -662,7 +683,7 @@ fn openNamed(sh: *Shell, arena: std.mem.Allocator, redirect: ast.Redirect, map: 
             },
         }
     } else {
-        source = try openTarget(sh, arena, redirect, temp_floor, map, null);
+        source = try openTarget(sh, arena, redirect, temp_floor, map, reopen);
         owned = true;
     }
     defer if (owned) {
