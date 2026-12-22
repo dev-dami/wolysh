@@ -170,6 +170,18 @@ class Session:
         between the handover and the child's exec is ignored."""
         return self.read_until_count(marker, count, timeout) and self.wait_for_job_terminal(timeout)
 
+    def wait_for_program(self, command, timeout=TIMEOUT):
+        """Like `wait_for_foreground_job`, for a program that prints nothing:
+        waits until the job that owns the terminal has become `command`."""
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            leader = str(os.tcgetpgrp(self.fd))
+            shown = subprocess.run(["ps", "-o", "args=", "-p", leader], capture_output=True, text=True).stdout
+            if shown.strip() == command:
+                return True
+            self.drain(0.02, first=0.05)
+        return False
+
     def close(self):
         try:
             os.kill(self.pid, signal.SIGKILL)
@@ -862,6 +874,7 @@ def main():
     j.clear()
     j.send("sleep 10\r")
     j.wait_for_job_terminal()
+    j.wait_for_program("sleep 10")
     j.send(b"\x1a")
     check("Ctrl-Z prints the Stopped notice in bash's layout",
           j.read_until(rb"\[1\]\+  Stopped {17}sleep 10", regex=True))
