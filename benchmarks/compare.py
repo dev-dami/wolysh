@@ -76,14 +76,13 @@ def source_for(job, shell):
     return job.get(shell, job["other"])
 
 
-def run_job(binary, shell, source, env, cwd):
-    # The loops end on a failed test, so the status says nothing; an error
-    # message does.
+def run_job(name, binary, shell, source, env, cwd):
     start = time.perf_counter_ns()
     done = subprocess.run([binary, *QUIET[shell], "-c", source], env=env, cwd=cwd, capture_output=True, timeout=60)
     elapsed = (time.perf_counter_ns() - start) / 1e6
-    if done.stderr:
-        raise RuntimeError(f"{shell}: {done.stderr.decode(errors='replace')[:400]}")
+    # The loop ends on a test that fails, which is its status.
+    if done.returncode != (1 if name == "loop" else 0) or done.stderr:
+        raise RuntimeError(f"{shell} {name}: status {done.returncode} {done.stderr.decode(errors='replace')[:400]}")
     return elapsed
 
 
@@ -91,7 +90,7 @@ def check_job(name, job, binary, shell, env, cwd):
     tail, expected = PROOFS[name]
     source = source_for(job, shell).rstrip("; ") + "\n" + source_for(tail, shell)
     done = subprocess.run([binary, *QUIET[shell], "-c", source], env=env, cwd=cwd, capture_output=True, text=True, timeout=60)
-    if done.stdout.strip() != expected or done.stderr:
+    if done.returncode or done.stdout.strip() != expected or done.stderr:
         raise RuntimeError(f"{shell} did not do the {name} job: {done.stdout[:200]!r} {done.stderr[:200]!r}")
 
 
@@ -119,9 +118,14 @@ def first_command(binary, shell, env, cwd):
         # The echo shows the quotes, so only the command's output matches.
         os.write(fd, b"echo rea''dy\r")
         while b"ready" not in seen:
-            if not select.select([fd], [], [], 10)[0]:
+            left = start / 1e9 + 10 - time.perf_counter()
+            try:
+                read = os.read(fd, 65536) if left > 0 and select.select([fd], [], [], left)[0] else b""
+            except OSError:  # Linux, once the shell is gone; macOS reads nothing.
+                read = b""
+            if not read:
                 raise RuntimeError(f"{shell} never ran the command: {seen!r}")
-            seen += os.read(fd, 65536)
+            seen += read
             for ask, answer in ANSWERS:
                 while seen.count(ask) > answered[ask]:
                     answered[ask] += 1
@@ -150,6 +154,8 @@ def main():
     parser.add_argument("--json", action="store_true")
     parser.add_argument("--show", type=Path, metavar="RESULTS", help="print a recorded result and exit")
     args = parser.parse_args()
+    if args.runs < 1:
+        parser.error("--runs must be at least 1")
     if args.show:
         show(json.loads(args.show.read_text()))
         return
@@ -175,7 +181,7 @@ def main():
             for shell in SHELLS:
                 check_job(name, job, binaries[shell], shell, env, files)
         work = {
-            name: (lambda shell, job=job: run_job(binaries[shell], shell, source_for(job, shell), env, files))
+            name: (lambda shell, name=name, job=job: run_job(name, binaries[shell], shell, source_for(job, shell), env, files))
             for name, job in jobs().items()
         }
         work["first_command"] = lambda shell: first_command(binaries[shell], shell, env, home)
