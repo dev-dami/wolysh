@@ -589,18 +589,19 @@ def main():
             s.clear()
             s.send("fg\r")
             # After fg the job, not the shell, must own the terminal.
-            resumed = ok and s.wait_for_job_terminal(3.0)
+            resumed = ok and s.wait_for_job_terminal()
             # A stale stop report makes fg give the terminal back at once.
             s.drain(0.4)
-            if not (resumed and os.tcgetpgrp(s.fd) != os.getpgid(s.pid)):
-                bad.append(n)
+            owned = os.tcgetpgrp(s.fd) != os.getpgid(s.pid)
+            if not (resumed and owned):
+                bad.append((n, f"stopped={ok} resumed={resumed} owns_terminal={owned}", s.buf[-200:]))
             s.send(b"\x03")
             s.read_until(b"\xe2\x9d\xaf", timeout=TIMEOUT)
             s.clear()
             s.send("jobs\r")
             s.drain(0.3)
             if b"Stopped" in s.buf:
-                bad.append(n)
+                bad.append((n, "still stopped"))
                 s.send("kill -9 %%\r")
                 s.drain(0.3)
         check(label, not bad, f"rounds that did not resume: {bad}")
