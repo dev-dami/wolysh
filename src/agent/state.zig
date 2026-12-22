@@ -337,9 +337,10 @@ pub fn getsid() i32 {
 /// the members of group `skip_group`, which the caller signals itself.
 /// Background jobs get process groups of their own, so the session, which a
 /// run or a session host starts with `setsid`, is what holds all of them.
-pub fn signalSession(sid: i32, skip: i32, skip_group: ?i32, sig: u32) void {
+/// False when macOS would not list the processes, so none was signalled.
+pub fn signalSession(sid: i32, skip: i32, skip_group: ?i32, sig: u32) bool {
     if (os.is_darwin) return signalSessionDarwin(sid, skip, skip_group, sig);
-    var dir = fs.openDir("/proc") orelse return;
+    var dir = fs.openDir("/proc") orelse return true;
     defer dir.close();
     while (dir.next()) |entry| {
         const pid = std.fmt.parseInt(i32, entry.name, 10) catch continue;
@@ -348,19 +349,25 @@ pub fn signalSession(sid: i32, skip: i32, skip_group: ?i32, sig: u32) void {
         if (ids.session != sid or (skip_group != null and ids.group == skip_group.?)) continue;
         _ = os.kill(pid, sig);
     }
+    return true;
 }
 
-fn signalSessionDarwin(sid: i32, skip: i32, skip_group: ?i32, sig: u32) void {
+fn signalSessionDarwin(sid: i32, skip: i32, skip_group: ?i32, sig: u32) bool {
     var arena_state = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer arena_state.deinit();
-    const list = linux.processes(arena_state.allocator()) catch return;
-    for (list) |process| {
-        if (process.pid <= 0 or process.pid == skip or process.zombie) continue;
-        if (skip_group != null and process.group == skip_group.?) continue;
-        const session = linux.getsid(process.pid);
+    const list = linux.processIds(arena_state.allocator()) catch return false;
+    for (list) |pid| {
+        if (pid <= 0 or pid == skip) continue;
+        // Fails for a process that is gone, a zombie included.
+        const session = linux.getsid(pid);
         if (linux.errno(session) != .SUCCESS or session != @as(usize, @intCast(sid))) continue;
-        _ = os.kill(process.pid, sig);
+        if (skip_group) |group| {
+            const own = linux.getpgid(pid);
+            if (linux.errno(own) == .SUCCESS and own == @as(usize, @intCast(group))) continue;
+        }
+        _ = os.kill(pid, sig);
     }
+    return true;
 }
 
 pub const ProcessIds = struct {

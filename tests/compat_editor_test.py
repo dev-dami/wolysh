@@ -280,7 +280,8 @@ class EditorTests(unittest.TestCase):
         self.assertTrue(s.read_until(b"ls --almost-all ", plain=True), s.plain()[-300:])
 
     def test_edit_and_execute_in_editor(self):
-        s = self.session(env={"VISUAL": "sed -i.orig s/before-edit/after-edit/"})
+        # The backup goes next to the script, which is in TMPDIR.
+        s = self.session(env={"VISUAL": "sed -i.orig s/before-edit/after-edit/", "TMPDIR": str(self.temp_dir())})
         s.buf = b""
         s.send(b"echo before-edit\x18\x05")
         self.assertTrue(s.read_until(b"\nafter-edit\n", plain=True), s.plain()[-300:])

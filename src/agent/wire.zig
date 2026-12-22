@@ -223,10 +223,12 @@ const UnixAddress = struct {
     addr: linux.sockaddr.un,
     dir_fd: ?i32 = null,
 
-    fn release(self: UnixAddress) void {
-        const fd = self.dir_fd orelse return;
-        if (os.is_darwin) _ = linux.fchdir(fd);
+    /// False when the shell could not get back to its directory.
+    fn release(self: UnixAddress) bool {
+        const fd = self.dir_fd orelse return true;
+        const back = !os.is_darwin or linux.errno(linux.fchdir(fd)) == .SUCCESS;
         _ = linux.close(fd);
+        return back;
     }
 };
 
@@ -274,12 +276,18 @@ pub const ConnectError = error{ NoDaemon, PathTooLong, SocketFailed };
 /// file and one nobody listens on.
 pub fn connect(path: []const u8) ConnectError!i32 {
     const address = unixAddress(path) orelse return error.PathTooLong;
-    defer address.release();
+    const connected = connectTo(&address.addr);
+    if (address.release()) return connected;
+    if (connected) |fd| _ = linux.close(fd) else |_| {}
+    return error.SocketFailed;
+}
+
+fn connectTo(addr: *const linux.sockaddr.un) ConnectError!i32 {
     const rc = linux.socket(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0);
     if (linux.errno(rc) != .SUCCESS) return error.SocketFailed;
     const fd: i32 = @intCast(rc);
     while (true) {
-        switch (linux.errno(linux.connect(fd, &address.addr, @sizeOf(linux.sockaddr.un)))) {
+        switch (linux.errno(linux.connect(fd, addr, @sizeOf(linux.sockaddr.un)))) {
             .SUCCESS => return fd,
             .INTR => continue,
             else => {
@@ -294,13 +302,19 @@ pub fn connect(path: []const u8) ConnectError!i32 {
 /// removed first.
 pub fn listen(path: [:0]const u8) ?i32 {
     const address = unixAddress(path) orelse return null;
-    defer address.release();
+    const listening = listenAt(&address.addr);
+    if (address.release()) return listening;
+    if (listening) |fd| _ = linux.close(fd);
+    return null;
+}
+
+fn listenAt(addr: *const linux.sockaddr.un) ?i32 {
     const rc = linux.socket(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0);
     if (linux.errno(rc) != .SUCCESS) return null;
     const fd: i32 = @intCast(rc);
     // The umask decides the socket file's mode at bind time.
     const previous = sys.umask(0o177);
-    const bound = linux.errno(linux.bind(fd, @ptrCast(&address.addr), @sizeOf(linux.sockaddr.un))) == .SUCCESS;
+    const bound = linux.errno(linux.bind(fd, @ptrCast(addr), @sizeOf(linux.sockaddr.un))) == .SUCCESS;
     _ = sys.umask(previous);
     if (!bound or linux.errno(linux.listen(fd, 64)) != .SUCCESS) {
         _ = linux.close(fd);

@@ -252,12 +252,19 @@ pub fn signalFromName(text: []const u8) ?linux.SIG {
     for (known) |entry| {
         if (std.mem.eql(u8, name, entry[0])) return entry[1];
     }
+    // `EMT` and `INFO`.
+    if (os.is_darwin) {
+        for (os.signal_names[1..], 1..) |known_name, n| {
+            if (std.mem.eql(u8, name, known_name)) return @enumFromInt(n);
+        }
+    }
     return null;
 }
 
 /// Canonical short name of a signal number, without the `SIG` prefix.
 pub fn signalName(sig: u32) []const u8 {
     if (sig == 0 or sig > os.max_signal) return "0";
+    if (os.is_darwin) return os.signal_names[sig];
     const named: linux.SIG = @enumFromInt(sig);
     return switch (named) {
         .HUP => "HUP",

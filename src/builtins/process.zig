@@ -165,7 +165,15 @@ pub fn ulimit(ctx: Ctx) u8 {
                 'H' => hard = true,
                 'S' => soft = true,
                 'a' => all = true,
-                else => selected.append(ctx.sh.gpa, findLimit(c).?) catch return 1,
+                else => {
+                    // macOS has fewer limits than the options name.
+                    const limit = findLimit(c) orelse {
+                        ctx.errFmt("wsh: ulimit: -{c}: invalid option\n", .{c});
+                        ctx.err(ulimit_usage);
+                        return 2;
+                    };
+                    selected.append(ctx.sh.gpa, limit) catch return 1;
+                },
             },
         }
     }

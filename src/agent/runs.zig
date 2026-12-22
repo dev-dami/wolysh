@@ -1245,7 +1245,12 @@ fn kill(ctx: Context, args: []const []const u8) u8 {
         return 1;
     }
     // Background jobs of the run sit in process groups of their own.
-    if (run.meta.sid) |sid| state.signalSession(sid, run.meta.supervisor orelse 0, pgid, sig);
+    if (run.meta.sid) |sid| {
+        if (!state.signalSession(sid, run.meta.supervisor orelse 0, pgid, sig)) {
+            ctx.errFmt("wsh: run: {s}: signalled, but its background jobs could not be listed\n", .{run_name});
+            return 1;
+        }
+    }
     return 0;
 }
 

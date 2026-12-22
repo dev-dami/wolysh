@@ -166,9 +166,21 @@ class PrintfTests(unittest.TestCase):
             with self.subTest(tz=tz):
                 env = dict(os.environ, TZ=tz, LC_ALL="C")
                 ours = run_shell(command, env=env).stdout
-                # macOS's own localtime gets 1970 wrong where summer time ran.
-                if not MACOS or tz in ("UTC", "America/New_York"):
-                    self.assertEqual(ours, run_bash(command, env=env).stdout)
+                # macOS's own localtime gets 1970 wrong where summer time
+                # ran, so there these two are what Bash prints on Linux.
+                expected = {
+                    "Europe/London": b"1970-01-01 01:00:00 Thu Jan  1 001 +0100 BST|0 00 00 01 1970\n"
+                    b"2024-07-01 13:00:00 Mon Jul  1 183 +0100 BST|1719835200 26 27 27 2024\n"
+                    b"2024-01-15 12:00:00 Mon Jan 15 015 +0000 GMT|1705320000 02 03 03 2024\n"
+                    b"2100-01-01 00:00:00 Fri Jan  1 001 +0000 GMT|4102444800 00 00 53 2099\n"
+                    b"[          1970-01-01][70    ][1970]\n",
+                    "AEST-10AEDT,M10.1.0,M4.1.0/3": b"1970-01-01 11:00:00 Thu Jan  1 001 +1100 AEDT|0 00 00 01 1970\n"
+                    b"2024-07-01 22:00:00 Mon Jul  1 183 +1000 AEST|1719835200 26 27 27 2024\n"
+                    b"2024-01-15 23:00:00 Mon Jan 15 015 +1100 AEDT|1705320000 02 03 03 2024\n"
+                    b"2100-01-01 11:00:00 Fri Jan  1 001 +1100 AEDT|4102444800 00 00 53 2099\n"
+                    b"[          1970-01-01][70    ][1970]\n",
+                }.get(tz) if MACOS else None
+                self.assertEqual(ours, expected or run_bash(command, env=env).stdout)
         now = run_shell("printf '%(%s)T'")
         self.assertLess(abs(int(now.stdout) - int(time.time())), 5)
 
@@ -311,6 +323,9 @@ class UlimitTests(unittest.TestCase):
     def test_errors(self):
         self.assertEqual(run_shell("ulimit -n abc").returncode, 1)
         self.assertEqual(run_shell("ulimit -z").returncode, 2)
+        if MACOS:
+            self.assertEqual(run_shell("ulimit -i").returncode, 2)
+            self.assertIn(b"User defined signal 1", run_shell("sh -c 'kill -USR1 $$'; :").stderr)
         result = run_shell("ulimit -a")
         self.assertIn(b"open files                          (-n) ", result.stdout)
         self.assertEqual(result.stdout.count(b"\n"), 11 if MACOS else 17)

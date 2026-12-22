@@ -183,7 +183,10 @@ const ext = struct {
     extern "c" fn pread(fd: c_int, buf: [*]u8, len: usize, offset: i64) isize;
     extern "c" fn proc_pidinfo(pid: c_int, flavor: c_int, arg: u64, buf: ?*anyopaque, len: c_int) c_int;
     extern "c" fn proc_pidfdinfo(pid: c_int, fd: c_int, flavor: c_int, buf: ?*anyopaque, len: c_int) c_int;
-    extern "c" fn pselect(n: c_int, r: ?*FdSet, w: ?*FdSet, e: ?*FdSet, timeout: ?*const timespec, mask: ?*const sigset_t) c_int;
+    extern "c" fn proc_listallpids(buf: ?[*]pid_t, len: c_int) c_int;
+    extern "c" fn proc_pidpath(pid: c_int, buf: [*]u8, len: u32) c_int;
+    // This variant takes descriptors past 1023.
+    extern "c" fn @"pselect$DARWIN_EXTSN"(n: c_int, r: ?*FdSet, w: ?*FdSet, e: ?*FdSet, timeout: ?*const timespec, mask: ?*const sigset_t) c_int;
     extern "c" fn read(fd: c_int, buf: [*]u8, len: usize) isize;
     extern "c" fn write(fd: c_int, buf: [*]const u8, len: usize) isize;
     extern "c" fn readlink(path: [*:0]const u8, buf: [*]u8, len: usize) isize;
@@ -697,6 +700,19 @@ pub fn processes(arena: std.mem.Allocator) ![]Process {
     return &.{};
 }
 
+/// The ids of every process.
+pub fn processIds(arena: std.mem.Allocator) ![]pid_t {
+    var room: usize = 4096;
+    while (room <= 1 << 20) : (room *= 2) {
+        const list = try arena.alloc(pid_t, room);
+        const got = ext.proc_listallpids(list.ptr, @intCast(room * @sizeOf(pid_t)));
+        if (got <= 0) break;
+        // A full list may have left some out.
+        if (got < room) return list[0..@intCast(got)];
+    }
+    return error.Unavailable;
+}
+
 pub const ListenSocket = struct {
     port: u16,
     /// Network byte order; IPv4 fills the first four bytes.
@@ -745,8 +761,12 @@ pub fn osType() []const u8 {
     return std.fmt.bufPrint(&os_type_buf, "darwin{s}", .{major}) catch "darwin";
 }
 
-/// The path of the running binary, symbolic links resolved.
+/// The path of the running binary, symbolic links resolved. The kernel knows
+/// it; the path the shell was started by may be a link that has moved on to
+/// another binary since, and only stands in when the kernel has no answer.
 pub fn selfExe(buf: *[PATH_MAX]u8) ?[]const u8 {
+    const known = ext.proc_pidpath(c.getpid(), buf, buf.len);
+    if (known > 0 and known < buf.len) return buf[0..@intCast(known)];
     var raw: [PATH_MAX]u8 = undefined;
     var len: u32 = raw.len;
     if (ext._NSGetExecutablePath(&raw, &len) != 0) return null;
@@ -756,8 +776,11 @@ pub fn selfExe(buf: *[PATH_MAX]u8) ?[]const u8 {
 
 // --- waiting -------------------------------------------------------------------
 
+/// How many descriptors `ppoll` can wait on.
+const max_waited = 1 << 14;
+
 const FdSet = extern struct {
-    bits: [32]u32 = @splat(0),
+    bits: [max_waited / 32]u32 = @splat(0),
 
     fn add(self: *FdSet, fd: i32) void {
         const n: u32 = @intCast(fd);
@@ -774,7 +797,7 @@ pub fn poll(fds: [*]pollfd, count: c.nfds_t, timeout: i32) usize {
     if (errno(rc) != .SUCCESS or rc == 0) return rc;
     // `poll` refuses `/dev/tty`, which `select` can wait on.
     for (fds[0..count]) |entry| {
-        if (entry.revents & POLL.NVAL == 0 or entry.fd >= 1024) continue;
+        if (entry.revents & POLL.NVAL == 0 or entry.fd >= max_waited) continue;
         if (c.fcntl(entry.fd, F.GETFD) < 0) continue;
         if (timeout < 0) return ppoll(fds, count, null, null);
         const limit: timespec = .{ .sec = @divTrunc(timeout, 1000), .nsec = @as(isize, @rem(timeout, 1000)) * 1_000_000 };
@@ -790,12 +813,12 @@ pub fn ppoll(fds: [*]pollfd, count: c.nfds_t, timeout: ?*const timespec, mask: ?
     for (fds[0..count]) |*entry| {
         entry.revents = 0;
         if (entry.fd < 0) continue;
-        if (entry.fd >= 1024) return fail(.INVAL);
+        if (entry.fd >= max_waited) return fail(.INVAL);
         if (entry.events & POLL.IN != 0) readable.add(entry.fd);
         if (entry.events & POLL.OUT != 0) writable.add(entry.fd);
         top = @max(top, entry.fd);
     }
-    const rc = ret(ext.pselect(top + 1, &readable, &writable, null, timeout, mask));
+    const rc = ret(ext.@"pselect$DARWIN_EXTSN"(top + 1, &readable, &writable, null, timeout, mask));
     if (errno(rc) != .SUCCESS) return rc;
     var ready: usize = 0;
     for (fds[0..count]) |*entry| {

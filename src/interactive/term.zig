@@ -131,7 +131,12 @@ pub fn readByteInterruptible(fd: i32) ReadResult {
         .{ .fd = fd, .events = linux.POLL.IN, .revents = 0 },
         .{ .fd = wake_fd, .events = linux.POLL.IN, .revents = 0 },
     };
-    if (linux.errno(linux.ppoll(&fds, fds.len, null, &previous)) == .INTR) return .interrupted;
+    switch (linux.errno(linux.ppoll(&fds, fds.len, null, &previous))) {
+        .SUCCESS => {},
+        .INTR => return .interrupted,
+        // No wait to rely on: the read below must not hold signals back.
+        else => _ = linux.sigprocmask(linux.SIG.SETMASK, &previous, null),
+    }
     if (fds[1].revents != 0) return .interrupted;
 
     var b: [1]u8 = undefined;

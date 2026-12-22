@@ -2970,6 +2970,9 @@ fn completeJobs(sh: *Shell, arena: Allocator, word: []const u8, items: *std.Arra
 /// First field of each line of a passwd-format file (`/etc/passwd`,
 /// `/etc/group`) that starts with `prefix`.
 fn accountNames(arena: Allocator, of: enum { users, groups }, prefix: []const u8, out: *std.ArrayList([]const u8)) !void {
+    // macOS asks a directory service, which may be a company's and take
+    // seconds: Tab may wait for that, a typed key may not.
+    if (os.is_darwin and !helpers_allowed) return;
     const text = ((if (of == .users) os.passwdText(arena, .all) else os.groupText(arena)) catch null) orelse return;
     var lines = std.mem.splitScalar(u8, text, '\n');
     while (lines.next()) |line| {

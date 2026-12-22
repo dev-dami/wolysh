@@ -527,9 +527,12 @@ class RedirectCompatibilityTests(unittest.TestCase):
         # Every name Bash lists is accepted, in Bash's order.
         bash = subprocess.run(["bash", "-c", "shopt"], capture_output=True, check=True)
         expected = [line.split()[0] for line in bash.stdout.decode().splitlines()]
-        if not BASH_IS_REFERENCE:
-            expected = [name for name in names if name in expected]
-        self.assertEqual([name for name in names if name in expected], expected)
+        if BASH_IS_REFERENCE:
+            self.assertEqual([name for name in names if name in expected], expected)
+        else:
+            # Bash 5.3 has two new options and another order.
+            self.assertEqual(set(expected) - set(names) - {"array_expand_once", "bash_source_fullpath"}, set())
+            self.assertEqual(names[:2] + names[-1:], ["autocd", "assoc_expand_once", "xpg_echo"])
 
 
 class Session:

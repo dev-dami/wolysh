@@ -1,6 +1,7 @@
 //! Job table for wolysh.
 
 const std = @import("std");
+const os = @import("os.zig");
 
 pub const State = enum {
     running,
@@ -64,6 +65,7 @@ pub const Exit = struct {
 /// What `strsignal` says for a signal, which Bash prints for a job a
 /// signal killed or stopped (`Terminated`, `Killed`, `Stopped`).
 pub fn signalDescription(sig: u32) []const u8 {
+    if (os.is_darwin) return darwinDescription(sig);
     return switch (sig) {
         1 => "Hangup",
         2 => "Interrupt",
@@ -96,6 +98,44 @@ pub fn signalDescription(sig: u32) []const u8 {
         29 => "I/O possible",
         30 => "Power failure",
         31 => "Bad system call",
+        else => "Unknown signal",
+    };
+}
+
+/// The same words under the numbers macOS gives its signals.
+fn darwinDescription(sig: u32) []const u8 {
+    return switch (sig) {
+        1 => "Hangup",
+        2 => "Interrupt",
+        3 => "Quit",
+        4 => "Illegal instruction",
+        5 => "Trace/breakpoint trap",
+        6 => "Aborted",
+        7 => "EMT trap",
+        8 => "Floating point exception",
+        9 => "Killed",
+        10 => "Bus error",
+        11 => "Segmentation fault",
+        12 => "Bad system call",
+        13 => "Broken pipe",
+        14 => "Alarm clock",
+        15 => "Terminated",
+        16 => "Urgent I/O condition",
+        17 => "Stopped (signal)",
+        18 => "Stopped",
+        19 => "Continued",
+        20 => "Child exited",
+        21 => "Stopped (tty input)",
+        22 => "Stopped (tty output)",
+        23 => "I/O possible",
+        24 => "CPU time limit exceeded",
+        25 => "File size limit exceeded",
+        26 => "Virtual timer expired",
+        27 => "Profiling timer expired",
+        28 => "Window changed",
+        29 => "Information request",
+        30 => "User defined signal 1",
+        31 => "User defined signal 2",
         else => "Unknown signal",
     };
 }
