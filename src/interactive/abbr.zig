@@ -185,9 +185,11 @@ pub fn find(sh: *const Shell, buf: []const u8, cursor: usize) ?Match {
     // that word (`X=$(pwd)@(x)`, `$(pwd)#x`): it is neither a new word nor a
     // comment, as in Bash.
     var word_end: usize = std.math.maxInt(usize);
+    // Where the last assignment word stopped, for `X=<(cmd)`.
+    var assign_end: usize = std.math.maxInt(usize);
     while (i < text.len) {
         const c = text[i];
-        const inside: Group.Kind = if (depth > 0 and depth <= max_depth) stack[depth - 1].kind else .subshell;
+        const inside: Group.Kind = if (depth > 0) stack[depth - 1].kind else .subshell;
         const literal = inside == .glob or inside == .array;
         if (isBlank(c)) {
             i += 1;
@@ -218,9 +220,10 @@ pub fn find(sh: *const Shell, buf: []const u8, cursor: usize) ?Match {
             if (c != '&' and op.len == 1 and i < text.len and text[i] == '(') {
                 // `<(` and `>(` are a word of their own, so what follows is an
                 // argument, unless they are the target of a redirection
-                // (`> >(tee log) cmd`).
+                // (`> >(tee log) cmd`) or continue a word (`X=<(cmd)`).
                 next_group = .subst;
-                command = command and redir_target;
+                const attached = op_start == assign_end or op_start == word_end;
+                command = command and (redir_target or attached);
             }
             redir_target = true;
             continue;
@@ -236,13 +239,15 @@ pub fn find(sh: *const Shell, buf: []const u8, cursor: usize) ?Match {
             i += 1;
             if (c == '(') {
                 const kind = if (next_group == .subshell and literal) inside else next_group;
-                if (depth < max_depth) stack[depth] = .{ .kind = kind, .command = command };
+                // Nested too deep to know what an operator means.
+                if (depth == max_depth) return null;
+                stack[depth] = .{ .kind = kind, .command = command };
                 depth += 1;
                 command = kind == .subshell or kind == .subst;
             } else if (c == ')' and depth > 0) {
                 depth -= 1;
                 command = true;
-                if (depth < max_depth and stack[depth].kind != .subshell) {
+                if (stack[depth].kind != .subshell) {
                     command = stack[depth].command;
                     word_end = i;
                 }
@@ -320,6 +325,7 @@ pub fn find(sh: *const Shell, buf: []const u8, cursor: usize) ?Match {
         // `X="a b"` is an assignment, but a quoted keyword is a plain word, and
         // so is the `!` of `!(x)`.
         const keeps = if (quoted or next_group == .glob) isAssignment(word) else keepsCommandPosition(word);
+        if (isAssignment(word)) assign_end = i;
         command = command and keeps;
     }
     return null;
@@ -475,6 +481,8 @@ test "a group inside a word keeps the role of that word" {
         "X+=$(pwd) gco",
         "x=(a b) gco",
         "> >(tee log) gco",
+        "X=<(pwd) gco",
+        "X=$(a)<(b) gco",
     }) |line| try std.testing.expect(findEnd(&sh, line) != null);
     for ([_][]const u8{
         "echo $(pwd)@(x) gco",
@@ -483,6 +491,9 @@ test "a group inside a word keeps the role of that word" {
         "X=$(pwd)gco",
         ">$(pwd)gco",
         "diff <(ls) gco",
+        "echo X=<(pwd) gco",
+        "echo " ++ "@(" ** 32 ++ "|gco",
+        "echo " ++ "@(" ** 33 ++ "|gco",
         "<(ls) gco",
         "\"then\" gco",
     }) |line| try std.testing.expect(findEnd(&sh, line) == null);

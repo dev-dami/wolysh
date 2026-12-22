@@ -892,6 +892,9 @@ fn supervise(stage: Stage, alive: i32, limit_ms: u64) noreturn {
     if (linux.errno(rc) != .SUCCESS) killOwnGroup();
     if (rc == 0) {
         sys.closeFd(alive);
+        // `childRun` leaves a signal the user ignores (`trap '' TERM`) alone,
+        // but here it is the supervisor's handler, which exec would reset.
+        if (trap_ignored & signalBit(.TERM) != 0) setHandler(.TERM, linux.SIG.IGN);
         const none = std.mem.zeroes(linux.sigset_t);
         childRun(stage, stage.stdio.in, stage.stdio.out, &.{}, null, -1, false, &none);
     }

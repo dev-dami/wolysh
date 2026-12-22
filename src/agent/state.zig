@@ -219,6 +219,13 @@ pub fn publish(arena: std.mem.Allocator, path: []const u8, bytes: []const u8) bo
     return writeAtomicSync(arena, path, bytes, 0o600, true) or writeAtomicSync(arena, path, bytes, 0o600, false);
 }
 
+/// Publishes a record that only has to be atomic, not survive a power loss,
+/// such as a session's, which ends with the machine anyway. The daemon's
+/// event loop uses it, because an `fsync` there would stall every session.
+pub fn publishUnsynced(arena: std.mem.Allocator, path: []const u8, bytes: []const u8) bool {
+    return writeAtomicSync(arena, path, bytes, 0o600, false);
+}
+
 fn writeAtomicSync(arena: std.mem.Allocator, path: []const u8, bytes: []const u8, mode: linux.mode_t, sync: bool) bool {
     // A bare filename lives in the current directory, as `history -w backup`
     // does in Bash.

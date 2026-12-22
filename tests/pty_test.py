@@ -767,6 +767,22 @@ def main():
           path_done and b"venv/bin" not in path,
           f"marker seen={path_done} " + repr(path[-200:]))
 
+    # `path add` makes the directory the user's own, so leaving keeps it.
+    for line in (f"cd {venv_root}", f"path add {venv_root}/.venv/bin", f"cd {os.getcwd()}"):
+        s.clear()
+        s.send(line + "\r")
+        s.read_until(b"\xe2\x9d\xaf")
+    s.clear()
+    s.send("command -v venvpython; echo KEPT\"\"DONE\r")
+    kept_done = s.read_until(b"KEPTDONE")
+    kept = strip_ansi(s.buf).replace(b"\r", b"")
+    check("leaving the project keeps a bin that `path add` stored",
+          kept_done and b".venv/bin/venvpython" in kept,
+          f"marker seen={kept_done} " + repr(kept[-200:]))
+    s.clear()
+    s.send(f"path remove {venv_root}/.venv/bin\r")
+    s.read_until(b"\xe2\x9d\xaf")
+
     # 11c. failure hints: a failing `cd` names the directory that does exist,
     # a failing command on a busy port names the process holding it, and a
     # command that worked says nothing at all.

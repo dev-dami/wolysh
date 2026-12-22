@@ -126,31 +126,56 @@ pub const Carry = struct {
     case_depth: u8 = 0,
     /// The next word is a `case` pattern, not a command: after `in` and `;;`.
     pattern_pos: bool = false,
-    /// `$(` groups the lexer scanned inside a word and left unclosed.
-    sub_depth: u8 = 0,
-    /// The quote the last line left open: `'`, `"`, or `c` for `$'`.
-    quote: u8 = 0,
+    /// What the words of earlier lines left open.
+    open: Open = .{},
+};
+
+/// The quotes and expansions a word has open, outermost first: `'`, `"`,
+/// `c` for `$'`, a backtick, `(` for `$(`, `{` for `${`, and `g` for a plain
+/// `(` between the lines of an open `$(`.
+const Open = struct {
+    items: [32]u8 = undefined,
+    len: u8 = 0,
+    /// Nested past `items`: no bracket can be called stray any more.
+    lost: bool = false,
+
+    fn push(self: *Open, kind: u8) void {
+        if (self.len == self.items.len) {
+            self.lost = true;
+            return;
+        }
+        self.items[self.len] = kind;
+        self.len += 1;
+    }
+
+    fn top(self: *const Open) u8 {
+        return if (self.len == 0) 0 else self.items[self.len - 1];
+    }
+
+    /// How many `$(` are open. The lexer counts each as a group, so that it
+    /// ends a word at the `)` closing one.
+    fn subs(self: *const Open) u16 {
+        return @intCast(std.mem.count(u8, self.items[0..self.len], "("));
+    }
+
+    /// True when the text here belongs to a string or `${...}`, not to code.
+    fn inText(self: *const Open) bool {
+        return switch (self.top()) {
+            0, '(', 'g' => false,
+            else => true,
+        };
+    }
 };
 
 /// `renderBudget` for line N of a frame: `carry` holds the delimiters left
 /// open by lines 0..N-1 and is updated with this line's.
-pub fn renderCarry(out: *std.Io.Writer, sh: *Shell, line: []const u8, checks_left: *u8, carry: *Carry) !void {
-    if (!colorEnabled(sh)) return out.writeAll(line);
+pub fn renderCarry(out: *std.Io.Writer, sh: *Shell, src: []const u8, checks_left: *u8, carry: *Carry) !void {
+    if (!colorEnabled(sh)) return out.writeAll(src);
 
     var ctx: Ctx = .{ .sh = sh, .theme = &sh.config.theme, .checks_left = checks_left };
-    // The line starts inside a string: that part is text, so its brackets
-    // neither open nor close anything.
-    const inside_string = carry.quote != 0;
-    var src = line;
-    if (inside_string) {
-        const end = closingQuote(line, carry.quote);
-        try paint(out, ctx.theme.quote.orElse(yellow), line[0 .. end orelse line.len]);
-        src = line[end orelse return ..];
-        carry.quote = 0;
-    }
+    var open = carry.open;
     // `case` blocks whose `)` pattern terminators are not unmatched.
     var case_depth: u8 = carry.case_depth;
-    var sub_depth: u8 = carry.sub_depth;
     var pattern_pos = carry.pattern_pos;
     var lx = lexer.Lexer.init(src);
     lx.depth = carry.depth;
@@ -161,20 +186,35 @@ pub fn renderCarry(out: *std.Io.Writer, sh: *Shell, line: []const u8, checks_lef
         carry.group_depth = lx.group_depth;
         carry.case_pattern = lx.case_pattern;
         carry.case_depth = case_depth;
-        carry.sub_depth = sub_depth;
+        // A backtick command is not followed across lines.
+        for (open.items[0..open.len], 0..) |kind, n| {
+            if (kind == '`') {
+                open.len = @intCast(n);
+                break;
+            }
+        }
+        carry.open = open;
         carry.pattern_pos = pattern_pos;
     }
     var prev_end: usize = 0;
-    var expect_command = !inside_string;
+    var expect_command = true;
     var expect_filename = false;
     // Counts down the words of `for NAME in`, `case WORD in`.
     var in_countdown: u8 = 0;
     // The pending countdown belongs to a `case`, so its `in` opens patterns.
     var countdown_is_case = false;
 
+    if (open.inText()) {
+        // The line starts inside a string: that part is text, so its brackets
+        // neither open nor close anything.
+        try resumeWord(out, &ctx, &lx, &open);
+        prev_end = lx.pos;
+        expect_command = false;
+    }
+
     while (true) {
         // A `)` is unmatched only when the lexer holds no open group for it.
-        const stray_paren = lx.group_depth == 0 and !lx.case_pattern and case_depth == 0 and sub_depth == 0;
+        const stray_paren = lx.group_depth == 0 and !lx.case_pattern and case_depth == 0 and open.len == 0 and !open.lost;
         // In a pattern list the lexer must end a word at `)`, as it does for
         // the parser.
         lx.case_pattern = pattern_pos;
@@ -187,10 +227,9 @@ pub fn renderCarry(out: *std.Io.Writer, sh: *Shell, line: []const u8, checks_lef
 
         switch (tok.tag) {
             .word => {
-                const open = scanOpen(tok.text, sub_depth);
-                sub_depth = open.subs;
-                // Only the last word of a line can leave its quote open.
-                carry.quote = open.quote;
+                const before = open.subs();
+                _ = scanOpen(tok.text, 0, &open, open.len, .end);
+                lx.group_depth +|= open.subs() - before;
                 if (expect_filename) {
                     try out.writeAll(yellow);
                     try out.writeAll(tok.text);
@@ -259,14 +298,26 @@ pub fn renderCarry(out: *std.Io.Writer, sh: *Shell, line: []const u8, checks_lef
                 expect_command = true;
                 in_countdown = 0;
             },
-            .rparen => if (sub_depth > 0) {
-                sub_depth -= 1;
+            .lparen => {
+                if (open.len > 0) open.push('g');
                 try out.writeAll(tok.text);
-            } else if (pattern_pos) {
+            },
+            .rparen => if (pattern_pos) {
                 // The `)` ends the pattern list; a command follows it.
+                if (open.top() == 'g') open.len -= 1;
                 pattern_pos = false;
                 expect_command = true;
                 try out.writeAll(tok.text);
+            } else if (open.top() == 'g') {
+                open.len -= 1;
+                try out.writeAll(tok.text);
+            } else if (open.top() == '(') {
+                // Back in the word that held the `$(`.
+                open.len -= 1;
+                try out.writeAll(tok.text);
+                try resumeWord(out, &ctx, &lx, &open);
+                prev_end = lx.pos;
+                expect_command = false;
             } else if (stray_paren) {
                 try paint(out, ctx.err(), tok.text);
             } else {
@@ -285,52 +336,86 @@ pub fn renderCarry(out: *std.Io.Writer, sh: *Shell, line: []const u8, checks_lef
     if (prev_end < src.len) try writeGap(out, &ctx, src[prev_end..]);
 }
 
-/// Index just past the quote that ends a string of kind `quote` (see
-/// `Carry.quote`), or null when the string runs on past `line`.
-fn closingQuote(line: []const u8, quote: u8) ?usize {
-    const close: u8 = if (quote == '"') '"' else '\'';
-    var i: usize = 0;
-    while (i < line.len) : (i += 1) {
-        if (line[i] == '\\' and quote != '\'') {
-            i += 1;
-        } else if (line[i] == close) return i + 1;
+/// Writes the rest of a word that an earlier line, or a `$(...)` that just
+/// closed, left unfinished at `lx.pos`, and moves the lexer past it. Without
+/// this the lexer would take a `}` right after a closing quote for a token.
+fn resumeWord(out: *std.Io.Writer, ctx: *Ctx, lx: *lexer.Lexer, open: *Open) !void {
+    const before = open.subs();
+    defer lx.group_depth = (lx.group_depth +| open.subs()) -| before;
+    // What encloses the word itself: everything below the string it is in.
+    var base: usize = open.len;
+    while (base > 0 and open.items[base - 1] != '(' and open.items[base - 1] != 'g') base -= 1;
+
+    var at = lx.pos;
+    if (open.len > base) {
+        const end = scanOpen(lx.src, at, open, base, .closed);
+        if (end > at) try paint(out, ctx.theme.quote.orElse(yellow), lx.src[at..end]);
+        at = end;
     }
-    return null;
+    if (open.len == base) {
+        const end = scanOpen(lx.src, at, open, base, .word);
+        if (end > at) try writeArgument(out, ctx, lx.src[at..end], false);
+        at = end;
+    }
+    lx.pos = at;
 }
 
-/// What one word leaves open for the lines after it: `open` adjusted for its
-/// `$(` and `)`, and the quote it does not close.
-fn scanOpen(word: []const u8, open: u8) struct { subs: u8, quote: u8 } {
-    var n: i32 = open;
-    var quote: u8 = 0;
-    var i: usize = 0;
-    while (i < word.len) : (i += 1) {
-        const c = word[i];
-        if (quote == '\'') {
-            if (c == '\'') quote = 0;
-            continue;
+/// Follows quotes and expansions in `text` from `from`, nesting them as the
+/// lexer does, and leaves in `open` what is still open. Entries below `base`
+/// belong to the text around and are not touched. Returns where it stopped:
+/// the end, the point where `base` is reached again (`.closed`), or the end
+/// of the word (`.word`).
+fn scanOpen(text: []const u8, from: usize, open: *Open, base: usize, until: enum { end, closed, word }) usize {
+    var i = from;
+    while (i < text.len) : (i += 1) {
+        const c = text[i];
+        const next = if (i + 1 < text.len) text[i + 1] else 0;
+        const kind: u8 = if (open.len > base) open.top() else 0;
+        const expansion = c == '$' and (next == '(' or next == '{');
+        switch (kind) {
+            '\'' => if (c == '\'') {
+                open.len -= 1;
+            },
+            '"', 'c', '`' => {
+                const close: u8 = if (kind == 'c') '\'' else kind;
+                if (c == '\\') {
+                    i += 1;
+                } else if (c == close) {
+                    open.len -= 1;
+                } else if (kind == '"' and expansion) {
+                    open.push(next);
+                    i += 1;
+                }
+            },
+            else => {
+                // In `"${x:-it's}"` the apostrophe is a plain character.
+                const literal = kind == '{' and open.len >= 2 and open.items[open.len - 2] == '"';
+                if (c == '\\') {
+                    i += 1;
+                } else if (c == '$' and next == '\'' and !literal) {
+                    open.push('c');
+                    i += 1;
+                } else if (c == '"' or (c == '\'' and !literal)) {
+                    open.push(c);
+                } else if (kind == 0) {
+                    if (c == '`') {
+                        open.push(c);
+                    } else if (expansion or ((c == '<' or c == '>') and next == '(')) {
+                        open.push(next);
+                        i += 1;
+                    } else if (until == .word and std.mem.indexOfScalar(u8, " \t\r\n|&;<>()", c) != null) {
+                        return i;
+                    }
+                } else if (c == kind) {
+                    open.push(c);
+                } else if (c == @as(u8, if (kind == '(') ')' else '}')) {
+                    open.len -= 1;
+                }
+            },
         }
-        if (quote == 'c') {
-            // `$'...'`: a backslash escapes the next character, so `\'` stays
-            // inside the string, as in the lexer and Bash.
-            if (c == '\\') i += 1 else if (c == '\'') quote = 0;
-            continue;
-        }
-        if (c == '\\') {
-            i += 1;
-        } else if (c == '$' and quote == 0 and i + 1 < word.len and word[i + 1] == '\'') {
-            quote = 'c';
-            i += 1;
-        } else if (c == '"') {
-            quote = if (quote == '"') 0 else '"';
-        } else if (c == '\'' and quote == 0) {
-            quote = '\'';
-        } else if (c == '$' and i + 1 < word.len and word[i + 1] == '(') {
-            n += 1;
-            i += 1;
-        } else if (c == ')' and n > 0) n -= 1;
+        if (until == .closed and open.len <= base) return i + 1;
     }
-    return .{ .subs = @intCast(@min(n, 255)), .quote = quote };
+    return @min(i, text.len);
 }
 
 /// Colours a word in command position by how it would actually resolve.
@@ -763,6 +848,47 @@ test "the path-check budget is shared by the lines of one frame" {
     try std.testing.expectEqual(@as(u8, 0), budget);
 }
 
+fn openSubs(word: []const u8) usize {
+    var open: Open = .{};
+    _ = scanOpen(word, 0, &open, 0, .end);
+    return std.mem.count(u8, open.items[0..open.len], "(");
+}
+
+/// Renders `lines` and says whether the last one has a bracket marked stray.
+fn lastIsStray(sh: *Shell, lines: []const []const u8) !bool {
+    const out = try renderLines(sh, lines);
+    defer std.testing.allocator.free(out);
+    const body = std.mem.trimEnd(u8, out, "\n");
+    const last = body[if (std.mem.lastIndexOfScalar(u8, body, '\n')) |n| n + 1 else 0..];
+    return std.mem.indexOf(u8, last, red ++ ")") != null or std.mem.indexOf(u8, last, red ++ "}") != null;
+}
+
+test "a word carried across lines keeps its nesting" {
+    var sh = try Shell.initBare(std.testing.allocator);
+    defer sh.deinit();
+    // A quote that belongs to an inner command is not left open.
+    for ([_][]const u8{ "echo \"$(echo '\"')\"", "echo \"${x:-it's}\"", "echo $(echo \"a\" 'b')" }) |line| {
+        const out = try renderLines(&sh, &.{ line, "echo hi" });
+        defer std.testing.allocator.free(out);
+        try std.testing.expect(std.mem.indexOf(u8, out, "\n" ++ yellow) == null);
+    }
+    // The `}` right after a closing quote is part of the argument.
+    try std.testing.expect(!try lastIsStray(&sh, &.{ "if true {", "echo 'a", "'}", "}" }));
+    try std.testing.expect(!try lastIsStray(&sh, &.{ "if true {", "echo $(", "pwd)}", "}" }));
+    // The `)` closes the `$(`, and the quote after it closes the string.
+    try std.testing.expect(!try lastIsStray(&sh, &.{ "echo \"$(", "echo hi)\"" }));
+    try std.testing.expect(try lastIsStray(&sh, &.{ "echo \"$(", "echo hi)\"", ")" }));
+    try std.testing.expect(!try lastIsStray(&sh, &.{ "echo \"$(", "echo hi", ") (\"", "echo a" }));
+    // A subshell or a `case` pattern inside an open `$(` leaves it open.
+    try std.testing.expect(!try lastIsStray(&sh, &.{ "echo $(", "(echo a)", ")" }));
+    try std.testing.expect(!try lastIsStray(&sh, &.{ "(echo $(", "echo a)", ")" }));
+    try std.testing.expect(try lastIsStray(&sh, &.{ "(echo $(", "echo a)", ")", ")" }));
+    try std.testing.expect(try lastIsStray(&sh, &.{ "echo $(", "(echo a)", ")", ")" }));
+    try std.testing.expect(!try lastIsStray(&sh, &.{ "echo $(", "case x in", "a) echo;;", "(b) echo;;", "esac", ")" }));
+    // Nesting past the limit never invents a stray bracket.
+    try std.testing.expect(!try lastIsStray(&sh, &.{ "echo " ++ "\"$(" ** 20, ")" }));
+}
+
 test "brackets inside a string that spans lines are text" {
     var sh = try Shell.initBare(std.testing.allocator);
     defer sh.deinit();
@@ -794,13 +920,13 @@ test "a $( in single quotes, escaped or literal does not open a group" {
         defer std.testing.allocator.free(out);
         try std.testing.expect(std.mem.indexOf(u8, out, red ++ ")") != null);
     }
-    try std.testing.expectEqual(@as(u8, 0), scanOpen("'$('", 0).subs);
-    try std.testing.expectEqual(@as(u8, 0), scanOpen("\\$(", 0).subs);
-    try std.testing.expectEqual(@as(u8, 1), scanOpen("\"$(\"", 0).subs);
-    try std.testing.expectEqual(@as(u8, 1), scanOpen("x$(", 0).subs);
+    try std.testing.expectEqual(@as(usize, 0), openSubs("'$('"));
+    try std.testing.expectEqual(@as(usize, 0), openSubs("\\$("));
+    try std.testing.expectEqual(@as(usize, 1), openSubs("\"$(\""));
+    try std.testing.expectEqual(@as(usize, 1), openSubs("x$("));
     // `$'...'` honours `\'`, so the `$(` stays inside the string.
-    try std.testing.expectEqual(@as(u8, 0), scanOpen("$'a\\'b$('", 0).subs);
-    try std.testing.expectEqual(@as(u8, 1), scanOpen("$'a'$(", 0).subs);
+    try std.testing.expectEqual(@as(usize, 0), openSubs("$'a\\'b$('"));
+    try std.testing.expectEqual(@as(usize, 1), openSubs("$'a'$("));
     {
         const out = try renderLines(&sh, &.{"echo $'a\\'b$(' )"});
         defer std.testing.allocator.free(out);

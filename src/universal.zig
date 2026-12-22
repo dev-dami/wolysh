@@ -287,6 +287,14 @@ pub fn sync(sh: *Shell) void {
     }
 }
 
+/// True when the loaded store keeps `dir` on PATH (`path add`).
+pub fn isUserPath(arena: Allocator, dir: []const u8) bool {
+    const stored = loaded.get(user_paths_name) orelse return false;
+    const dirs = splitList(arena, stored.value) catch return false;
+    for (dirs) |d| if (std.mem.eql(u8, d, dir)) return true;
+    return false;
+}
+
 /// After a write: bring this shell's copy of the store up to date, but only
 /// when it already loaded the store (an interactive shell). A script that runs
 /// `universal` must not import every other stored variable and

@@ -34,8 +34,9 @@ fn evaluateCallback(context_ptr: *anyopaque, sh: *Shell, arena: std.mem.Allocato
 
 fn evaluateInner(context: *EvalContext, sh: *Shell, arena: std.mem.Allocator, expr: *const ast.Expr) Error!Value {
     // A call that ended the shell (`exit` in an autoloaded file) stops the
-    // rest of the expression too, so a later `$(...)` never runs.
-    if (sh.should_exit) return Value{ .boolean = false };
+    // rest of the expression too, so a later `$(...)` never runs. The error
+    // is silent and unwinds the calls around it as well.
+    if (sh.should_exit) return error.ExecutionFailed;
     switch (expr.*) {
         .null_lit => return .none,
         .boolean => |boolean| return Value{ .boolean = boolean },

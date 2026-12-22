@@ -170,7 +170,12 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 - The interactive shell stops a background workspace helper (`zig build -l`
   for Tab) by signalling its supervisor through a pidfd, which then kills
   its own group, instead of signalling the group id, which may belong to an
-  unrelated group once the supervisor has exited.
+  unrelated group once the supervisor has exited. A helper that stopped its
+  own group is resumed so it can end, and `trap '' TERM` reaches the helper.
+- Leaving a project keeps its virtualenv's `bin` on `PATH` when `path add`
+  stored it meanwhile.
+- The session daemon writes session records without `fsync`, so a slow disk no
+  longer stalls its other sessions. Run records are still synced.
 - The session daemon no longer waits for the runs directory lock during
   housekeeping, so a paused `run rm` or `run status` cannot stall its
   sessions; the daemon retries the busy runs on its next pass.
@@ -231,7 +236,7 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
   from the earlier lines of a multi-line buffer. Lines inside a string that
   spans lines are coloured as text, so their brackets no longer count.
 - An `exit` in an autoloaded file called from an expression stops the rest of
-  that expression, so later arguments no longer run.
+  that expression and the calls around it.
 - `benchmarks/ux_bench.py` no longer reports its own latency as the shell's:
   a startup sample starts before the fork and ends at the last byte of the
   first prompt, a keystroke sample counts the whole render rather than the

@@ -22,6 +22,7 @@ const fs = @import("fs.zig");
 const sys = @import("sys.zig");
 const proc = @import("proc.zig");
 const helper_proc = @import("helper_proc.zig");
+const universal = @import("universal.zig");
 const shellmod = @import("shell.zig");
 
 const Shell = shellmod.Shell;
@@ -457,6 +458,8 @@ fn prependEntry(sh: *Shell, arena: Allocator, entry: []const u8) !void {
 fn removeAddedEntry(sh: *Shell, arena: Allocator) !void {
     defer added_entry.clearRetainingCapacity();
     if (added_entry.items.len == 0) return;
+    // Another terminal ran `path add` on it meanwhile: it is the user's now.
+    if (universal.isUserPath(arena, added_entry.items)) return;
     const old = sh.getEnv("PATH") orelse "";
     var parts: std.ArrayList([]const u8) = .empty;
     var removed = false;

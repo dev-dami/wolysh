@@ -60,6 +60,11 @@ class AutoloadTests(unittest.TestCase):
         r = self.wsh('let x = echo(lazy(), "$(echo after > marker)"); echo no')
         self.assertEqual((r.returncode, r.stdout), (7, ""), r.stderr)
         self.assertFalse((self.home / "marker").exists())
+        # The call around it is not loaded either, so its status stays 7.
+        (self.funcs / "outer.wsh").write_text("exit 9\n")
+        for expr in ("outer(lazy(), 1 / 0)", "outer(lazy())", "1 + lazy()", "[lazy(), outer()]"):
+            r = self.wsh(f"let x = {expr}; echo no")
+            self.assertEqual((r.returncode, r.stdout, r.stderr), (7, "", ""), expr)
 
     def test_pipeline_stage_file_that_exits_never_runs_path_program(self):
         # `tr` exists on PATH; a file that runs `exit 7` ends the stage there.

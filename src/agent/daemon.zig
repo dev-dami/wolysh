@@ -513,7 +513,7 @@ fn writeSessionMeta(self: *Daemon, arena: std.mem.Allocator, session: *Session) 
     const dir = self.sessionDir(arena, session.name) orelse return;
     const meta_path = std.fmt.allocPrint(arena, "{s}/meta.json", .{dir}) catch return;
     const meta = std.json.Stringify.valueAlloc(arena, .{ .name = session.name, .pid = session.pid, .cwd = session.cwd, .created_ms = session.created_ms }, .{}) catch return;
-    if (state.publish(arena, meta_path, meta)) session.meta_dirty = false;
+    if (state.publishUnsynced(arena, meta_path, meta)) session.meta_dirty = false;
 }
 
 fn newSession(self: *Daemon, conn: i32, arena: std.mem.Allocator, name: []const u8, req: Request) void {

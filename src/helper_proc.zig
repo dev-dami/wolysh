@@ -388,7 +388,12 @@ pub const Background = struct {
     /// its own group on the way out. A supervisor that is gone gets nothing
     /// (ESRCH). Releases both descriptors.
     fn finish(self: *Background, kill: bool) void {
-        if (kill) _ = linux.pidfd_send_signal(self.pidfd, .TERM, null, 0);
+        if (kill) {
+            _ = linux.pidfd_send_signal(self.pidfd, .TERM, null, 0);
+            // The program may have stopped its whole group, supervisor
+            // included: the pending request needs it running.
+            _ = linux.pidfd_send_signal(self.pidfd, .CONT, null, 0);
+        }
         self.closeOutput();
         sys.closeFd(self.pidfd);
         sys.closeFd(self.alive_fd);
@@ -719,6 +724,25 @@ test "stopping a background run ends its group through the supervisor" {
     try expectGone(child);
 }
 
+test "stopping a background run ends a group that stopped itself" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const pidfile = try std.fmt.allocPrintSentinel(arena, "/tmp/wsh-helper-{d}-selfstop.pid", .{linux.getpid()}, 0);
+    defer _ = linux.unlink(pidfile.ptr);
+    const body = try replacePid(arena, "sleep 30 &\necho $! > %s\nkill -STOP 0\nwait\n", pidfile);
+    const script = try scriptPath(arena, "selfstop", body);
+    defer _ = linux.unlink(script.ptr);
+    var bg = Background.start(arena, "/bin/sh", &.{ "sh", script }, try testEnvp(arena), 60_000, 4096) orelse return error.NoStart;
+    const supervisor = bg.pid;
+    const child = try readPidWithin(pidfile, 2000);
+    // Give `kill -STOP 0` time to take the supervisor down with it.
+    _ = linux.nanosleep(&.{ .sec = 0, .nsec = 200 * std.time.ns_per_ms }, null);
+    bg.stop(testing.allocator);
+    try expectGone(supervisor);
+    try expectGone(child);
+}
+
 test "a background run reports its exit status after its output" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
@@ -736,6 +760,22 @@ test "a background run reports its exit status after its output" {
     try testing.expectEqual(Background.State.done, ok.poll(testing.allocator, 3000));
     try testing.expectEqualStrings("hi\n", ok.output.items);
     try testing.expectEqual(@as(?u8, 0), ok.status);
+}
+
+test "a background run inherits an ignored SIGTERM" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    proc.installHandler(.TERM, linux.SIG.IGN);
+    defer proc.installHandler(.TERM, linux.SIG.DFL);
+    const script = try scriptPath(arena, "ignterm", "grep SigIgn /proc/self/status\n");
+    defer _ = linux.unlink(script.ptr);
+    var bg = Background.start(arena, "/bin/sh", &.{ "sh", script }, try testEnvp(arena), 3000, 4096) orelse return error.NoStart;
+    defer bg.stop(testing.allocator);
+    try testing.expectEqual(Background.State.done, bg.poll(testing.allocator, 3000));
+    const text = std.mem.trim(u8, bg.output.items["SigIgn:".len..], " \t\n");
+    const mask = try std.fmt.parseInt(u64, text, 16);
+    try testing.expect(mask & (1 << (@intFromEnum(linux.SIG.TERM) - 1)) != 0);
 }
 
 test "a supervisor trailer is split from the output" {

@@ -817,7 +817,7 @@ fn executeExpressionCall(sh: *Shell, arena: std.mem.Allocator, callee: []const u
     command.autoloadFunction(sh, callee, runSource);
     // A file that ran `exit N` ends the shell with N; nothing else runs, as
     // in a pipeline stage.
-    if (sh.should_exit) return Value{ .boolean = false };
+    if (sh.should_exit) return error.ExecutionFailed;
     if (command.isInternal(sh, callee)) {
         return Value{ .boolean = command.dispatch(sh, argv, commandRuntime()) == 0 };
     }
