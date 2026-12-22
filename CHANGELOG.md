@@ -7,6 +7,11 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ## [Unreleased]
 
+### Fixed
+
+- The `/` in `let half = n / 2` is no longer underlined as if it named the
+  root directory.
+
 ## [0.8.0] - 2026-12-22
 
 ### Added

@@ -64,6 +64,20 @@ Inspect the source before extending claims to another workload, architecture,
 or machine. In particular, CPU-bound external tools, disk, and network delays
 can dominate shell overhead.
 
+## The README chart
+
+`results-linux-x86_64.json` holds the last recorded run, and `chart.py` draws
+the README's chart from it. The chart shows every shell workload and leaves out
+the agent ones, whose Bash counterparts do less work. To refresh both:
+
+```sh
+python3 benchmarks/shell_bench.py --runs 81 --json > benchmarks/results-linux-x86_64.json
+python3 benchmarks/chart.py --sans Figtree.ttf --serif SourceSerif4.ttf
+```
+
+`chart.py` needs `fonttools` and the two fonts, which are free under the OFL.
+Check the percentages in the README's alt text afterwards.
+
 ## Interactive latency
 
 `shell_bench.py` measures script speed. What a person feels instead is the time
