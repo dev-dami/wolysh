@@ -175,8 +175,9 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 - Leaving a project keeps its virtualenv's `bin` on `PATH` when `path add`
   added it meanwhile, here or in another terminal. `path add` inside the
   project no longer ignores that directory as already present.
-- The session daemon writes session records without `fsync`, so a slow disk no
-  longer stalls its other sessions. Run records are still synced.
+- The session daemon writes session records without `fsync`, so waiting for
+  one no longer stalls its other sessions. Run records are still synced,
+  falling back to an unsynced write when `fsync` fails.
 - The session daemon no longer waits for the runs directory lock during
   housekeeping, so a paused `run rm` or `run status` cannot stall its
   sessions; the daemon retries the busy runs on its next pass.
