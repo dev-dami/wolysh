@@ -51,7 +51,8 @@ jobs:
           version: 0.16.0
 
       - name: Install the Bash the tests compare with
-        run: brew install bash
+        # Its downloads fail now and then.
+        run: brew install bash || { sleep 60; brew install bash; }
 
       - name: Run unit tests
         run: zig build test -Dtarget=aarch64-macos -Dcpu=baseline

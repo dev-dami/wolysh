@@ -45,7 +45,8 @@ jobs:
 
       - name: Install the Bash the tests compare with
         if: runner.os == 'macOS'
-        run: brew install bash
+        # Its downloads fail now and then.
+        run: brew install bash || { sleep 60; brew install bash; }
 
       - name: Require a project license
         run: test -s LICENSE
