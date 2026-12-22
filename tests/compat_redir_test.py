@@ -180,8 +180,8 @@ class RedirectCompatibilityTests(unittest.TestCase):
 
     def test_failed_redirection_after_a_named_descriptor_leaks_no_fd(self):
         script = (
-            "n(){ c=0; for f in /proc/$$/fd/*; do case ${f##*/} in 1[0-9]) c=$((c+1));; esac; done; echo $c; }\n"
-            "before=$(n)\n"
+            "n(){ c=0; for f in /dev/fd/*; do case ${f##*/} in 1[0-9]) c=$((c+1));; esac; done; echo $c; }\n"
+            "before=$(n); exec 19</dev/null; echo sees=$(( $(n) - before )); exec 19<&-\n"
             "for i in 1 2 3; do\n"
             "  /usr/bin/true {v}>/dev/null </nonexistent 2>/dev/null\n"
             "  : {w}>/dev/null </nonexistent 2>/dev/null\n"
@@ -191,6 +191,7 @@ class RedirectCompatibilityTests(unittest.TestCase):
             "echo \"[${v-unset}]\"\n"
         )
         result = run_shell(script)
+        self.assertIn(b"sees=1\n", result.stdout, result.stderr)
         self.assertIn(b"grew=0\n", result.stdout, result.stderr)
         # Bash drops the variable for an external command.
         self.assertIn(b"[unset]", result.stdout)

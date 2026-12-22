@@ -947,7 +947,8 @@ pub const Shell = struct {
                     runs += proc.takeReapedCount();
                     if (!signalPending(sig)) break;
                 }
-                if (runs == 0) runs = 1;
+                const late = proc.lateChildSignal();
+                if (runs == 0 and !late) runs = 1;
                 while (runs > 0) : (runs -= 1) strict.signalArrived(self, sig);
                 continue;
             }

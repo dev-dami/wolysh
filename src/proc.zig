@@ -2,6 +2,7 @@
 
 const std = @import("std");
 const os = @import("os.zig");
+const state = @import("agent/state.zig");
 const linux = os.linux;
 const sys = @import("sys.zig");
 const fs = @import("fs.zig");
@@ -467,7 +468,24 @@ pub fn decode(wstatus: u32) Status {
 var reaped_children: u32 = 0;
 
 pub fn countReaped(status: Status) void {
-    if (status.kind == .exited or status.kind == .signaled) reaped_children +|= 1;
+    if (status.kind != .exited and status.kind != .signaled) return;
+    reaped_children +|= 1;
+    if (os.is_darwin) last_reap_ms = state.monotonicMs();
+}
+
+/// macOS lets a parent reap a child before it sends the SIGCHLD for it. That
+/// signal then finds nothing to reap, like one from `kill`, though its child
+/// has been counted.
+var last_reap_ms: i64 = std.math.minInt(i64) / 2;
+var sent_child_signal = false;
+const late_signal_ms = 50;
+
+/// Whether a SIGCHLD that left nothing to reap belongs to a child counted just
+/// before. Never on Linux, nor for one this shell's own `kill` sent.
+pub fn lateChildSignal() bool {
+    if (!os.is_darwin) return false;
+    defer sent_child_signal = false;
+    return !sent_child_signal and state.monotonicMs() - last_reap_ms < late_signal_ms;
 }
 
 /// Returns and clears the number of children reaped since the last call.
@@ -1054,6 +1072,7 @@ pub fn signalProcess(pid: i32, sig: linux.SIG) void {
 /// `kill(2)` with any signal number, real-time ones included, returning the
 /// errno so the caller can say why it failed. A negative `pid` names a group.
 pub fn sendSignal(pid: i32, sig: u32) linux.E {
+    if (os.is_darwin and sig == @intFromEnum(linux.SIG.CHLD)) sent_child_signal = true;
     return linux.errno(os.kill(pid, sig));
 }
 

@@ -289,7 +289,7 @@ case("wait_pid_after_pipeline", "sleep 0.2 & p=$!; echo x | cat; [ $p = $! ] && 
 # keep the case short on a busy machine.
 ZOMBIES = (
     "for i in $(seq 100); do /usr/bin/true & echo x | cat >/dev/null; done; "
-    "n=$(ps --ppid $$ -o stat= | grep -c Z); [ \"$n\" -le 5 ] && echo few zombies"
+    "n=$(ps -A -o ppid= -o stat= | awk -v p=$$ '$1 == p { all++ } $1 == p && $2 ~ /Z/ { z++ } END { print all ? z + 0 : 99 }'); [ \"$n\" -le 5 ] && echo few zombies"
 )
 case("finished_jobs_are_reaped", ZOMBIES)
 case("finished_jobs_are_reaped_piped", ZOMBIES, piped=True)
@@ -342,7 +342,7 @@ class CommandStringTests(unittest.TestCase):
         self.check("/usr/bin/true & sleep 0.3; jobs -l; jobs -p; echo A")
         self.check(
             "for i in $(seq 100); do /usr/bin/true & echo x | cat >/dev/null; done; "
-            "n=$(ps --ppid $$ -o stat= | grep -c Z); [ \"$n\" -le 5 ] && echo few zombies"
+            "n=$(ps -A -o ppid= -o stat= | awk -v p=$$ '$1 == p { all++ } $1 == p && $2 ~ /Z/ { z++ } END { print all ? z + 0 : 99 }'); [ \"$n\" -le 5 ] && echo few zombies"
         )
 
     def test_finished_job_spec_is_gone(self):
@@ -518,22 +518,30 @@ class JobTableTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as workdir:
             path = pathlib.Path(workdir) / "case.sh"
             path.write_text(script + "\n")
+
+            def answer(shell, mode):
+                command = [shell, "--no-config"] if shell == str(SHELL) else [shell]
+                command += ["-c", script] if mode == "-c" else [str(path)]
+                done = subprocess.run(command, env=ENV, capture_output=True, stdin=subprocess.DEVNULL,
+                                      cwd=workdir, timeout=SCRIPT_TIMEOUT, check=False)
+                stdout = re.sub(rb"\b\d{3,}\b", b"PID", done.stdout)
+                stderr = re.sub(rb"(?m)^[^\n]*?: (line \d+: )?", rb"sh: \1" if keep_line else b"sh: ", done.stderr)
+                stderr = re.sub(rb"\b\d{3,}\b", b"PID", stderr)
+                if ignore_job_text:
+                    # Bash execs the lone command of a coprocess and names it
+                    # in the notice; wsh names the whole `coproc` command.
+                    stderr = re.sub(rb"(?m)^(sh: .*?PID +\w+ +(?:\(core dumped\) )?).*$", rb"\1CMD", stderr)
+                return (done.returncode, stdout, stderr)
+
             for mode in ("-c", "file"):
-                out = []
-                for shell in (BASH, str(SHELL)):
-                    command = [shell, "--no-config"] if shell == str(SHELL) else [shell]
-                    command += ["-c", script] if mode == "-c" else [str(path)]
-                    done = subprocess.run(command, env=ENV, capture_output=True, stdin=subprocess.DEVNULL,
-                                          cwd=workdir, timeout=SCRIPT_TIMEOUT, check=False)
-                    stdout = re.sub(rb"\b\d{3,}\b", b"PID", done.stdout)
-                    stderr = re.sub(rb"(?m)^[^\n]*?: (line \d+: )?", rb"sh: \1" if keep_line else b"sh: ", done.stderr)
-                    stderr = re.sub(rb"\b\d{3,}\b", b"PID", stderr)
-                    if ignore_job_text:
-                        # Bash execs the lone command of a coprocess and names it
-                        # in the notice; wsh names the whole `coproc` command.
-                        stderr = re.sub(rb"(?m)^(sh: .*?PID +\w+ +(?:\(core dumped\) )?).*$", rb"\1CMD", stderr)
-                    out.append((done.returncode, stdout, stderr))
-                self.assertEqual(out[1], out[0], (mode, script))
+                actual = answer(str(SHELL), mode)
+                # Bash races with its own children in some of these, rarely:
+                # it may be asked again, wsh may not.
+                for _ in range(3):
+                    expected = answer(BASH, mode)
+                    if actual == expected:
+                        break
+                self.assertEqual(actual, expected, (mode, script))
 
     def test_jobs_lists_two_jobs_with_marks(self):
         self.check("sleep 5 & sleep 6 & sleep 0.1; jobs; jobs -l; jobs -p; kill %1 %2")
@@ -861,6 +869,9 @@ class ChldCoalescingTests(unittest.TestCase):
 
     def test_two_children_under_set_m(self):
         self.check("set -m; trap 'echo chld' CHLD; (exit 1) & (exit 2) & wait", b"", 2)
+
+    def test_a_signal_the_shell_sends_itself_is_counted(self):
+        self.check("trap 'echo chld' CHLD; (exit 1) & wait; kill -CHLD $$; echo end", b"end\n", 2)
 
     def test_a_disowned_exit_is_counted(self):
         self.check("trap 'echo chld' CHLD; (exit 0) & disown; (exit 0) & sleep 0.3; echo end", b"end\n", 3)

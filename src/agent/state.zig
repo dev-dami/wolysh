@@ -340,6 +340,8 @@ pub fn getsid() i32 {
 /// False when macOS would not list the processes, so none was signalled.
 pub fn signalSession(sid: i32, skip: i32, skip_group: ?i32, sig: u32) bool {
     if (os.is_darwin) return signalSessionDarwin(sid, skip, skip_group, sig);
+    // A system without `/proc` never has one: refusing there would leave the
+    // caller with a session it can never stop.
     var dir = fs.openDir("/proc") orelse return true;
     defer dir.close();
     while (dir.next()) |entry| {
@@ -349,6 +351,15 @@ pub fn signalSession(sid: i32, skip: i32, skip_group: ?i32, sig: u32) bool {
         if (ids.session != sid or (skip_group != null and ids.group == skip_group.?)) continue;
         _ = os.kill(pid, sig);
     }
+    return true;
+}
+
+/// Whether `signalSession` can find the processes now.
+pub fn canSignalSession() bool {
+    if (!os.is_darwin) return true;
+    var arena_state = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer arena_state.deinit();
+    _ = linux.processIds(arena_state.allocator()) catch return false;
     return true;
 }
 

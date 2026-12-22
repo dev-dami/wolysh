@@ -1239,6 +1239,12 @@ fn kill(ctx: Context, args: []const []const u8) u8 {
         ctx.errFmt("wsh: run: {s}: not running; its supervisor is gone\n", .{run_name});
         return 1;
     };
+    // Asked before anything is signalled: a run that ends half-stopped can no
+    // longer be named.
+    if (run.meta.sid != null and !state.canSignalSession()) {
+        ctx.errFmt("wsh: run: {s}: not signalled; its background jobs could not be listed\n", .{run_name});
+        return 1;
+    }
     const err = proc.sendSignal(-pgid, sig);
     if (err != .SUCCESS) {
         ctx.errFmt("wsh: run: {s}: {s}\n", .{ run_name, proc.errorText(err) });
