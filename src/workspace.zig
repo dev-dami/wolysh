@@ -453,6 +453,16 @@ fn prependEntry(sh: *Shell, arena: Allocator, entry: []const u8) !void {
     try sh.setEnv("PATH", new_path);
 }
 
+/// The PATH entry a virtualenv activation added for now, or "" for none.
+pub fn temporaryPathEntry() []const u8 {
+    return added_entry.items;
+}
+
+/// `path add` took the temporary entry over: leaving the project keeps it.
+pub fn keepTemporaryPathEntry() void {
+    added_entry.clearRetainingCapacity();
+}
+
 /// Takes the one PATH entry this module prepended back off, if any: its
 /// first occurrence, which is where it was put.
 fn removeAddedEntry(sh: *Shell, arena: Allocator) !void {

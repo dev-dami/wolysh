@@ -173,7 +173,8 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
   unrelated group once the supervisor has exited. A helper that stopped its
   own group is resumed so it can end, and `trap '' TERM` reaches the helper.
 - Leaving a project keeps its virtualenv's `bin` on `PATH` when `path add`
-  stored it meanwhile.
+  added it meanwhile, here or in another terminal. `path add` inside the
+  project no longer ignores that directory as already present.
 - The session daemon writes session records without `fsync`, so a slow disk no
   longer stalls its other sessions. Run records are still synced.
 - The session daemon no longer waits for the runs directory lock during

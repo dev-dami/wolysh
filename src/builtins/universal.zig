@@ -5,6 +5,7 @@
 const std = @import("std");
 const builtins = @import("../builtins.zig");
 const options = @import("options.zig");
+const workspace = @import("../workspace.zig");
 const store = @import("../universal.zig");
 const fs = @import("../fs.zig");
 
@@ -247,7 +248,10 @@ fn pathAddLocked(ctx: Ctx, arena: Allocator, append: bool, session: bool, dirs: 
     const lock: ?store.Lock = if (session) null else (lockStore(ctx, arena) orelse return 1);
     defer if (lock) |l| l.release();
     if (!session) store.resyncIfLoaded(ctx.sh);
-    const current = store.splitPath(arena, ctx.sh.pathEnv()) catch return 1;
+    var current = store.splitPath(arena, ctx.sh.pathEnv()) catch return 1;
+    // A virtualenv's `bin` is on PATH only until the user leaves the project,
+    // so adding it is not a repeat: it becomes the user's own entry.
+    const temporary = arena.dupe(u8, workspace.temporaryPathEntry()) catch return 1;
     var added: std.ArrayList([]const u8) = .empty;
     var status: u8 = 0;
     for (dirs) |raw| {
@@ -256,16 +260,24 @@ fn pathAddLocked(ctx: Ctx, arena: Allocator, append: bool, session: bool, dirs: 
             status = 1;
             continue;
         };
-        if (inList(current, dir) or inList(added.items, dir)) continue;
+        const taken_over = temporary.len > 0 and std.mem.eql(u8, dir, temporary);
+        if ((inList(current, dir) and !taken_over) or inList(added.items, dir)) continue;
         if (!isDir(arena, dir)) diags.print(arena, "wsh: path: warning: {s}: no such directory\n", .{dir}) catch {};
         added.append(arena, dir) catch return 1;
     }
     if (added.items.len == 0) return status;
+    const takes_over = temporary.len > 0 and inList(added.items, temporary);
+    if (takes_over) {
+        var rest: std.ArrayList([]const u8) = .empty;
+        for (current) |d| if (!std.mem.eql(u8, d, temporary)) rest.append(arena, d) catch return 1;
+        current = rest.items;
+    }
 
     const merged = if (append) std.mem.concat(arena, []const u8, &.{ current, added.items }) else std.mem.concat(arena, []const u8, &.{ added.items, current });
     const joined = store.joinList(arena, merged catch return 1) catch return 1;
     if (session) {
         ctx.sh.setEnv("PATH", joined) catch return 1;
+        if (takes_over) workspace.keepTemporaryPathEntry();
         return status;
     }
 
@@ -283,6 +295,7 @@ fn pathAddLocked(ctx: Ctx, arena: Allocator, append: bool, session: bool, dirs: 
         return 1;
     }
     ctx.sh.setEnv("PATH", joined) catch return 1;
+    if (takes_over) workspace.keepTemporaryPathEntry();
     return status;
 }
 
