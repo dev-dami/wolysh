@@ -7,6 +7,8 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-22
+
 ### Added
 
 - History records the git branch (read from `HEAD`, no git process, none
@@ -918,7 +920,8 @@ POSIX drop-in; [docs/language.md](docs/language.md) lists what remains missing.
   the `zig build test` aggregator and now run.
 - `CHANGELOG.md` and `.editorconfig` added.
 
-[Unreleased]: https://github.com/dev-dami/wolysh/compare/v0.7.0...HEAD
+[Unreleased]: https://github.com/dev-dami/wolysh/compare/v0.8.0...HEAD
+[0.8.0]: https://github.com/dev-dami/wolysh/compare/fc9d203...v0.8.0
 [0.7.0]: https://github.com/dev-dami/wolysh/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/dev-dami/wolysh/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/dev-dami/wolysh/compare/v0.4.1...v0.5.0
