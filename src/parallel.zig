@@ -214,19 +214,20 @@ pub fn run(sh: *Shell, argv: []const []const u8, run_source: RunSource) u8 {
         .child_ctx = &payload,
         .stdio = .{ .in = sh.default_in, .out = sh.default_out, .err = sh.default_err },
     };
-    const launched = proc.launch(arena, &.{stage}, .{ .new_group = sh.job_control }) catch {
+    const launched = proc.launch(arena, &.{stage}, .{
+        .new_group = sh.job_control,
+        .terminal_fd = if (sh.job_control) sh.tty_fd else -1,
+    }) catch {
         sys.writeStr(sh.default_err, "wsh: parallel: cannot launch scheduler\n");
         return 1;
     };
     const job = sh.jobs.add(sh.gpa, launched.pgid, launched.pids, "parallel", true) catch {
-        proc.signalProcess(launched.pids[0], .KILL);
-        _ = proc.waitPid(launched.pids[0], 0);
+        proc.abortLaunch(launched.pids, launched.pgid, if (sh.job_control) sh.tty_fd else -1);
         return 1;
     };
     const outcome = sh.waitForeground(job);
     if (outcome.stopped) {
-        job.state = .stopped;
-        job.foreground = false;
+        sh.jobs.markStopped(job);
     } else if (sh.jobs.indexOf(job)) |index| sh.jobs.removeAt(sh.gpa, index);
     return outcome.status;
 }

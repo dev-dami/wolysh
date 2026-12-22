@@ -14,6 +14,7 @@
 //! blocks the editor for long. Completion never runs while it is disabled.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const linux = std.os.linux;
 const posix = std.posix;
 const shellmod = @import("../shell.zig");
@@ -22,16 +23,20 @@ const compspec = @import("../builtins/complete.zig");
 const fs = @import("../fs.zig");
 const sys = @import("../sys.zig");
 const proc = @import("../proc.zig");
+const helper_proc = @import("../helper_proc.zig");
 const glob = @import("../glob.zig");
 const value = @import("../value.zig");
 const expand = @import("../expand.zig");
 const command_suggest = @import("../command_suggest.zig");
+const autoload = @import("../autoload.zig");
 const bindings = @import("bindings.zig");
 const set_builtin = @import("../builtins/set.zig");
 const shopt_builtin = @import("../builtins/shopt.zig");
 const type_builtin = @import("../builtins/describe.zig");
 const fuzzy = @import("../fuzzy.zig");
 const node = @import("../node.zig");
+const workspace = @import("../workspace.zig");
+const globhint = @import("globhint.zig");
 
 const Shell = shellmod.Shell;
 const Allocator = std.mem.Allocator;
@@ -47,6 +52,10 @@ pub const Result = struct {
     /// Descriptions the source supplied, parallel to `items` (empty text
     /// for none), or empty when it supplied none. `describe` prefers them.
     descriptions: []const []const u8 = &.{},
+    /// The scan that produced `items` hit its budget, so more candidates may
+    /// exist: a list may show it, but nothing may be extended inline from it
+    /// as if it were unambiguous.
+    partial: bool = false,
 };
 
 /// Descriptions by candidate text, filled by the sources that know them
@@ -440,8 +449,13 @@ pub fn suggest(sh: *Shell, arena: Allocator, line: []const u8) !?[]const u8 {
     if (line.len == 0 or isBlankByte(line[line.len - 1]) or line[line.len - 1] == '\n') return null;
     helpers_allowed = false;
     defer helpers_allowed = true;
-    const result = (try completePass(sh, arena, line, line.len)).result;
-    if (result.items.len == 0) return null;
+    return hintOf((try completePass(sh, arena, line, line.len)).result, line);
+}
+
+/// What the candidates in `result` share beyond the word typed at the end of
+/// `line`, without the trailing space, or null when nothing is unambiguous.
+pub fn hintOf(result: Result, line: []const u8) ?[]const u8 {
+    if (result.items.len == 0 or result.start > line.len or result.partial) return null;
     const typed = line[result.start..];
     const len = commonPrefix(result.items);
     const first = result.items[0];
@@ -456,13 +470,99 @@ pub fn suggest(sh: *Shell, arena: Allocator, line: []const u8) !?[]const u8 {
 pub fn live(sh: *Shell, arena: Allocator, line: []const u8) !Result {
     const none: Result = .{ .start = line.len, .items = &.{} };
     if (line.len == 0 or isBlankByte(line[line.len - 1]) or line[line.len - 1] == '\n') return none;
+    // A word with an unquoted glob character is a pattern, not a name: it
+    // would only make the whole directory be read (twice) for nothing.
+    if (globhint.wordAt(line, line.len)) |w| {
+        if (hasUnquotedGlob(line[w.start..w.end])) return none;
+    }
     helpers_allowed = false;
     defer helpers_allowed = true;
-    const first = (try completePass(sh, arena, line, line.len)).result;
-    if (first.items.len > 0) return first;
+    // The scan bound belongs to this call alone: an explicit Tab, and the
+    // next live call, start with a full scan.
+    live_bound = true;
+    scan_left = globhint.max_entries;
+    scan_exceeded = false;
+    path_left = path_scan_limit;
+    path_exceeded = false;
+    defer {
+        live_bound = false;
+        scan_left = std.math.maxInt(usize);
+        scan_exceeded = false;
+        path_exceeded = false;
+    }
+    var first = (try completePass(sh, arena, line, line.len)).result;
+    if (first.items.len > 0) {
+        first.partial = scan_exceeded or path_exceeded;
+        return first;
+    }
+    scan_left = globhint.max_entries;
+    scan_exceeded = false;
+    path_exceeded = false;
+    path_left = path_scan_limit;
     match_mode = .substring;
     defer match_mode = .prefix;
-    return (try completePass(sh, arena, line, line.len)).result;
+    const second = (try completePass(sh, arena, line, line.len)).result;
+    // A directory too big to scan within the bound shows nothing rather
+    // than a partial, arbitrary list.
+    if (scan_exceeded) return none;
+    var out = second;
+    out.partial = out.partial or path_exceeded;
+    return out;
+}
+
+/// Directory entries a live call may still read, and whether it ran out.
+/// Only `live` sets them (`live_bound`); other callers leave the scan
+/// unbounded.
+var live_bound = false;
+var scan_left: usize = std.math.maxInt(usize);
+var scan_exceeded = false;
+/// Entries of `PATH` directories a live call may still read. A `PATH` is
+/// read in full (it is not a "directory too big"), so running out only
+/// stops the list there.
+/// A variable so a test can lower it.
+var path_scan_limit: usize = 4 * globhint.max_entries;
+var path_left: usize = 0;
+/// Set when the `PATH` budget ran out: the list may lack later matches, so
+/// the result is partial and offers no inline extension.
+var path_exceeded = false;
+
+/// Test counters: directory listings opened and entries read by the path
+/// completers.
+pub var dir_listings: usize = 0;
+pub var listed_entries: usize = 0;
+
+fn countListing() void {
+    if (builtin.is_test) dir_listings += 1;
+}
+
+/// Counts one entry read and reports whether the scan may go on.
+fn scanEntry() bool {
+    if (builtin.is_test) listed_entries += 1;
+    if (!live_bound) return true;
+    if (scan_left == 0) {
+        scan_exceeded = true;
+        return false;
+    }
+    scan_left -= 1;
+    return true;
+}
+
+fn hasUnquotedGlob(word: []const u8) bool {
+    var quote_char: u8 = 0;
+    var i: usize = 0;
+    while (i < word.len) : (i += 1) {
+        const c = word[i];
+        if (c == '\\' and quote_char != '\'') {
+            i += 1;
+        } else if (quote_char != 0) {
+            if (c == quote_char) quote_char = 0;
+        } else if (c == '\'' or c == '"') {
+            quote_char = c;
+        } else if (c == '*' or c == '?' or c == '[') {
+            return true;
+        }
+    }
+    return false;
 }
 
 const Pass = struct {
@@ -696,6 +796,17 @@ fn commandNames(sh: *Shell, arena: Allocator, prefix: []const u8, out: *std.Arra
         try out.append(arena, try arena.dupe(u8, name.*));
     }
 
+    // Functions that `NAME.wsh` in the function path would define. The list
+    // is not narrowed here: its own check is a case-sensitive prefix, which
+    // would drop what the active match mode (`wordMatches`) still accepts.
+    var autoloadable: std.ArrayList([]const u8) = .empty;
+    try autoload.names(sh, arena, "", &autoloadable);
+    for (autoloadable.items) |name| {
+        if (!wordMatches(name, prefix) or seen.contains(name)) continue;
+        try seen.put(name, {});
+        try out.append(arena, name);
+    }
+
     // Reserved words complete too, as `compgen -c` does in Bash; the
     // punctuation ones (`[[`, `{`, `!`) are left out.
     for (type_builtin.keywords) |word| {
@@ -717,6 +828,13 @@ fn commandNames(sh: *Shell, arena: Allocator, prefix: []const u8, out: *std.Arra
         defer handle.close();
 
         while (handle.next()) |entry| {
+            if (live_bound) {
+                if (path_left == 0) {
+                    path_exceeded = true;
+                    return;
+                }
+                path_left -= 1;
+            }
             if (!wordMatches(entry.name, prefix)) continue;
             if (entry.kind != .file and entry.kind != .unknown and entry.kind != .symlink) continue;
             if (seen.contains(entry.name)) continue;
@@ -809,6 +927,7 @@ fn describeCommand(sh: *Shell, arena: Allocator, item: []const u8) Allocator.Err
     if (sh.getAlias(name)) |text| return std.mem.concat(arena, u8, &.{ "alias: ", try visible(arena, text) });
     if (sh.getFunc(name) != null) return "function";
     if (builtins.lookup(name)) |b| return b.summary;
+    if (autoload.find(sh, arena, name) != null) return "function";
     if (type_builtin.isKeyword(name)) return "keyword";
     // Anything else came from PATH, unless it is a file here that PATH
     // does not have.
@@ -966,9 +1085,11 @@ fn completePaths(sh: *Shell, arena: Allocator, raw: []const u8, kind: PathKind, 
 fn listPaths(arena: Allocator, shown_dir: []const u8, dir: []const u8, base: []const u8, quote_char: ?u8, kind: PathKind, in_dir: bool, items: *std.ArrayList([]const u8)) !void {
     var handle = fs.openDir(try arena.dupeZ(u8, dir)) orelse return;
     defer handle.close();
+    countListing();
 
     const allow_hidden = base.len > 0 and base[0] == '.';
     while (handle.next()) |entry| {
+        if (!scanEntry()) break;
         if (!allow_hidden and entry.name.len > 0 and entry.name[0] == '.') continue;
         if (std.mem.eql(u8, entry.name, ".") or std.mem.eql(u8, entry.name, "..")) continue;
         if (!pathMatches(entry.name, base)) continue;
@@ -1030,7 +1151,7 @@ fn expandAbbreviated(sh: *Shell, arena: Allocator, dir_part: []const u8) ![]cons
             var handle = fs.openDir(try arena.dupeZ(u8, listing)) orelse continue;
             defer handle.close();
             while (handle.next()) |entry| {
-                if (next.items.len >= abbreviation_limit) break;
+                if (next.items.len >= abbreviation_limit or !scanEntry()) break;
                 if (entry.name[0] == '.' and part[0] != '.') continue;
                 if (!startsWithIgnoreCase(entry.name, part) or !entryIsDir(arena, listing, entry)) continue;
                 try next.append(arena, .{
@@ -1058,9 +1179,11 @@ fn pathNames(sh: *Shell, arena: Allocator, word: []const u8, kind: PathKind, out
     const dir = if (dir_part.len == 0) "." else try sh.tildeExpand(arena, dir_part);
     var handle = fs.openDir(try arena.dupeZ(u8, dir)) orelse return;
     defer handle.close();
+    countListing();
 
     const allow_hidden = base.len > 0 and base[0] == '.';
     while (handle.next()) |entry| {
+        if (!scanEntry()) break;
         if (!allow_hidden and entry.name.len > 0 and entry.name[0] == '.') continue;
         if (std.mem.eql(u8, entry.name, ".") or std.mem.eql(u8, entry.name, "..")) continue;
         if (!std.mem.startsWith(u8, entry.name, base)) continue;
@@ -1128,6 +1251,14 @@ fn completeArgument(sh: *Shell, arena: Allocator, line: []const u8, cursor: usiz
     // live list, rather than files that do not belong there.
     if (!helpers_allowed and (eql(name, "git") or eql(name, "cargo") or eql(name, "zig") or eql(name, "systemctl"))) return true;
     if (try completeKnownCommand(sh, arena, ctx, name, previous, items, notes, kind)) |sort| return sort;
+    // `zig build` evaluates build.zig for anything it is asked, `--help`
+    // included, so with `workspace_exec` off its arguments are handled here
+    // (files only) and never reach the generic help discovery below.
+    if (zigBuildBlocked(sh, ctx)) {
+        kind.* = .paths;
+        try completePaths(sh, arena, ctx.raw, .all, items);
+        return true;
+    }
     // Without helpers (hints, the live list), only help output read
     // earlier counts: `cachedHelper` runs nothing then.
     const external = std.mem.indexOfScalar(u8, command, '/') == null and isExternal(sh, command);
@@ -1177,6 +1308,16 @@ fn completeArgument(sh: *Shell, arena: Allocator, line: []const u8, cursor: usiz
     kind.* = .paths;
     try completePaths(sh, arena, ctx.raw, .all, items);
     return true;
+}
+
+/// Whether the command being completed is `zig build` while running it is
+/// not allowed.
+fn zigBuildBlocked(sh: *Shell, ctx: Context) bool {
+    if (sh.config.workspace_exec) return false;
+    const command = ctx.words[ctx.command_index.?];
+    if (!eql(basename(command), "zig")) return false;
+    const sub = firstPositional(ctx) orelse return false;
+    return eql(sub, "build");
 }
 
 const HelpTarget = struct { key: []const u8, argv: []const []const u8 };
@@ -1402,6 +1543,9 @@ fn completeKnownSorted(sh: *Shell, arena: Allocator, ctx: Context, name: []const
         return false;
     }
     if (eql(name, "cargo") or eql(name, "zig")) return completeSubcommandTool(sh, arena, ctx, name, items, notes);
+    if ((eql(name, "docker") or eql(name, "podman") or eql(name, "docker-compose")) and !dash) {
+        if (try completeComposeServices(sh, arena, ctx, name, items, notes)) return true;
+    }
     if (eql(name, "systemctl")) return completeSystemctl(sh, arena, ctx, items, notes);
     return false;
 }
@@ -1775,65 +1919,26 @@ fn nowMs() i64 {
 }
 
 /// Runs `argv` with stdin on /dev/null and returns what it printed, or null
-/// when it cannot start or runs past `timeout_ms` (it is killed then).
-/// stderr goes to /dev/null unless `merge_stderr` sends it to the output.
+/// when it cannot start or runs past `timeout_ms` (it and its group are killed
+/// then). stderr goes to /dev/null unless `merge_stderr` sends it to the
+/// output. The bounded runner is shared with the hints and the workspace.
 fn runHelper(sh: *Shell, arena: Allocator, argv: []const []const u8, timeout_ms: i64, merge_stderr: bool) ?[]const u8 {
     if (!helpers_allowed) return null;
+    // The last line of defence for every path that reaches here: `zig build`
+    // runs the project's build.zig, whatever its arguments.
+    if (isZigBuild(argv)) {
+        if (!sh.config.workspace_exec) return null;
+        // It compiles build.zig first, seconds on a cold cache: never on the
+        // editor's time. `zig build --help` runs in the background like the
+        // step list, and a later Tab reads it; other `zig build` runs are
+        // not made for Tab.
+        if (argv.len != 3 or !eql(argv[2], "--help")) return null;
+        const text = (workspace.zigBuildHelp(sh, workspace.tab_wait_ms) catch null) orelse return null;
+        return arena.dupe(u8, text) catch null;
+    }
     const path = (proc.resolve(arena, argv[0], sh.pathEnv()) catch return null) orelse return null;
-    const null_fd = sys.openRead("/dev/null") orelse return null;
-    defer sys.closeFd(null_fd);
-    var fds: [2]i32 = undefined;
-    if (linux.errno(linux.pipe2(&fds, .{ .CLOEXEC = true })) != .SUCCESS) return null;
-    var read_open = true;
-    defer if (read_open) sys.closeFd(fds[0]);
-
-    const exec = arena.create(proc.Exec) catch {
-        sys.closeFd(fds[1]);
-        return null;
-    };
-    exec.* = .{
-        .path = (arena.dupeZ(u8, path) catch return null).ptr,
-        .argv = proc.buildArgv(arena, argv) catch return null,
-        .envp = sh.buildEnvp(arena) catch return null,
-    };
-    const stage = proc.Stage{
-        .exec = exec,
-        .stdio = .{ .in = null_fd, .out = fds[1], .err = if (merge_stderr) fds[1] else null_fd },
-    };
-    const launched = proc.launch(arena, &.{stage}, .{ .new_group = true }) catch {
-        sys.closeFd(fds[1]);
-        return null;
-    };
-    sys.closeFd(fds[1]);
-    const pid = launched.pids[0];
-
-    var output: std.ArrayList(u8) = .empty;
-    const deadline = nowMs() + timeout_ms;
-    var timed_out = false;
-    var buf: [4096]u8 = undefined;
-    while (true) {
-        const remaining = deadline - nowMs();
-        if (remaining <= 0) {
-            timed_out = true;
-            break;
-        }
-        var poll_fds = [_]posix.pollfd{.{ .fd = fds[0], .events = posix.POLL.IN, .revents = 0 }};
-        const ready = posix.poll(&poll_fds, @intCast(remaining)) catch 0;
-        if (ready == 0) continue;
-        const n = sys.readSome(fds[0], &buf) orelse break;
-        if (n == 0) break;
-        if (output.items.len + n > helper_output_max) break;
-        output.appendSlice(arena, buf[0..n]) catch break;
-    }
-    sys.closeFd(fds[0]);
-    read_open = false;
-    if (timed_out) {
-        proc.signalGroup(launched.pgid, .KILL);
-        proc.signalProcess(pid, .KILL);
-    }
-    _ = proc.waitPid(pid, 0);
-    if (timed_out) return null;
-    return output.items;
+    const envp = sh.buildEnvp(arena) catch return null;
+    return helper_proc.run(arena, path, argv, envp, .{ .timeout_ms = timeout_ms, .max_output = helper_output_max, .merge_stderr = merge_stderr });
 }
 
 /// A name with a one-line description: an option, a subcommand, a ref.
@@ -1852,6 +1957,12 @@ pub const Option = struct {
 var cache_gpa: ?Allocator = null;
 var git_commands: ?[]const []const u8 = null;
 var option_cache: std.StringHashMapUnmanaged([]const Option) = .empty;
+/// When a helper run that yielded nothing may be tried again, by key. One
+/// Tab asks for the same help several times (the subcommand, its options,
+/// the hint), and each ask that times out would hold the editor for the
+/// whole helper timeout again.
+var helper_failed: std.StringHashMapUnmanaged(i64) = .empty;
+const helper_retry_ms = 5000;
 
 fn ownLines(gpa: Allocator, names: []const []const u8) ![]const []const u8 {
     const owned = try gpa.alloc([]const u8, names.len);
@@ -1895,15 +2006,32 @@ pub fn resetCaches() void {
     }
     option_cache.deinit(gpa);
     option_cache = .empty;
+    var failed = helper_failed.iterator();
+    while (failed.next()) |entry| gpa.free(entry.key_ptr.*);
+    helper_failed.deinit(gpa);
+    helper_failed = .empty;
     cache_gpa = null;
 }
 
 /// Runs `argv` once per `key` and keeps what `parse` makes of its output
 /// (stderr included) for the session. A run that yields nothing is not
-/// kept, so a timeout is retried next time.
+/// kept, but it is not repeated for `helper_retry_ms` either, so one Tab
+/// pays a timeout once; a later Tab tries again.
 fn cachedHelper(sh: *Shell, arena: Allocator, key: []const u8, argv: []const []const u8, parse: *const fn (Allocator, []const u8) Allocator.Error![]const Option) ![]const Option {
     if (option_cache.get(key)) |cached| return cached;
-    const output = runHelper(sh, arena, argv, helper_timeout_ms, true) orelse return &.{};
+    // Failures are keyed by the invocation, not the cache key: option
+    // discovery and the subcommand fallback run the same `tool --help` under
+    // different cache keys, and one Tab must not time out on it twice.
+    const fail_key = try failureKey(arena, argv);
+    if (helper_failed.get(fail_key)) |retry_at| {
+        if (helper_proc.monotonicMs() < retry_at) return &.{};
+    }
+    const output = runHelper(sh, arena, argv, helper_timeout_ms, true) orelse {
+        // Not failures: hints run no helpers, and `zig build --help` answers
+        // null while its background run is still going. A later Tab reads it.
+        if (helpers_allowed and !isZigBuild(argv)) rememberFailure(fail_key);
+        return &.{};
+    };
     const parsed = try parse(arena, output);
     if (cache_gpa == null) cache_gpa = std.heap.smp_allocator;
     const gpa = cache_gpa.?;
@@ -1913,6 +2041,28 @@ fn cachedHelper(sh: *Shell, arena: Allocator, key: []const u8, argv: []const []c
     errdefer gpa.free(owned_key);
     try option_cache.put(gpa, owned_key, owned);
     return owned;
+}
+
+fn isZigBuild(argv: []const []const u8) bool {
+    return argv.len >= 2 and eql(basename(argv[0]), "zig") and eql(argv[1], "build");
+}
+
+fn failureKey(arena: Allocator, argv: []const []const u8) ![]const u8 {
+    return std.mem.join(arena, "\x00", argv);
+}
+
+/// Notes that the helper for `key` just failed. Out of memory only means it
+/// is tried again at once.
+fn rememberFailure(key: []const u8) void {
+    if (cache_gpa == null) cache_gpa = std.heap.smp_allocator;
+    const gpa = cache_gpa.?;
+    const retry_at = helper_proc.monotonicMs() + helper_retry_ms;
+    if (helper_failed.getPtr(key)) |slot| {
+        slot.* = retry_at;
+        return;
+    }
+    const owned_key = gpa.dupe(u8, key) catch return;
+    helper_failed.put(gpa, owned_key, retry_at) catch gpa.free(owned_key);
 }
 
 /// The options in `argv`'s help output, read once per `key`.
@@ -2503,25 +2653,16 @@ fn packageScripts(sh: *Shell, arena: Allocator) ![]const Option {
 }
 
 pub fn parsePackageScripts(arena: Allocator, text: []const u8) Allocator.Error![]const Option {
-    const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, text, .{}) catch return &.{};
-    const root = switch (parsed) {
-        .object => |object| object,
-        else => return &.{},
-    };
-    const scripts = switch (root.get("scripts") orelse return &.{}) {
-        .object => |object| object,
-        else => return &.{},
-    };
-    var out: std.ArrayList(Option) = .empty;
-    var it = scripts.iterator();
-    while (it.next()) |entry| {
-        const command = switch (entry.value_ptr.*) {
-            .string => |t| t,
-            else => "",
-        };
-        try out.append(arena, .{ .name = entry.key_ptr.*, .description = command });
-    }
-    return out.items;
+    const package = try workspace.parsePackageJson(arena, text);
+    return try projectOptions(arena, package.scripts);
+}
+
+/// Names from the project in the shape completion appends: a candidate and
+/// what the menu says about it.
+fn projectOptions(arena: Allocator, entries: []const workspace.Named) Allocator.Error![]const Option {
+    const out = try arena.alloc(Option, entries.len);
+    for (entries, out) |entry, *option| option.* = .{ .name = entry.name, .description = entry.description };
+    return out;
 }
 
 fn appendNamed(arena: Allocator, items: *std.ArrayList([]const u8), notes: *Notes, entries: []const Option, word: []const u8) !void {
@@ -2568,9 +2709,32 @@ fn completePackageManager(sh: *Shell, arena: Allocator, ctx: Context, name: []co
     return false;
 }
 
+/// The compose subcommands that name a service first.
+const compose_service_commands = [_][]const u8{ "up", "run", "logs", "exec", "restart", "stop" };
+
+/// `docker compose up <Tab>` and `docker-compose up <Tab>` name a service of
+/// the project's compose file, described by its image; `docker compose`
+/// itself still completes subcommands from its help.
+fn completeComposeServices(sh: *Shell, arena: Allocator, ctx: Context, name: []const u8, items: *std.ArrayList([]const u8), notes: *Notes) !bool {
+    var index = ctx.command_index.? + 1;
+    if (!eql(name, "docker-compose")) {
+        if (index >= ctx.words.len or !eql(ctx.words[index], "compose")) return false;
+        index += 1;
+    }
+    if (index >= ctx.words.len or !contains(&compose_service_commands, ctx.words[index])) return false;
+    // Only the word right after the subcommand is a service; what follows
+    // `docker compose exec <service>` is a command of its own.
+    if (ctx.cword != index + 1) return false;
+    const project = try workspace.current(sh);
+    if (project.services.len == 0) return false;
+    try appendNamed(arena, items, notes, try projectOptions(arena, project.services), ctx.word);
+    return items.items.len > 0;
+}
+
 /// `cargo <subcommand>` from `cargo --list` and `zig <subcommand>` from
-/// `zig help`, with descriptions; `zig build <step>` from `zig build -l`;
-/// and the options of a subcommand from its `--help`.
+/// `zig help`, with descriptions; `zig build <step>` and `cargo -p` from the
+/// project (`workspace.zig`); and the options of a subcommand from its
+/// `--help`.
 fn completeSubcommandTool(sh: *Shell, arena: Allocator, ctx: Context, name: []const u8, items: *std.ArrayList([]const u8), notes: *Notes) !bool {
     const word = ctx.word;
     const dash = word.len > 0 and word[0] == '-';
@@ -2581,15 +2745,29 @@ fn completeSubcommandTool(sh: *Shell, arena: Allocator, ctx: Context, name: []co
         try appendNamed(arena, items, notes, try cachedHelper(sh, arena, key, argv, parseNameList), word);
         return true;
     };
+    if (eql(name, "cargo")) {
+        // `cargo run -p <Tab>` names a workspace member and `cargo build
+        // --bin <Tab>` a binary of this crate.
+        const previous = if (ctx.cword > 0) ctx.words[ctx.cword - 1] else "";
+        const members = eql(previous, "-p") or eql(previous, "--package");
+        if (members or eql(previous, "--bin")) {
+            const project = try workspace.current(sh);
+            const entries = if (members) project.members else project.bins;
+            try appendNamed(arena, items, notes, try projectOptions(arena, entries), word);
+            if (items.items.len > 0) return true;
+        }
+    }
     if (dash) {
+        // `zig build --help` runs build.zig before it prints anything, so
+        // options of `zig build` wait for `workspace_exec` like the steps do.
+        if (eql(name, "zig") and eql(sub, "build") and !sh.config.workspace_exec) return false;
         const key = try std.fmt.allocPrint(arena, "{s} {s}", .{ name, sub });
         try appendOptions(arena, items, notes, try commandOptions(sh, arena, key, &.{ name, sub, "--help" }), word, ctx);
         return items.items.len > 0;
     }
     if (eql(name, "zig") and eql(sub, "build")) {
-        // Steps belong to the project here, so they are not cached.
-        const output = runHelper(sh, arena, &.{ "zig", "build", "-l" }, command_spec_timeout_ms, false) orelse return false;
-        try appendNamed(arena, items, notes, try parseNameList(arena, output), word);
+        // The project's own steps, from `zig build -l` once per build.zig.
+        try appendNamed(arena, items, notes, try projectOptions(arena, try workspace.zigSteps(sh)), word);
         return items.items.len > 0;
     }
     return false;
@@ -2694,31 +2872,8 @@ fn makeTargets(sh: *Shell, arena: Allocator, ctx: Context, out: *std.ArrayList([
     for (names) |name| {
         const path = if (name.len > 0 and name[0] == '/') name else try std.fmt.allocPrint(arena, "{s}/{s}", .{ base, name });
         const text = (fs.readFileAlloc(arena, try arena.dupeZ(u8, path), helper_output_max) catch null) orelse continue;
-        try parseMakeTargets(arena, text, out);
+        try workspace.parseMakeTargets(arena, text, out);
         return;
-    }
-}
-
-/// Explicit targets of a makefile: rule heads that are not special
-/// (`.PHONY`), pattern (`%.o`) or variable-built targets.
-pub fn parseMakeTargets(arena: Allocator, text: []const u8, out: *std.ArrayList([]const u8)) !void {
-    var seen: std.StringHashMapUnmanaged(void) = .empty;
-    var lines = std.mem.splitScalar(u8, text, '\n');
-    while (lines.next()) |raw_line| {
-        if (raw_line.len == 0 or raw_line[0] == '\t' or raw_line[0] == '#') continue;
-        const line = if (std.mem.indexOfScalar(u8, raw_line, '#')) |hash| raw_line[0..hash] else raw_line;
-        const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
-        if (std.mem.indexOfScalar(u8, line[0..colon], '=') != null) continue;
-        var after = colon + 1;
-        if (after < line.len and line[after] == ':') after += 1;
-        if (after < line.len and line[after] == '=') continue;
-        var targets = std.mem.tokenizeAny(u8, line[0..colon], " \t");
-        while (targets.next()) |target| {
-            if (target[0] == '.' or std.mem.indexOfAny(u8, target, "%$()") != null) continue;
-            const gop = try seen.getOrPut(arena, target);
-            if (gop.found_existing) continue;
-            try out.append(arena, target);
-        }
     }
 }
 
@@ -3003,7 +3158,7 @@ test "make targets and ssh hosts are parsed" {
     var targets: std.ArrayList([]const u8) = .empty;
     const makefile = "CC := gcc\nVERSION = 1:2\n.PHONY: all clean\nall: build test\n" ++
         "build test: deps ## comment\n\techo recipe: not a target\n%.o: %.c\ninstall:: all\n$(OUT): x\n";
-    try parseMakeTargets(arena, makefile, &targets);
+    try workspace.parseMakeTargets(arena, makefile, &targets);
     const expected = [_][]const u8{ "all", "build", "test", "install" };
     try testing.expectEqual(expected.len, targets.items.len);
     for (expected, targets.items) |want, got| try testing.expectEqualStrings(want, got);
@@ -3059,6 +3214,18 @@ test "helper processes time out" {
     try testing.expect(nowMs() - started < 2000);
 }
 
+test "a helper that closes stdout and keeps running does not freeze completion" {
+    var sh = try Shell.initBare(testing.allocator);
+    defer sh.deinit();
+    try sh.setEnv("PATH", "/usr/bin:/bin");
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const started = nowMs();
+    try testing.expect(runHelper(&sh, arena, &.{ "/bin/sh", "-c", "exec 1>&-; sleep 30" }, 300, false) == null);
+    try testing.expect(nowMs() - started < 2000);
+}
+
 test "long options of a command come from its --help" {
     var sh = try Shell.initBare(testing.allocator);
     defer sh.deinit();
@@ -3071,6 +3238,52 @@ test "long options of a command come from its --help" {
     try testing.expectEqual(@as(usize, 1), res.items.len);
     try testing.expectEqualStrings("--almost-all ", res.items[0]);
     try testing.expect(option_cache.get("ls") != null);
+}
+
+test "a helper that failed is not run again at once, but is after its backoff" {
+    var sh = try Shell.initBare(testing.allocator);
+    defer sh.deinit();
+    defer resetCaches();
+    try sh.setEnv("PATH", "/usr/bin:/bin");
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const argv = &[_][]const u8{ "wsh-no-such-helper", "--help" };
+    const key = try failureKey(arena, argv);
+    try testing.expectEqual(@as(usize, 0), (try cachedHelper(&sh, arena, "subcommands wsh-no-such-helper", argv, parseSubcommands)).len);
+    try testing.expect(helper_failed.get(key) != null);
+    // Within the backoff the helper is not even looked for: a script that
+    // appears now stays unrun.
+    helper_failed.getPtr(key).?.* = helper_proc.monotonicMs() + 60_000;
+    try testing.expectEqual(@as(usize, 0), (try cachedHelper(&sh, arena, "subcommands wsh-no-such-helper", argv, parseSubcommands)).len);
+    // Past it, the run is tried (and fails again here), with a new deadline.
+    helper_failed.getPtr(key).?.* = helper_proc.monotonicMs() - 1;
+    try testing.expectEqual(@as(usize, 0), (try cachedHelper(&sh, arena, "subcommands wsh-no-such-helper", argv, parseSubcommands)).len);
+    try testing.expect(helper_failed.get(key).? > helper_proc.monotonicMs());
+}
+
+test "one failing invocation is not rerun under another cache key" {
+    var sh = try Shell.initBare(testing.allocator);
+    defer sh.deinit();
+    defer resetCaches();
+    try sh.setEnv("PATH", "/usr/bin:/bin");
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // Option discovery keys its cache by `tool`, the subcommand fallback by
+    // `subcommands tool`; both run `tool --help`.
+    const argv = &[_][]const u8{ "wsh-no-such-helper", "--help" };
+    const key = try failureKey(arena, argv);
+    try testing.expectEqual(@as(usize, 0), (try cachedHelper(&sh, arena, "wsh-no-such-helper", argv, parseOptions)).len);
+    try testing.expectEqual(@as(u32, 1), helper_failed.count());
+    const marker = helper_proc.monotonicMs() + 60_000;
+    helper_failed.getPtr(key).?.* = marker;
+    try testing.expectEqual(@as(usize, 0), (try cachedHelper(&sh, arena, "subcommands wsh-no-such-helper", argv, parseSubcommands)).len);
+    // A rerun would have replaced the marker with a fresh short deadline.
+    try testing.expectEqual(marker, helper_failed.get(key).?);
+    try testing.expectEqual(@as(u32, 1), helper_failed.count());
 }
 
 test "menu descriptions name each command's kind" {
@@ -3100,6 +3313,38 @@ test "menu descriptions name each command's kind" {
     try testing.expectEqualStrings("command", descriptions[5]);
     try testing.expectEqualStrings("directory", descriptions[6]);
     try testing.expectEqualStrings("", descriptions[7]);
+}
+
+test "an autoloadable function completes in every match mode" {
+    var sh = try Shell.initBare(testing.allocator);
+    defer sh.deinit();
+    sh.interactive = true; // autoload lookup is off outside an interactive shell
+    try sh.setEnv("PATH", "/nonexistent");
+    const dir = try std.fmt.allocPrintSentinel(testing.allocator, "/tmp/wsh-complete-autoload-{d}", .{linux.getpid()}, 0);
+    defer testing.allocator.free(dir);
+    _ = linux.mkdir(dir.ptr, 0o700);
+    const file = try std.fmt.allocPrintSentinel(testing.allocator, "{s}/hello.wsh", .{dir}, 0);
+    defer testing.allocator.free(file);
+    defer {
+        _ = linux.unlink(file.ptr);
+        _ = linux.rmdir(dir.ptr);
+    }
+    try testing.expect(fs.writeFile(file, "hello() { echo hi; }\n"));
+    try sh.setEnv("wsh_function_path", dir);
+
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    for ([_][]const u8{ "HeL", "ell" }) |typed| {
+        const res = try complete(&sh, arena, typed, typed.len);
+        var found = false;
+        for (res.items) |item| {
+            if (std.mem.eql(u8, item, "hello ")) found = true;
+        }
+        if (!found) std.debug.print("'{s}' did not complete hello ({d} items)\n", .{ typed, res.items.len });
+        try testing.expect(found);
+    }
 }
 
 test "command completion offers keywords, as Bash does" {
@@ -3456,4 +3701,136 @@ test "options already on the line are not offered again" {
     try testing.expect(optionUsed(ctx, "--all"));
     try testing.expect(optionUsed(ctx, "--block-size="));
     try testing.expect(!optionUsed(ctx, "--almost-all"));
+}
+
+/// Makes `count` empty files `f0`.. in a scratch directory and removes them.
+const BigDir = struct {
+    name: [64]u8 = undefined,
+    path: []const u8 = "",
+    count: usize = 0,
+    prefix: []const u8 = "f",
+
+    fn init(self: *BigDir, tag: []const u8, count: usize) !void {
+        self.path = try std.fmt.bufPrint(&self.name, "zig-cache-live-{s}-{d}", .{ tag, sys.getpid() });
+        var z: [96]u8 = undefined;
+        const dir = try std.fmt.bufPrintZ(&z, "{s}", .{self.path});
+        _ = linux.mkdirat(linux.AT.FDCWD, dir.ptr, 0o700);
+        self.count = count;
+        for (0..count) |i| {
+            const f = try std.fmt.bufPrintZ(&z, "{s}/{s}{d}", .{ self.path, self.prefix, i });
+            const rc = linux.openat(linux.AT.FDCWD, f.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .CLOEXEC = true }, 0o600);
+            if (linux.errno(rc) == .SUCCESS) _ = linux.close(@intCast(rc));
+        }
+    }
+
+    fn deinit(self: *BigDir) void {
+        var z: [96]u8 = undefined;
+        for (0..self.count) |i| {
+            if (std.fmt.bufPrintZ(&z, "{s}/{s}{d}", .{ self.path, self.prefix, i })) |f| _ = fs.removeFile(f) else |_| {}
+        }
+        if (std.fmt.bufPrintZ(&z, "{s}", .{self.path})) |d| _ = linux.unlinkat(linux.AT.FDCWD, d.ptr, linux.AT.REMOVEDIR) else |_| {}
+    }
+};
+
+test "live completion leaves a glob word alone and bounds the substring scan" {
+    var sh = try Shell.initBare(testing.allocator);
+    defer sh.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var big = BigDir{};
+    try big.init("glob", 20000);
+    defer big.deinit();
+
+    var buf: [128]u8 = undefined;
+    dir_listings = 0;
+    listed_entries = 0;
+    const globbed = try live(&sh, arena, try std.fmt.bufPrint(&buf, "cat {s}/*.unlikely", .{big.path}));
+    try testing.expectEqual(@as(usize, 0), globbed.items.len);
+    try testing.expectEqual(@as(usize, 0), dir_listings);
+    try testing.expectEqual(@as(usize, 0), listed_entries);
+
+    // No name starts with the word, so the substring pass runs; it stops at
+    // the bound and shows nothing.
+    listed_entries = 0;
+    const subs = try live(&sh, arena, try std.fmt.bufPrint(&buf, "cat {s}/zzz", .{big.path}));
+    try testing.expectEqual(@as(usize, 0), subs.items.len);
+    try testing.expect(listed_entries <= 20000 + globhint.max_entries + 1);
+    try testing.expect(listed_entries < 2 * 20000);
+}
+
+test "a live scan that hit its budget offers no inline extension" {
+    var sh = try Shell.initBare(testing.allocator);
+    defer sh.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var big = BigDir{ .prefix = "pad_" };
+    try big.init("partial", 20000);
+    defer big.deinit();
+
+    var buf: [128]u8 = undefined;
+    const line = try std.fmt.bufPrint(&buf, "cat {s}/pa", .{big.path});
+    const result = try live(&sh, arena, line);
+    // A list may still show, but it is marked partial and yields no hint,
+    // even though every name it saw starts with `pad_`.
+    try testing.expect(result.items.len > 0);
+    try testing.expect(result.partial);
+    try testing.expect(hintOf(result, line) == null);
+}
+
+test "a live PATH scan that hit its budget is partial" {
+    var sh = try Shell.initBare(testing.allocator);
+    defer sh.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var big = BigDir{ .prefix = "pxq_" };
+    try big.init("pathbudget", 10);
+    defer big.deinit();
+    var z: [96]u8 = undefined;
+    for (0..10) |i| {
+        const f = try std.fmt.bufPrintZ(&z, "{s}/pxq_{d}", .{ big.path, i });
+        _ = linux.fchmodat(linux.AT.FDCWD, f.ptr, 0o700);
+    }
+    try sh.setEnv("PATH", big.path);
+    path_scan_limit = 4;
+    defer path_scan_limit = 4 * globhint.max_entries;
+
+    const result = try live(&sh, arena, "pxq");
+    try testing.expect(result.items.len > 0);
+    try testing.expect(result.partial);
+    try testing.expect(hintOf(result, "pxq") == null);
+}
+
+test "an exhausted live scan budget does not limit an explicit Tab" {
+    var sh = try Shell.initBare(testing.allocator);
+    defer sh.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var big = BigDir{};
+    try big.init("budget", 20000);
+    defer big.deinit();
+
+    var buf: [128]u8 = undefined;
+    // The live list gives up at its bound and leaves nothing behind.
+    const live_none = try live(&sh, arena, try std.fmt.bufPrint(&buf, "cat {s}/zzz", .{big.path}));
+    try testing.expectEqual(@as(usize, 0), live_none.items.len);
+    // `19999` is a substring of exactly one name, wherever it sits in the
+    // directory: an explicit Tab must read the whole directory to find it.
+    const found = try complete(&sh, arena, try std.fmt.bufPrint(&buf, "cat {s}/19999", .{big.path}), (try std.fmt.bufPrint(&buf, "cat {s}/19999", .{big.path})).len);
+    try testing.expectEqual(@as(usize, 1), found.items.len);
+}
+
+test "runHelper never runs zig build without workspace_exec" {
+    var sh = try Shell.initBare(testing.allocator);
+    defer sh.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    helpers_allowed = true;
+    sh.config.workspace_exec = false;
+    try testing.expect(runHelper(&sh, arena, &.{ "zig", "build", "--help" }, 1000, true) == null);
+    try testing.expect(runHelper(&sh, arena, &.{ "/usr/bin/zig", "build" }, 1000, true) == null);
 }

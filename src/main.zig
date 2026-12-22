@@ -16,10 +16,14 @@ const prompt = @import("interactive/prompt.zig");
 const session = @import("interactive/session.zig");
 const history = @import("history.zig");
 const login = @import("login.zig");
+const universal = @import("universal.zig");
 const stdin_script = @import("stdin_script.zig");
 const histexpand = @import("interactive/histexpand.zig");
+const recover = @import("interactive/recover.zig");
 const agent = @import("agent/cli.zig");
 const update = @import("update.zig");
+const config_cmd = @import("config_cmd.zig");
+const settings = @import("settings.zig");
 
 const Shell = shellmod.Shell;
 
@@ -35,6 +39,7 @@ const help_text =
     \\       wsh run status|wait|logs|kill|rm ...
     \\       wsh session new|ls|exec|attach|kill ...
     \\       wsh update [--check] [--force]
+    \\       wsh config [list|get|set|unset|path|edit]
     \\
     \\options:
     \\  -c               run the first argument as a command; the next one is $0
@@ -55,6 +60,12 @@ const help_text =
     \\exits; `wsh session` keeps named shells. `wsh run --help` and
     \\`wsh session --help` list the subcommands. Run a script named `run`
     \\or `session` as `wsh ./run`.
+    \\
+    \\`wsh config` manages the interactive settings. A script named `config`
+    \\in the current directory is run as one by `wsh config ARG...`; a bare
+    \\`wsh config` and a word the command takes (`list`, `get`, `set`,
+    \\`unset`, `path`, `edit`, `help`, `-h`, `--help`) always reach the
+    \\command, and `wsh ./config` always runs the script.
     \\
     \\Short options combine (`-lc`, `-ec`), `+` clears a flag, and `--` or `-`
     \\ends the options.
@@ -92,6 +103,9 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     }
     if (argv.len >= 2 and eql(argv[1], "update")) {
         return update.main(gpa, argv[2..], init.environ.block.slice.ptr);
+    }
+    if (argv.len >= 2 and eql(argv[1], "config") and isConfigCommand(argv)) {
+        return config_cmd.main(gpa, argv[2..], init.environ.block.slice.ptr);
     }
 
     var options = Options{};
@@ -154,9 +168,14 @@ pub fn main(init: std.process.Init.Minimal) u8 {
 
     if (options.command) |command| {
         if (options.name) |name| sh.script_name = name;
+        sh.command_string = true;
         if (options.check) return exec.checkSource(&sh, command);
         if (sh.interactive) loadInteractiveConfig(&sh, gpa, options.no_config);
-        return strict.finish(&sh, exec.runSource(&sh, command));
+        // As Bash does, `-i -c` execs its last command too.
+        sh.exec_last = true;
+        const status = exec.runSource(&sh, command);
+        sh.notifyAtEnd(command);
+        return strict.finish(&sh, status);
     }
 
     if (options.script) |script| {
@@ -190,7 +209,9 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         }
         if (options.check) return exec.checkSource(&sh, data);
         if (sh.interactive) loadInteractiveConfig(&sh, gpa, options.no_config);
-        return strict.finish(&sh, exec.runSource(&sh, data));
+        const status = exec.runSource(&sh, data);
+        sh.notifyAtEnd(data);
+        return strict.finish(&sh, status);
     }
 
     if (options.check) {
@@ -228,6 +249,19 @@ const ParsedArgs = struct {
 
 fn eql(a: []const u8, b: []const u8) bool {
     return std.mem.eql(u8, a, b);
+}
+
+/// Whether `wsh config ...` is the subcommand rather than a script named
+/// `config`. Bash runs any script file given by name, so `wsh config arg1`
+/// runs `./config` with `arg1` when that file is there; a word `config`
+/// accepts always means the subcommand. A bare `wsh config` is always the
+/// subcommand (no stat), since the user's rc file is itself named `config`
+/// in `~/.config/wsh`. One `statx`, and no memory: `config` is a literal, so
+/// it is already null-terminated.
+fn isConfigCommand(argv: []const [:0]const u8) bool {
+    if (argv.len <= 2) return true;
+    if (config_cmd.isSubcommand(argv[2])) return true;
+    return fs.kind("config") != .file;
 }
 
 /// Options are read up to the first operand, `--` or `-`, as bash does. With
@@ -396,7 +430,11 @@ fn useRcFile(sh: *Shell, gpa: std.mem.Allocator, path: []const u8) bool {
 /// shell would, then run.
 fn loadInteractiveConfig(sh: *Shell, gpa: std.mem.Allocator, no_config: bool) void {
     setupPaths(sh, gpa) catch {};
-    if (!no_config) loadConfig(sh);
+    if (!no_config) {
+        // Before the configuration, so that it can override them.
+        universal.sync(sh);
+        loadUserSettings(sh);
+    }
 }
 
 const ScriptProblem = struct { text: []const u8, status: u8 };
@@ -450,7 +488,11 @@ fn runRepl(sh: *Shell, gpa: std.mem.Allocator, no_config: bool) u8 {
     setupPaths(sh, gpa) catch {};
     sh.setAlias("la", "ls -A") catch return 1;
     sh.setAlias("lh", "ls -lh") catch return 1;
-    if (!no_config) loadConfig(sh);
+    if (!no_config) {
+        // Before the configuration, so that it can override them.
+        universal.sync(sh);
+        loadUserSettings(sh);
+    }
     loadHistory(sh);
 
     var editor_state = editor_mod.Editor.init(sh, term_in, term_out);
@@ -522,6 +564,8 @@ fn runRepl(sh: *Shell, gpa: std.mem.Allocator, no_config: bool) u8 {
         }
         if (entry) |stored| finishHistory(sh, stored, status, monotonicMillis() -| started, &history_error_reported);
         session.afterCommand(status);
+        // Before the next prompt: what to try after a failure, on stderr.
+        recover.report(sh, 2, line, status);
         // `let prompt = ...` or `let autosuggest = false` should take effect
         // on the very next prompt.
         sh.applyConfig();
@@ -627,6 +671,12 @@ fn takeControllingTerminal(sh: *Shell, tty_fd: i32) void {
 }
 
 fn setupPaths(sh: *Shell, gpa: std.mem.Allocator) !void {
+    // From the incoming environment, before the universal store or the config
+    // can export XDG_CONFIG_HOME or HOME: `wsh config` resolves it the same way.
+    if (settingsPath(sh)) |p| {
+        if (sh.settings_path.len != 0) sh.gpa.free(sh.settings_path);
+        sh.settings_path = p;
+    }
     const home = sh.getEnv("HOME") orelse return;
 
     const config_dir = sh.getEnv("XDG_CONFIG_HOME") orelse
@@ -637,16 +687,91 @@ fn setupPaths(sh: *Shell, gpa: std.mem.Allocator) !void {
     const data_dir = sh.getEnv("XDG_DATA_HOME") orelse
         try std.fmt.allocPrint(gpa, "{s}/.local/share", .{home});
     sh.history_path = try std.fmt.allocPrint(gpa, "{s}/wsh/history", .{data_dir});
+    sh.feedback_path = try std.fmt.allocPrint(gpa, "{s}/wsh/history.feedback", .{data_dir});
 }
 
 fn loadConfig(sh: *Shell) void {
     if (sh.config_path.len == 0) return;
     const z = sh.gpa.dupeZ(u8, sh.config_path) catch return;
     defer sh.gpa.free(z);
-    const data = (fs.readFileAlloc(sh.gpa, z, 1 << 20) catch return) orelse return;
+    // A config that is over the limit or cannot be read in full is skipped:
+    // running a truncated prefix could leave half a setting in force.
+    const data = fs.readRegularChecked(sh.gpa, z, settings.max_config_bytes) catch |err| {
+        switch (err) {
+            error.OutOfMemory => {},
+            error.NotRegular => sys.writeStr(2, "wsh: config: the file is not a regular file; not running it\n"),
+            error.TooLarge => sys.writeStr(2, "wsh: config: file is too large (over 16 MiB); not running it\n"),
+            error.Unreadable => sys.writeStr(2, "wsh: config: cannot read the file in full; not running it\n"),
+        }
+        return;
+    };
     defer sh.gpa.free(data);
     _ = exec.runSource(sh, data);
     sh.last_status = 0;
+    sh.applyConfig();
+}
+
+/// The config, then `settings.wsh`. The settings path is fixed from the
+/// environment first, so a config that changes XDG_CONFIG_HOME or HOME cannot
+/// redirect it: `wsh config` resolves the path the same way.
+fn loadUserSettings(sh: *Shell) void {
+    loadConfig(sh);
+    if (sh.settings_path.len != 0) loadSettings(sh, sh.settings_path);
+}
+
+fn settingsPath(sh: *Shell) ?[:0]u8 {
+    if (sh.getEnv("XDG_CONFIG_HOME")) |d| return std.fmt.allocPrintSentinel(sh.gpa, "{s}/wsh/" ++ settings.settings_file, .{d}, 0) catch null;
+    if (sh.getEnv("HOME")) |h| return std.fmt.allocPrintSentinel(sh.gpa, "{s}/.config/wsh/" ++ settings.settings_file, .{h}, 0) catch null;
+    return null;
+}
+
+/// Applies `settings.wsh`, which `wsh config set` writes, after the config so
+/// its values win. The file is parsed, never run: only `let NAME = '...'`
+/// lines for known settings are accepted, and anything else skips the whole
+/// file with a warning, as does a file that cannot be read in full or is not
+/// a regular file.
+fn loadSettings(sh: *Shell, path: [:0]const u8) void {
+    var arena_state = std.heap.ArenaAllocator.init(sh.gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const data = fs.readRegularChecked(arena, path, settings.max_config_bytes) catch |err| {
+        switch (err) {
+            error.OutOfMemory => {},
+            error.NotRegular => sys.writeStr(2, "wsh: config: settings.wsh is not a regular file; not loading it\n"),
+            error.TooLarge => sys.writeStr(2, "wsh: config: settings.wsh is too large (over 16 MiB); not loading it\n"),
+            error.Unreadable => sys.writeStr(2, "wsh: config: cannot read settings.wsh in full; not loading it\n"),
+        }
+        return;
+    };
+    if (data.len == 0) return;
+    const parsed = switch (settings.parseSettings(arena, data) catch return) {
+        .ok => |o| o,
+        .bad_line => |n| {
+            var buf: [256]u8 = undefined;
+            const msg = std.fmt.bufPrint(&buf, "wsh: config: settings.wsh line {d} is not a line wsh config writes; not loading it\n", .{n}) catch return;
+            sys.writeStr(2, msg);
+            return;
+        },
+    };
+    // A name from a newer wsh skips only its own line.
+    for (parsed.unknown) |u| {
+        var buf: [256]u8 = undefined;
+        // A name longer than the buffer is cut with an ellipsis, not dropped.
+        const shown = if (u.name.len > 120) u.name[0..120] else u.name;
+        const dots = if (u.name.len > 120) "..." else "";
+        const msg = std.fmt.bufPrint(&buf, "wsh: config: settings.wsh sets unknown setting '{s}{s}'; skipping it\n", .{ shown, dots }) catch continue;
+        sys.writeStr(2, msg);
+    }
+    // A known name with a value `wsh config set` would refuse is skipped too.
+    for (parsed.invalid) |u| {
+        var buf: [256]u8 = undefined;
+        const msg = std.fmt.bufPrint(&buf, "wsh: config: settings.wsh sets an invalid value for '{s}'; skipping it\n", .{u.name}) catch continue;
+        sys.writeStr(2, msg);
+    }
+    for (settings.all, parsed.values) |s, v| {
+        const text = v orelse continue;
+        sh.setVar(s.name(), .{ .string = text }) catch return;
+    }
     sh.applyConfig();
 }
 
@@ -658,6 +783,8 @@ fn loadHistory(sh: *Shell) void {
         const msg = std.fmt.bufPrint(&buf, "wsh: history: cannot load {s}\n", .{sh.history_path}) catch return;
         sys.writeStr(2, msg);
     };
+    // Suggestion feedback is a nicety: a sidecar that cannot be read is none.
+    sh.hist.loadFeedback(sh.gpa, sh.feedback_path) catch {};
 }
 
 test "argument parsing" {

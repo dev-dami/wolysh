@@ -133,7 +133,8 @@ def process_gone(pid, timeout=4.0):
             with open(f"/proc/{pid}/stat") as f:
                 if f.read().split(") ")[-1].startswith("Z"):
                     return True
-        except FileNotFoundError:
+        except (FileNotFoundError, ProcessLookupError):
+            # Gone before the open, or between the open and the read (ESRCH).
             return True
         time.sleep(0.05)
     return False

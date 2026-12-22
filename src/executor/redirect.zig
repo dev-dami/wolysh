@@ -5,6 +5,7 @@ const expand_mod = @import("../expand.zig");
 const proc = @import("../proc.zig");
 const shellmod = @import("../shell.zig");
 const sys = @import("../sys.zig");
+const value_mod = @import("../value.zig");
 
 const Shell = shellmod.Shell;
 
@@ -30,10 +31,42 @@ pub const High = struct {
     actual: i32,
 };
 
+/// A `{name}>file` descriptor allocated in the shell (-1 when only the
+/// command has it, see `placeNamed`), and what `name` held before (null when
+/// it was unset). `previous` is the whole value, so an
+/// array named by `{v}` comes back as an array.
+pub const Named = struct {
+    fd: i32,
+    name: []const u8,
+    previous: ?value_mod.Value,
+
+    /// Bash performs the redirection in the forked child, so the shell keeps
+    /// neither the descriptor nor the variable once the child has started.
+    pub fn release(self: Named, sh: *Shell) void {
+        if (self.fd >= 0) _ = linux.close(self.fd);
+        if (self.previous) |previous| {
+            sh.assignVar(self.name, previous) catch {};
+        } else {
+            _ = sh.unsetVar(self.name);
+        }
+    }
+};
+
+pub fn releaseNamed(sh: *Shell, named: []const Named) void {
+    var index = named.len;
+    while (index > 0) {
+        index -= 1;
+        named[index].release(sh);
+    }
+}
+
 pub const Prepared = struct {
     fds: Fds,
     redirects: []const proc.Redirection,
     high: []const High = &.{},
+    /// `{name}` descriptors this command allocated in the shell, for the
+    /// caller to release when the command runs in a forked child.
+    named: []const Named = &.{},
 
     /// Puts the descriptors above 2 in place for a builtin, function or group
     /// that runs in the shell itself. Standard descriptors travel through
@@ -58,6 +91,20 @@ pub const Prepared = struct {
         }
         return .{ .entries = saved.items };
     }
+};
+
+/// What the child must reopen itself when the path named one of the shell's
+/// descriptors (`/dev/stdout`, `/dev/fd/N`): see `proc.Redirection.reopen`.
+const Reopen = struct {
+    /// Set by the caller: the command runs in a forked pipeline stage, whose
+    /// standard descriptors are pipes the parent never sees.
+    forked: bool = false,
+    fd: i32 = -1,
+    flags: u32 = 0,
+    path: []const u8 = "",
+    /// `{v}<&N`: the logical descriptor the child duplicates onto `v`'s, when
+    /// the parent's copy may not be what the child has at `N`.
+    dup: i32 = -1,
 };
 
 const SavedFd = struct { fd: i32, saved: i32, cloexec: bool };
@@ -85,8 +132,14 @@ pub const Saved = struct {
 /// the command's redirections set them.
 const Map = struct {
     entries: std.ArrayList(High) = .empty,
+    /// Descriptors this command closed that it never saw open. Nothing is
+    /// closed for them, but a later `/dev/fd/N` must still find them closed
+    /// rather than a shell temporary that happens to hold the number
+    /// (`v=64; cmd >f {v}>&- >/dev/fd/64`), as in Bash.
+    closed: std.ArrayList(i32) = .empty,
 
     fn set(self: *Map, arena: std.mem.Allocator, fd: i32, actual: i32) Error!void {
+        self.reopen(fd);
         for (self.entries.items) |*entry| {
             if (entry.fd == fd) {
                 entry.actual = actual;
@@ -94,6 +147,25 @@ const Map = struct {
             }
         }
         try self.entries.append(arena, .{ .fd = fd, .actual = actual });
+    }
+
+    fn closeFree(self: *Map, arena: std.mem.Allocator, fd: i32) Error!void {
+        if (!self.isClosed(fd)) try self.closed.append(arena, fd);
+    }
+
+    fn reopen(self: *Map, fd: i32) void {
+        for (self.closed.items, 0..) |item, index| {
+            if (item == fd) {
+                _ = self.closed.swapRemove(index);
+                return;
+            }
+        }
+    }
+
+    /// True when this command closed `fd`, whether or not it was open.
+    fn isClosed(self: *const Map, fd: i32) bool {
+        if (self.get(fd)) |actual| return actual < 0;
+        return std.mem.indexOfScalar(i32, self.closed.items, fd) != null;
     }
 
     fn get(self: *const Map, fd: i32) ?i32 {
@@ -107,6 +179,7 @@ const Map = struct {
     /// a descriptor the shell keeps open for scripts.
     fn resolve(self: *const Map, fd: i32) ?i32 {
         if (self.get(fd)) |actual| return if (actual >= 0) actual else null;
+        if (std.mem.indexOfScalar(i32, self.closed.items, fd) != null) return null;
         if (fd > 2 and isScriptFd(fd)) return fd;
         return null;
     }
@@ -128,48 +201,85 @@ fn isScriptFd(fd: i32) bool {
     return flags & linux.FD_CLOEXEC == 0;
 }
 
+/// `forked` is true for a pipeline stage or coprocess: the child wires its
+/// own pipes before the redirections, so a path naming one of its
+/// descriptors is opened there, not against the shell's.
 pub fn apply(
     sh: *Shell,
     arena: std.mem.Allocator,
     cmd: ast.Command,
     opened: *std.ArrayList(i32),
+    forked: bool,
 ) Error!Prepared {
     var map: Map = .{};
     try map.set(arena, 0, sh.default_in);
     try map.set(arena, 1, sh.default_out);
     try map.set(arena, 2, sh.default_err);
-    if (cmd.redirects.len == 0) return .{ .fds = current(&map), .redirects = &.{} };
+    if (cmd.redirects.len == 0) return .{ .fds = .{ .in = sh.default_in, .out = sh.default_out, .err = sh.default_err }, .redirects = &.{} };
 
     const floor = tempFloor(cmd.redirects);
     var actions: std.ArrayList(proc.Redirection) = .empty;
+    var named: std.ArrayList(Named) = .empty;
+    // A later redirection may fail (`{v}>file <missing`): nothing is returned
+    // for the caller to release, so give back what was allocated so far. Bash
+    // forks first, so the shell keeps neither the descriptor nor `v`.
+    errdefer releaseNamed(sh, named.items);
 
     for (cmd.redirects) |redirect| {
         if (redirect.fd_var.len != 0) {
-            try openNamed(sh, arena, redirect);
+            const previous: ?value_mod.Value = if (sh.getVar(redirect.fd_var)) |v| try shellmod.cloneValue(arena, v) else null;
+            // Room first: once `openNamed` has allocated the descriptor, an
+            // allocation failure would abandon it.
+            try named.ensureUnusedCapacity(arena, 1);
+            var reopen: Reopen = .{ .forked = forked };
+            switch (try namedSource(sh, arena, redirect, &map, &reopen)) {
+                // Under a command the close belongs to that command, as Bash
+                // does it: the shell keeps its copy (`exec {v}>&-` closes it).
+                .close => |fd| try closeLogical(arena, fd, &map, &actions),
+                .open => |source| {
+                    defer if (source.owned) {
+                        _ = linux.close(source.fd);
+                    };
+                    const slot = try placeNamed(sh, arena, redirect.fd_var, source.fd, floor, &map, opened, &actions);
+                    named.appendAssumeCapacity(.{ .fd = if (slot.in_shell) slot.fd else -1, .name = redirect.fd_var, .previous = previous });
+                    // `{v}</dev/stdin` in a forked stage names the stream the
+                    // stage wires, which only the child sees: it reopens it
+                    // over `v`'s descriptor.
+                    if (reopen.dup >= 0) try actions.append(arena, .{ .target = slot.fd, .source = reopen.dup });
+                    if (reopen.fd >= 0) try actions.append(arena, .{ .target = slot.fd, .source = slot.fd, .reopen = reopen.fd, .reopen_flags = reopen.flags, .reopen_path = reopen.path });
+                    // Then `v`'s descriptor is one the child wires, so a later
+                    // copy of it (`{v}<&0 3<&$v`) or `/dev/fd/$v` names the
+                    // child's stream, not the parent's, as in Bash. Only a
+                    // forked stage runs these actions; `enter` never sees it.
+                    if (forked and (reopen.dup >= 0 or reopen.fd >= 0) and map.get(slot.fd) == null) try map.set(arena, slot.fd, slot.fd);
+                    if (source.moved) |moved| try closeLogical(arena, moved, &map, &actions);
+                },
+            }
             continue;
         }
         const target_fd = redirect.targetFd();
         try checkTarget(sh, target_fd);
 
         if (redirect.kind.duplicates()) {
-            try duplicate(sh, arena, redirect, target_fd, floor, &map, opened, &actions);
+            try duplicate(sh, arena, redirect, target_fd, floor, &map, opened, &actions, forked);
             continue;
         }
 
-        const source = try openTarget(sh, arena, redirect, floor);
+        var reopen: Reopen = .{ .forked = forked };
+        const source = try openTarget(sh, arena, redirect, floor, &map, &reopen);
         try opened.append(arena, source);
-        try bind(arena, &map, &actions, target_fd, source);
+        try bind(arena, &map, &actions, target_fd, source, reopen);
     }
 
-    return .{ .fds = current(&map), .redirects = try actions.toOwnedSlice(arena), .high = try map.high(arena) };
+    return .{ .fds = try current(sh, &map, floor, opened, arena), .redirects = try actions.toOwnedSlice(arena), .high = try map.high(arena), .named = try named.toOwnedSlice(arena) };
 }
 
 /// Dups `source` onto `target_fd` in the child, then releases the temporary
 /// descriptor immediately: later duplications name a descriptor by its
 /// logical number, which the child has already put in place by then.
-fn bind(arena: std.mem.Allocator, map: *Map, actions: *std.ArrayList(proc.Redirection), target_fd: i32, source: i32) Error!void {
+fn bind(arena: std.mem.Allocator, map: *Map, actions: *std.ArrayList(proc.Redirection), target_fd: i32, source: i32, reopen: Reopen) Error!void {
     try map.set(arena, target_fd, source);
-    try actions.append(arena, .{ .target = target_fd, .source = source });
+    try actions.append(arena, .{ .target = target_fd, .source = source, .reopen = reopen.fd, .reopen_flags = reopen.flags, .reopen_path = reopen.path });
     try actions.append(arena, .{ .target = source, .source = source, .close_source = true });
 }
 
@@ -184,20 +294,22 @@ fn duplicate(
     map: *Map,
     opened: *std.ArrayList(i32),
     actions: *std.ArrayList(proc.Redirection),
+    forked: bool,
 ) Error!void {
     const text = try expand_mod.expandLiteral(sh, arena, redirect.target);
     const spec = parseDupTarget(text) orelse {
         if (redirect.kind != .out_dup or target_fd != 1) return reportAmbiguous(sh, text);
-        const source = try openPath(sh, arena, .out, text, floor);
+        var reopen: Reopen = .{ .forked = forked };
+        const source = try openPath(sh, arena, .out, text, floor, map, &reopen);
         try opened.append(arena, source);
-        try bind(arena, map, actions, 1, source);
+        try bind(arena, map, actions, 1, source, reopen);
         try map.set(arena, 2, source);
         try actions.append(arena, .{ .target = 2, .source = 1 });
         return;
     };
 
     switch (spec) {
-        .close => try closeLogical(sh, arena, target_fd, floor, map, opened, actions),
+        .close => try closeLogical(arena, target_fd, map, actions),
         .fd, .move => |source_fd| {
             // A descriptor the shell never opened cannot be duplicated: `2>&9`
             // is an error rather than a silent no-op.
@@ -210,42 +322,46 @@ fn duplicate(
             // The child applies this after its own descriptors are wired
             // (pipeline pipes, earlier in this list), so it names the logical
             // descriptor rather than the concrete one the parent resolved.
-            try actions.append(arena, .{ .target = target_fd, .source = source_fd });
+            // A script descriptor this command never touched is the same in
+            // both, and a later `{v}>&N-` may close the shell's copy before
+            // the child starts, so the child takes the snapshot instead.
+            const child_source = if (source_fd > 2 and map.get(source_fd) == null) snapshot else source_fd;
+            try actions.append(arena, .{ .target = target_fd, .source = child_source });
             if (spec == .move and source_fd != target_fd) {
-                try closeLogical(sh, arena, source_fd, floor, map, opened, actions);
+                try closeLogical(arena, source_fd, map, actions);
             }
         },
     }
 }
 
-fn closeLogical(
-    sh: *Shell,
-    arena: std.mem.Allocator,
-    fd: i32,
-    floor: i32,
-    map: *Map,
-    opened: *std.ArrayList(i32),
-    actions: *std.ArrayList(proc.Redirection),
-) Error!void {
-    if (fd > 2) {
-        // Closing N in the child is `dup2(N, N)` followed by closing N.
-        try map.set(arena, fd, -1);
-        try actions.append(arena, .{ .target = fd, .source = fd, .close_source = true });
-        return;
-    }
-    // The child cannot close 0/1/2 through `proc.Redirection`, so they get an
-    // `O_PATH` descriptor instead: reading or writing it fails with EBADF,
-    // just as a closed descriptor would.
-    const rc = linux.openat(linux.AT.FDCWD, "/", .{ .PATH = true, .CLOEXEC = true }, 0);
-    const err = linux.errno(rc);
-    if (err != .SUCCESS) return reportFd(sh, fd, errnoText(err));
-    const source = try moveAbove(sh, @intCast(rc), floor);
-    try opened.append(arena, source);
-    try bind(arena, map, actions, fd, source);
+/// Closes logical `fd` for this command: the child closes it, standard
+/// descriptors included, and an in-process command finds it closed (`enter`).
+/// Closing what the command does not see open does nothing, as in Bash. No
+/// action is queued then, so a temporary that took the free number (`v=64;
+/// cmd {v}>&- >f`) is not closed before the child duplicates it; the map
+/// only notes that the number is closed for this command.
+fn closeLogical(arena: std.mem.Allocator, fd: i32, map: *Map, actions: *std.ArrayList(proc.Redirection)) Error!void {
+    if (map.resolve(fd) == null) return map.closeFree(arena, fd);
+    try map.set(arena, fd, -1);
+    try actions.append(arena, .{ .target = fd, .source = -1 });
 }
 
-fn current(map: *const Map) Fds {
-    return .{ .in = map.get(0).?, .out = map.get(1).?, .err = map.get(2).? };
+/// The descriptors an in-process command uses for 0-2. One this command
+/// closed is an `O_PATH` descriptor there: reading or writing it fails with
+/// EBADF, just as a closed descriptor would. The child closes the real one.
+fn current(sh: *Shell, map: *const Map, floor: i32, opened: *std.ArrayList(i32), arena: std.mem.Allocator) Error!Fds {
+    var fds: [3]i32 = undefined;
+    for (&fds, 0..) |*slot, index| {
+        const fd: i32 = @intCast(index);
+        slot.* = map.get(fd).?;
+        if (slot.* >= 0) continue;
+        const rc = linux.openat(linux.AT.FDCWD, "/", .{ .PATH = true, .CLOEXEC = true }, 0);
+        const err = linux.errno(rc);
+        if (err != .SUCCESS) return reportFd(sh, fd, errnoText(err));
+        slot.* = try moveAbove(sh, @intCast(rc), floor);
+        try opened.append(arena, slot.*);
+    }
+    return .{ .in = fds[0], .out = fds[1], .err = fds[2] };
 }
 
 /// Temporaries go above every descriptor the command names explicitly.
@@ -333,7 +449,7 @@ pub fn errnoText(err: linux.E) []const u8 {
 
 /// Opens the file, here-document or here-string a redirection names, as a
 /// close-on-exec descriptor at or above `floor`.
-fn openTarget(sh: *Shell, arena: std.mem.Allocator, redirect: ast.Redirect, floor: i32) Error!i32 {
+fn openTarget(sh: *Shell, arena: std.mem.Allocator, redirect: ast.Redirect, floor: i32, map: ?*const Map, reopen: ?*Reopen) Error!i32 {
     switch (redirect.kind) {
         .here_doc, .here_string => {
             const body = if (redirect.kind == .here_doc)
@@ -348,13 +464,61 @@ fn openTarget(sh: *Shell, arena: std.mem.Allocator, redirect: ast.Redirect, floo
         },
         else => {
             const path = try expand_mod.expandLiteral(sh, arena, redirect.target);
-            return openPath(sh, arena, redirect.kind, path, floor);
+            return openPath(sh, arena, redirect.kind, path, floor, map, reopen);
         },
     }
 }
 
-fn openPath(sh: *Shell, arena: std.mem.Allocator, kind: ast.RedirectKind, path: []const u8, floor: i32) Error!i32 {
-    const z = try arena.dupeZ(u8, path);
+/// `/dev/stdin`, `/dev/stdout`, `/dev/stderr` and `/dev/fd/N` name the shell's
+/// own descriptors as a redirection sees them, as in Bash. A function or group
+/// redirection only repoints the shell's logical 0-2 (`default_in` and
+/// friends), so the literal path would reach the process's real descriptor
+/// instead. Reopen through `/proc/self/fd` on the descriptor the logical one
+/// stands for, which keeps open-by-path semantics (pipes, truncation).
+fn specialFdPath(sh: *Shell, arena: std.mem.Allocator, map: ?*const Map, path: []const u8) Error!?SpecialFd {
+    const logical: i32 = if (std.mem.eql(u8, path, "/dev/stdin"))
+        0
+    else if (std.mem.eql(u8, path, "/dev/stdout"))
+        1
+    else if (std.mem.eql(u8, path, "/dev/stderr"))
+        2
+    else if (std.mem.startsWith(u8, path, "/dev/fd/"))
+        parseFd(path["/dev/fd/".len..]) orelse return null
+    else
+        return null;
+    // A descriptor this command closed (`3>&- >/dev/fd/3`) is not the parent's
+    // descriptor of that number any more; as in Bash the open fails.
+    if (map) |m| {
+        if (m.isClosed(logical)) {
+            reportPath(sh, path, "No such file or directory");
+            return error.ExecutionFailed;
+        }
+    }
+    const actual = if (map) |m| (m.resolve(logical) orelse switch (logical) {
+        0, 1, 2 => shellFd(sh, logical),
+        else => return null,
+    }) else switch (logical) {
+        0, 1, 2 => shellFd(sh, logical),
+        else => return null,
+    };
+    return .{
+        .path = try std.fmt.allocPrintSentinel(arena, "/proc/self/fd/{d}", .{actual}, 0),
+        .logical = logical,
+        // A script descriptor the command has not redirected is the shell's
+        // own in the child too. Later `{v}` redirections, which the parent
+        // performs, may close or reuse its number before the child starts,
+        // so only what the child wires itself is reopened there.
+        .child_wired = logical <= 2 or (if (map) |m| m.get(logical) != null else false),
+    };
+}
+
+const SpecialFd = struct { path: [:0]const u8, logical: i32, child_wired: bool };
+
+fn openPath(sh: *Shell, arena: std.mem.Allocator, kind: ast.RedirectKind, path: []const u8, floor: i32, map: ?*const Map, reopen: ?*Reopen) Error!i32 {
+    const special = try specialFdPath(sh, arena, map, path);
+    const z = if (special) |s| s.path else try arena.dupeZ(u8, path);
+    // Only what the child wires itself is reopened there (see `SpecialFd`).
+    const child = if (special) |s| (if (s.child_wired) s else null) else null;
     const base: linux.O = .{ .CLOEXEC = true };
     var flags = base;
     switch (kind) {
@@ -369,7 +533,7 @@ fn openPath(sh: *Shell, arena: std.mem.Allocator, kind: ast.RedirectKind, path: 
             flags.APPEND = true;
         },
         .out, .err_out, .out_dup => {
-            if (sh.options.noclobber) return openNoClobber(sh, z, floor);
+            if (sh.options.noclobber) return finishSpecial(openNoClobber(sh, z, path, floor), child, reopen, flags, .out, path);
             flags.ACCMODE = .WRONLY;
             flags.CREAT = true;
             flags.TRUNC = true;
@@ -380,18 +544,48 @@ fn openPath(sh: *Shell, arena: std.mem.Allocator, kind: ast.RedirectKind, path: 
             flags.TRUNC = true;
         },
     }
-    const rc = linux.openat(linux.AT.FDCWD, z.ptr, flags, 0o644);
+    // In a pipeline stage `/dev/stdout` may be the stage's pipe rather than
+    // the shell's file, so truncating here would empty the wrong one (`echo
+    // a >/dev/fd/1 | cat` inside `{ ...; } >o`). The parent's open only holds
+    // the place; the child truncates what the path names for it.
+    var parent_flags = flags;
+    if (child != null and reopen != null and reopen.?.forked) parent_flags.TRUNC = false;
+    const rc = linux.openat(linux.AT.FDCWD, z.ptr, parent_flags, 0o644);
     const err = linux.errno(rc);
     if (err != .SUCCESS) {
         reportPath(sh, path, errnoText(err));
         return error.ExecutionFailed;
     }
-    return moveAbove(sh, @intCast(rc), floor);
+    return finishSpecial(moveAbove(sh, @intCast(rc), floor), child, reopen, flags, kind, path);
+}
+
+/// Tells the caller to have the child reopen the descriptor a special path
+/// named, against the child's own descriptors. The child never creates: the
+/// path names an open descriptor. It truncates only in a forked stage, where
+/// the parent did not; elsewhere the parent's open already did.
+fn finishSpecial(result: Error!i32, special: ?SpecialFd, reopen: ?*Reopen, flags: linux.O, kind: ast.RedirectKind, path: []const u8) Error!i32 {
+    const fd = try result;
+    const note = reopen orelse return fd;
+    const info = special orelse return fd;
+    var child = flags;
+    child.CREAT = false;
+    child.TRUNC = flags.TRUNC and note.forked;
+    child.EXCL = false;
+    child.CLOEXEC = false;
+    switch (kind) {
+        .in, .in_dup => child.ACCMODE = .RDONLY,
+        .read_write => child.ACCMODE = .RDWR,
+        else => child.ACCMODE = .WRONLY,
+    }
+    note.fd = info.logical;
+    note.flags = @bitCast(child);
+    note.path = path;
+    return fd;
 }
 
 /// `set -C`: `>` creates a new file but refuses to truncate an existing
 /// regular one. Devices such as /dev/null stay writable.
-fn openNoClobber(sh: *Shell, z: [:0]const u8, floor: i32) Error!i32 {
+fn openNoClobber(sh: *Shell, z: [:0]const u8, path: []const u8, floor: i32) Error!i32 {
     const create: linux.O = .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true, .CLOEXEC = true };
     const rc = linux.openat(linux.AT.FDCWD, z.ptr, create, 0o644);
     var err = linux.errno(rc);
@@ -401,14 +595,14 @@ fn openNoClobber(sh: *Shell, z: [:0]const u8, floor: i32) Error!i32 {
         if (linux.errno(linux.statx(linux.AT.FDCWD, z.ptr, 0, .{ .TYPE = true, .MODE = true }, &st)) == .SUCCESS and
             st.mode & linux.S.IFMT == linux.S.IFREG)
         {
-            reportPath(sh, z, "cannot overwrite existing file");
+            reportPath(sh, path, "cannot overwrite existing file");
             return error.ExecutionFailed;
         }
         const existing = linux.openat(linux.AT.FDCWD, z.ptr, .{ .ACCMODE = .WRONLY, .CLOEXEC = true }, 0);
         err = linux.errno(existing);
         if (err == .SUCCESS) return moveAbove(sh, @intCast(existing), floor);
     }
-    reportPath(sh, z, errnoText(err));
+    reportPath(sh, path, errnoText(err));
     return error.ExecutionFailed;
 }
 
@@ -444,12 +638,28 @@ pub fn applyPersistent(sh: *Shell, arena: std.mem.Allocator, redirects: []const 
 }
 
 fn persistOne(sh: *Shell, arena: std.mem.Allocator, redirect: ast.Redirect) Error!void {
-    if (redirect.fd_var.len != 0) return openNamed(sh, arena, redirect);
+    if (redirect.fd_var.len != 0) {
+        switch (try namedSource(sh, arena, redirect, null, null)) {
+            .close => |fd| _ = linux.close(fd),
+            .open => |source| {
+                defer if (source.owned) {
+                    _ = linux.close(source.fd);
+                };
+                const rc = linux.fcntl(source.fd, linux.F.DUPFD, named_floor);
+                const err = linux.errno(rc);
+                if (err != .SUCCESS) return reportFd(sh, named_floor, errnoText(err));
+                try assignNamed(sh, redirect.fd_var, @intCast(rc), true);
+                // `exec {v}>&4-` leaves the shell without 4, as Bash does.
+                if (source.moved) |moved| _ = linux.close(shellFd(sh, moved));
+            },
+        }
+        return;
+    }
     const target_fd = redirect.targetFd();
     try checkTarget(sh, target_fd);
 
     if (!redirect.kind.duplicates()) {
-        const source = try openTarget(sh, arena, redirect, temp_floor);
+        const source = try openTarget(sh, arena, redirect, temp_floor, null, null);
         defer _ = linux.close(source);
         return install(sh, source, target_fd);
     }
@@ -457,7 +667,7 @@ fn persistOne(sh: *Shell, arena: std.mem.Allocator, redirect: ast.Redirect) Erro
     const text = try expand_mod.expandLiteral(sh, arena, redirect.target);
     const spec = parseDupTarget(text) orelse {
         if (redirect.kind != .out_dup or target_fd != 1) return reportAmbiguous(sh, text);
-        const source = try openPath(sh, arena, .out, text, temp_floor);
+        const source = try openPath(sh, arena, .out, text, temp_floor, null, null);
         defer _ = linux.close(source);
         try install(sh, source, 1);
         return install(sh, source, 2);
@@ -485,43 +695,92 @@ fn install(sh: *Shell, source: i32, target_fd: i32) Error!void {
     if (target_fd <= 2 and real != target_fd) _ = linux.fcntl(real, linux.F.SETFD, linux.FD_CLOEXEC);
 }
 
-/// `{name}>file`: a fresh descriptor at 10 or above, recorded in `name` and
-/// left open after the command. `{name}>&-` closes the one `name` holds.
-fn openNamed(sh: *Shell, arena: std.mem.Allocator, redirect: ast.Redirect) Error!void {
-    var source: i32 = -1;
-    var owned = false;
-    if (redirect.kind.duplicates()) {
-        const text = try expand_mod.expandLiteral(sh, arena, redirect.target);
-        const spec = parseDupTarget(text) orelse return reportAmbiguous(sh, text);
-        switch (spec) {
-            .close => {
-                const fd = namedFd(sh, arena, redirect.fd_var) orelse return reportAmbiguous(sh, redirect.fd_var);
-                _ = linux.close(fd);
-                return;
-            },
-            .fd, .move => |source_fd| {
-                source = shellFd(sh, source_fd);
-                const usable = if (source_fd > 2) isScriptFd(source) else linux.errno(linux.fcntl(source, linux.F.GETFD, 0)) == .SUCCESS;
-                if (!usable) return reportFd(sh, source_fd, "Bad file descriptor");
-            },
-        }
-    } else {
-        source = try openTarget(sh, arena, redirect, temp_floor);
-        owned = true;
-    }
-    defer if (owned) {
-        _ = linux.close(source);
-    };
+const NamedSource = union(enum) {
+    /// `{name}>&-`: the descriptor `name` holds.
+    close: i32,
+    /// What `{name}` gets a copy of; `owned` when it was opened for this,
+    /// `moved` the descriptor a `{name}>&N-` closes afterwards.
+    open: struct { fd: i32, owned: bool, moved: ?i32 = null },
+};
 
-    const rc = linux.fcntl(source, linux.F.DUPFD, named_floor);
-    const err = linux.errno(rc);
-    if (err != .SUCCESS) return reportFd(sh, named_floor, errnoText(err));
-    const fd: i32 = @intCast(rc);
+/// What a `{name}` redirection points `name` at. `map` is the command's
+/// descriptor state for one that is not `exec`.
+fn namedSource(sh: *Shell, arena: std.mem.Allocator, redirect: ast.Redirect, map: ?*const Map, reopen: ?*Reopen) Error!NamedSource {
+    if (!redirect.kind.duplicates()) {
+        return .{ .open = .{ .fd = try openTarget(sh, arena, redirect, temp_floor, map, reopen), .owned = true } };
+    }
+    const text = try expand_mod.expandLiteral(sh, arena, redirect.target);
+    const spec = parseDupTarget(text) orelse return reportAmbiguous(sh, text);
+    const source_fd = switch (spec) {
+        .close => return .{ .close = namedFd(sh, arena, redirect.fd_var) orelse return reportAmbiguous(sh, redirect.fd_var) },
+        .fd, .move => |fd| fd,
+    };
+    const moved: ?i32 = if (spec == .move) source_fd else null;
+    if (map) |m| {
+        // As `duplicate` does: the child's 0-2 are wired by the stage
+        // (pipes), so it duplicates its own, not the parent's.
+        if (reopen) |note| {
+            if (source_fd <= 2 or m.get(source_fd) != null) note.dup = source_fd;
+        }
+        // What an earlier redirection of this command made of it.
+        const actual = m.resolve(source_fd) orelse return reportFd(sh, source_fd, "Bad file descriptor");
+        return .{ .open = .{ .fd = actual, .owned = false, .moved = moved } };
+    }
+    const actual = shellFd(sh, source_fd);
+    const usable = if (source_fd > 2) isScriptFd(actual) else linux.errno(linux.fcntl(actual, linux.F.GETFD, 0)) == .SUCCESS;
+    if (!usable) return reportFd(sh, source_fd, "Bad file descriptor");
+    return .{ .open = .{ .fd = actual, .owned = false, .moved = moved } };
+}
+
+const NamedSlot = struct { fd: i32, in_shell: bool };
+
+/// Gives a command's `{name}` the lowest descriptor at 10 or above that is
+/// free as the command sees it, as Bash allocates after the command's earlier
+/// redirections: one the command closed counts as free (`{v}>&- {w}>g`).
+/// A number the shell has no use for is taken in the shell, where the child
+/// inherits it and Bash leaves it open after a builtin or group. One the
+/// shell still holds is the command's alone: a temporary the child, or
+/// `enter`, puts in place, and the shell's own is back once the command ends.
+fn placeNamed(
+    sh: *Shell,
+    arena: std.mem.Allocator,
+    name: []const u8,
+    source: i32,
+    floor: i32,
+    map: *Map,
+    opened: *std.ArrayList(i32),
+    actions: *std.ArrayList(proc.Redirection),
+) Error!NamedSlot {
+    var fd: i32 = named_floor;
+    while (true) : (fd += 1) {
+        if (map.get(fd)) |actual| {
+            if (actual < 0) break;
+            continue;
+        }
+        if (linux.errno(linux.fcntl(fd, linux.F.GETFD, 0)) != .SUCCESS) break;
+    }
+    if (map.get(fd) == null) {
+        const rc = linux.fcntl(source, linux.F.DUPFD, @intCast(fd));
+        const err = linux.errno(rc);
+        if (err != .SUCCESS) return reportFd(sh, named_floor, errnoText(err));
+        try assignNamed(sh, name, @intCast(rc), true);
+        return .{ .fd = @intCast(rc), .in_shell = true };
+    }
+    const temp = sys.duplicateAbove(source, @intCast(floor)) orelse return reportFd(sh, named_floor, "Too many open files");
+    try opened.append(arena, temp);
+    try bind(arena, map, actions, fd, temp, .{});
+    try assignNamed(sh, name, fd, false);
+    return .{ .fd = fd, .in_shell = false };
+}
+
+/// Records `fd` in `name`. On failure a descriptor `owned` by the shell is
+/// closed again.
+fn assignNamed(sh: *Shell, name: []const u8, fd: i32, owned: bool) Error!void {
     var buf: [16]u8 = undefined;
     const digits = std.fmt.bufPrint(&buf, "{d}", .{fd}) catch unreachable;
-    sh.assignVar(redirect.fd_var, .{ .string = digits }) catch {
-        _ = linux.close(fd);
-        reportPath(sh, redirect.fd_var, "readonly variable");
+    sh.assignVar(name, .{ .string = digits }) catch {
+        if (owned) _ = linux.close(fd);
+        reportPath(sh, name, "readonly variable");
         return error.ExecutionFailed;
     };
 }

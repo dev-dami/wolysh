@@ -24,11 +24,14 @@ const term = @import("term.zig");
 const proc = @import("../proc.zig");
 const highlight = @import("highlight.zig");
 const complete = @import("complete.zig");
+const confidence = @import("confidence.zig");
 const wcwidth = @import("wcwidth.zig");
 const histexpand = @import("histexpand.zig");
 const vi = @import("vi.zig");
 const bindings = @import("bindings.zig");
+const abbr = @import("abbr.zig");
 const pager = @import("pager.zig");
+const globhint = @import("globhint.zig");
 
 const Shell = shellmod.Shell;
 pub const IsComplete = *const fn ([]const u8) bool;
@@ -57,7 +60,11 @@ pub const Key = union(enum) {
     paste_start,
     /// Shift-Tab (`CSI Z`).
     back_tab,
+    /// Ctrl-Shift-Z, as a terminal with extended keys reports it.
+    redo,
     resize,
+    /// A job may have ended while the editor waited (`set -b`).
+    child,
     unknown,
 };
 
@@ -231,6 +238,124 @@ fn writeRows(out: *std.Io.Writer, frame: []const u8, width: usize, first: usize,
     }
 }
 
+/// The last place at or before `limit` where `frame` can be cut cleanly (not
+/// inside an escape sequence or a character cluster), and the cell the
+/// layout reaches there.
+fn cutPoint(frame: []const u8, limit: usize, width: usize) struct { at: usize, pos: Pos } {
+    var pos: Pos = .{};
+    var i: usize = 0;
+    while (i < frame.len) {
+        var next: usize = undefined;
+        var at = pos;
+        switch (frame[i]) {
+            0x1b => next = escapeEnd(frame, i),
+            '\r' => {
+                next = i + 1;
+                at.col = 0;
+            },
+            '\n' => {
+                next = i + 1;
+                at = .{ .row = pos.row + 1 };
+            },
+            else => {
+                const step = layoutStep(pos, frame, i, width, .prompt);
+                next = step.next;
+                at = step.pos;
+            },
+        }
+        if (next > limit) break;
+        pos = at;
+        i = next;
+    }
+    return .{ .at = i, .pos = pos };
+}
+
+/// The SGR sequences still in force after `frame[0..upto]`, collected into
+/// `buf`: everything since the last reset. Null when they do not fit, which
+/// makes the caller redraw the whole frame instead.
+fn activeSgr(frame: []const u8, upto: usize, buf: []u8) ?[]const u8 {
+    var len: usize = 0;
+    var i: usize = 0;
+    while (i < upto) {
+        if (frame[i] != 0x1b) {
+            i += 1;
+            continue;
+        }
+        const end = escapeEnd(frame, i);
+        const seq = frame[i..@min(end, upto)];
+        i = end;
+        if (seq.len < 3 or seq[1] != '[' or seq[seq.len - 1] != 'm') continue;
+        const params = seq[2 .. seq.len - 1];
+        const first = params[0 .. std.mem.indexOfScalar(u8, params, ';') orelse params.len];
+        // `ESC[m` and `ESC[0m` clear every attribute; `ESC[0;31m` clears them
+        // and sets more, so it is kept as it is.
+        const resets = first.len == 0 or std.mem.eql(u8, first, "0") or std.mem.eql(u8, first, "00");
+        if (resets) len = 0;
+        if (resets and (params.len == 0 or std.mem.eql(u8, params, "0") or std.mem.eql(u8, params, "00"))) continue;
+        if (len + seq.len > buf.len) return null;
+        @memcpy(buf[len..][0..seq.len], seq);
+        len += seq.len;
+    }
+    return buf[0..len];
+}
+
+/// Moves the terminal cursor from one cell of a frame to another with
+/// relative sequences; both cells are on rows the frame already drew.
+fn moveCursor(out: *std.Io.Writer, from: Pos, to: Pos) void {
+    if (to.row < from.row) out.print("\x1b[{d}A", .{from.row - to.row}) catch {};
+    if (to.row > from.row) out.print("\x1b[{d}B", .{to.row - from.row}) catch {};
+    if (to.col > from.col) out.print("\x1b[{d}C", .{to.col - from.col}) catch {};
+    if (to.col < from.col) out.print("\x1b[{d}D", .{from.col - to.col}) catch {};
+}
+
+/// Writes to `out` what turns the drawn frame `old` (cursor left at
+/// `old_cursor`) into `new` (cursor wanted at `new_cursor`) on a terminal
+/// `width` columns wide, touching only the cells that changed: it starts at
+/// the first differing cell (backed up to the start of an escape sequence or
+/// character) and erases to the end of the row only when `new` ends before
+/// `old`. Returns false, writing nothing, when it is not sure: a changed
+/// part that spans rows or reaches the right margin, where wrapping and wide
+/// characters make the cell arithmetic unsafe. The caller then redraws the
+/// whole frame. Both frames are the command rows only (no menu).
+fn diffFrames(out: *std.Io.Writer, old: []const u8, new: []const u8, old_cursor: Pos, new_cursor: Pos, width: usize) bool {
+    if (width < 2) return false;
+    var b: usize = 0;
+    const limit = @min(old.len, new.len);
+    while (b < limit and old[b] == new[b]) b += 1;
+    var start: Pos = .{};
+    while (true) {
+        const o = cutPoint(old, b, width);
+        const n = cutPoint(new, b, width);
+        start = o.pos;
+        const cut = @min(o.at, n.at);
+        if (cut == b) break;
+        b = cut;
+    }
+    const old_tail = old[b..];
+    const new_tail = new[b..];
+    if (std.mem.indexOfAny(u8, old_tail, "\r\n") != null) return false;
+    if (std.mem.indexOfAny(u8, new_tail, "\r\n") != null) return false;
+    const old_end = layout(start, old_tail, width, .prompt);
+    const new_end = layout(start, new_tail, width, .prompt);
+    if (old_tail.len + new_tail.len > 0) {
+        if (old_end.row != start.row or new_end.row != start.row) return false;
+        if (old_end.col >= width or new_end.col >= width) return false;
+        // The terminal holds the colours and attributes the common prefix set
+        // (the old tail's own resets are not written), so say them again
+        // before drawing the new tail.
+        var sgr_buf: [128]u8 = undefined;
+        const sgr = activeSgr(new, b, &sgr_buf) orelse return false;
+        moveCursor(out, old_cursor, start);
+        out.writeAll(sgr) catch return false;
+        out.writeAll(new_tail) catch return false;
+        if (old_end.col > new_end.col) out.writeAll("\x1b[K") catch return false;
+        moveCursor(out, new_end, new_cursor);
+    } else {
+        moveCursor(out, old_cursor, new_cursor);
+    }
+    return true;
+}
+
 /// The row the cursor is on, counted from the top of `drawn` (the bytes of
 /// a frame drawn `old_width` columns wide, with the cursor left at
 /// `cursor`), after a terminal that reflows on resize re-wraps it at
@@ -364,6 +489,13 @@ pub const Editor = struct {
     drawn_width: usize = 0,
     drawn_window: bool = false,
     drawn_cursor: Pos = .{},
+    drawn_height: usize = 0,
+    /// The command rows last drawn, kept so the next frame can be written as
+    /// a difference (`diffFrames`). Only valid while `prev_valid` holds: it is
+    /// cleared by any frame that was windowed, had a menu, or was the final
+    /// one of a line.
+    prev_frame: std.ArrayList(u8) = .empty,
+    prev_valid: bool = false,
     /// The frame ends on a row of its own below its last line (that line
     /// filled its last row), so output after the frame starts right there.
     end_fresh: bool = false,
@@ -401,6 +533,13 @@ pub const Editor = struct {
     last_arg_start: usize = 0,
     last_arg_end: usize = 0,
     undo_stack: std.ArrayList(Snapshot) = .empty,
+    /// States an undo stepped back from, for redo. Any other edit clears it.
+    redo_stack: std.ArrayList(Snapshot) = .empty,
+    /// The line Ctrl-C last abandoned (never in history). It survives the
+    /// next prompts until a command runs; Up on an empty line offers it
+    /// first, once.
+    cancelled: std.ArrayList(u8) = .empty,
+    recall_used: bool = false,
     /// The buffer as it was before the current key, for undo.
     before: std.ArrayList(u8) = .empty,
     ctrl_x: bool = false,
@@ -417,11 +556,42 @@ pub const Editor = struct {
     /// Esc put the typed word back from a menu: the edit that makes is not
     /// one that should list the candidates again.
     live_skip: bool = false,
+    /// The live list showed for the word at `live_start` on the last refresh,
+    /// so `confidence.classify` keeps it through a wobble in the count.
+    live_shown: bool = false,
+    live_start: usize = 0,
     /// The last completion hint and the line it was worked out for, so a
     /// redraw of the same line reads no directory again.
     hint_line: std.ArrayList(u8) = .empty,
     hint_text: std.ArrayList(u8) = .empty,
     hint_known: bool = false,
+    /// The one prediction an edit gets: the history suggestion and the
+    /// confidence tier, worked out once for `pred_line` and read by both the
+    /// inline hint and the live list.
+    pred_line: std.ArrayList(u8) = .empty,
+    pred_known: bool = false,
+    pred_hist: ?usize = null,
+    /// The tier was low, so completion may not extend the line inline.
+    pred_low: bool = false,
+    /// Test hooks: how many times history ranking and candidate building ran.
+    hist_ranks: usize = 0,
+    candidate_builds: usize = 0,
+    /// The glob preview for the word it was worked out for, so a redraw of
+    /// the same word lists no directory again.
+    glob_word: std.ArrayList(u8) = .empty,
+    glob_text: std.ArrayList(u8) = .empty,
+    glob_known: bool = false,
+    /// The history entry whose suggestion this line was shown, and whether the
+    /// line took it: what `noteAccepted` and `noteRejected` are told.
+    hint_hist: ?usize = null,
+    hint_taken: bool = false,
+    /// Whether the suggestion last shown came from history, not completion:
+    /// only then is accepting it credit for `hint_hist`.
+    hint_is_hist: bool = false,
+    /// `History.generation` when `pred_hist`, `hint_hist` and `hist_index`
+    /// were taken; any other value means those indexes name entries that may
+    /// be gone (see `syncHistory`).
+    hist_gen: u64 = 0,
 
     const Snapshot = struct { text: []u8, cursor: usize };
 
@@ -442,12 +612,18 @@ pub const Editor = struct {
         self.body.deinit();
         self.frame.deinit();
         self.visible_scratch.deinit(gpa);
+        self.prev_frame.deinit(gpa);
         for (self.kill_ring.items) |entry| gpa.free(entry);
         self.kill_ring.deinit(gpa);
         self.clearUndo();
         self.undo_stack.deinit(gpa);
+        self.redo_stack.deinit(gpa);
+        self.cancelled.deinit(gpa);
+        self.glob_word.deinit(gpa);
+        self.glob_text.deinit(gpa);
         self.before.deinit(gpa);
         self.hint_line.deinit(gpa);
+        self.pred_line.deinit(gpa);
         self.hint_text.deinit(gpa);
         self.vi.deinit(gpa);
         self.closeMenu();
@@ -455,6 +631,7 @@ pub const Editor = struct {
 
     fn resetLine(self: *Editor) void {
         self.closeMenu();
+        self.live_shown = false;
         self.buf.clearRetainingCapacity();
         self.cursor = 0;
         self.hist_index = null;
@@ -473,6 +650,11 @@ pub const Editor = struct {
         self.clearUndo();
         self.vi.reset();
         self.hint_known = false;
+        self.pred_known = false;
+        self.glob_known = false;
+        self.recall_used = false;
+        self.hint_hist = null;
+        self.hint_taken = false;
     }
 
     /// Reads one line, with editing when stdin is a terminal. Returns null at
@@ -529,6 +711,8 @@ pub const Editor = struct {
         defer self.write(term.paste_off);
         term.watchResize(true);
         defer term.watchResize(false);
+        term.watchChildren(self.sh.notifiesAtOnce());
+        defer term.watchChildren(false);
 
         self.updateWidth();
         self.render();
@@ -560,10 +744,15 @@ pub const Editor = struct {
                             self.hist_index = null;
                             self.command_cursor_row = self.command_end_row + below;
                             self.command_frame_active = true;
+                            self.hint_hist = null;
+                            self.hint_taken = false;
                             self.render();
                             continue;
                         }
                     }
+                    // Running a command lets the abandoned line go.
+                    if (self.buf.items.len > 0) self.cancelled.clearRetainingCapacity();
+                    self.noteSuggestionRun();
                     return self.buf.items;
                 },
                 .cancel => return self.buf.items,
@@ -667,6 +856,10 @@ pub const Editor = struct {
             self.updateWidth();
             return .handled;
         }
+        if (key == .child) {
+            self.reportJobs();
+            return .handled;
+        }
         // A session request ended the key wait: leave the line exactly as it
         // is (vi's normal mode would otherwise treat the end as a key).
         if (key == .eof and self.woken) {
@@ -748,6 +941,8 @@ pub const Editor = struct {
                 'd', 'D' => self.killWordForward(),
                 0x7f, 0x08 => self.killWordBackward(),
                 'y', 'Y' => self.yankPop(),
+                '/' => self.redo(),
+                'r', 'R' => self.recallCancelled(),
                 '.', '_' => self.yankLastArg(),
                 'u', 'U' => self.changeWordCase(.upper),
                 'l', 'L' => self.changeWordCase(.lower),
@@ -770,7 +965,8 @@ pub const Editor = struct {
             .up => self.moveVertical(-1),
             .down => self.moveVertical(1),
             .paste_start => self.readPaste(),
-            .page_up, .page_down, .back_tab, .resize, .unknown => {},
+            .redo => self.redo(),
+            .page_up, .page_down, .back_tab, .resize, .child, .unknown => {},
         }
         return .handled;
     }
@@ -789,7 +985,7 @@ pub const Editor = struct {
 
     fn runFunction(self: *Editor, function: bindings.Function, key: Key) Outcome {
         switch (function) {
-            .accept_line => return .accept,
+            .accept_line => return self.acceptLine(),
             .abort => {},
             .backward_char => self.moveLeft(),
             .backward_delete_char => self.deleteBefore(),
@@ -808,6 +1004,8 @@ pub const Editor = struct {
             .kill_word => self.killWordForward(),
             .next_history => self.historyNext(),
             .previous_history => self.historyPrev(),
+            .recall_cancelled => self.recallCancelled(),
+            .redo => self.redo(),
             .reverse_search_history => self.reverseSearch(),
             .self_insert => switch (key) {
                 .byte => |b| if (b >= 0x20 and b != 0x7f) {
@@ -863,11 +1061,22 @@ pub const Editor = struct {
         }
         _ = sh.unsetVar("READLINE_LINE");
         _ = sh.unsetVar("READLINE_POINT");
+        // The command may have changed the history, the directory or the
+        // settings while the line stayed the same: nothing cached for the
+        // line still holds.
+        self.syncHistory();
+        self.pred_known = false;
+        self.pred_hist = null;
+        self.hint_hist = null;
+        self.hint_taken = false;
+        self.hint_known = false;
+        self.glob_known = false;
     }
 
     fn handleControlOrByte(self: *Editor, b: u8) Outcome {
         switch (b) {
-            '\r', '\n' => return .accept,
+            '\r', '\n' => return self.acceptLine(),
+            ' ' => self.typeSpace(),
             3 => return self.cancelLine(),
             4 => return self.endOfInput(), // Ctrl-D
             1 => self.moveLineStart(), // Ctrl-A
@@ -896,6 +1105,32 @@ pub const Editor = struct {
         return .handled;
     }
 
+    /// Enter: expands an abbreviation in the last word, then accepts the line.
+    pub fn acceptLine(self: *Editor) Outcome {
+        _ = self.expandAbbr(self.buf.items.len);
+        return .accept;
+    }
+
+    /// Space: expands an abbreviation before the cursor, then inserts the
+    /// blank. An expansion is its own undo step, so undo brings back the
+    /// abbreviation as typed.
+    fn typeSpace(self: *Editor) void {
+        const expanded = self.expandAbbr(self.cursor);
+        self.insertSlice(" ");
+        self.this_command = if (expanded) .other else .insert;
+    }
+
+    /// Replaces the abbreviation ending at `at` with its expansion and puts
+    /// the cursor after it.
+    fn expandAbbr(self: *Editor, at: usize) bool {
+        const m = abbr.find(self.sh, self.buf.items, at) orelse return false;
+        const text = self.sh.gpa.dupe(u8, m.expansion) catch return false;
+        defer self.sh.gpa.free(text);
+        self.buf.replaceRange(self.sh.gpa, m.start, m.end - m.start, text) catch return false;
+        self.cursor = m.start + text.len;
+        return true;
+    }
+
     /// Ctrl-D: end of input on an empty line, otherwise delete forward.
     pub fn endOfInput(self: *Editor) Outcome {
         if (self.buf.items.len == 0) {
@@ -918,12 +1153,30 @@ pub const Editor = struct {
             self.hints = true;
         }
         self.write("^C\r\n");
+        if (self.buf.items.len > 0) {
+            self.cancelled.clearRetainingCapacity();
+            self.cancelled.appendSlice(self.sh.gpa, self.buf.items) catch {};
+        }
         self.buf.clearRetainingCapacity();
         self.cursor = 0;
         self.command_frame_active = false;
         self.interrupted = true;
         self.sh.last_status = 130;
         return .cancel;
+    }
+
+    /// `set -b`: prints a line for each job that ended while the editor
+    /// waited, below the command being typed, as Bash does; the next render
+    /// draws the prompt and the line again under them.
+    fn reportJobs(self: *Editor) void {
+        if (!self.sh.finishedUnreported()) return;
+        if (self.menu != null) _ = self.dismissMenu();
+        // Without hints, so a suggestion is not left on the screen.
+        self.hints = false;
+        self.render();
+        self.hints = true;
+        self.leaveFrame();
+        self.sh.notifyFinishedJobs(self.out_fd);
     }
 
     pub fn clearScreen(self: *Editor) void {
@@ -1091,6 +1344,10 @@ pub const Editor = struct {
         var nesting: Nesting = .{};
         const multiline = std.mem.indexOfScalar(u8, text, '\n') != null;
         const colour = decoration != .plain and self.sh.config.highlight;
+        // One stat budget for the whole frame, not for each line.
+        var path_checks: u8 = highlight.max_path_checks;
+        // Delimiters left open by earlier lines, for the lines after them.
+        var carry: highlight.Carry = .{};
 
         while (true) : (line_index += 1) {
             const line_end = std.mem.indexOfScalarPos(u8, text, line_start, '\n') orelse text.len;
@@ -1102,7 +1359,7 @@ pub const Editor = struct {
 
             const shown = self.visible(line);
             if (colour) {
-                highlight.render(&self.frame.writer, self.sh, shown) catch {};
+                highlight.renderCarry(&self.frame.writer, self.sh, shown, &path_checks, &carry) catch {};
             } else {
                 self.frame.writer.writeAll(shown) catch {};
             }
@@ -1113,11 +1370,12 @@ pub const Editor = struct {
                     if (self.currentCachedCorrection()) |name| {
                         break :blk std.fmt.bufPrint(&correction_text, "  => {s}", .{name}) catch null;
                     }
-                    break :blk self.currentSuggestion();
+                    // A suggestion wins over the glob preview.
+                    break :blk self.currentSuggestion() orelse self.globPreview();
                 } else null;
                 if (suggestion) |hint_text| {
                     pos = layout(pos, hint_text, width, .buffer);
-                    self.frame.writer.writeAll(if (highlight.colorEnabled(self.sh)) highlight.gray else highlight.dim) catch {};
+                    self.frame.writer.writeAll(if (highlight.colorEnabled(self.sh)) self.sh.config.theme.suggestion.orElse(highlight.gray) else highlight.dim) catch {};
                     self.frame.writer.writeAll(self.visible(hint_text)) catch {};
                     self.frame.writer.writeAll(highlight.reset) catch {};
                 }
@@ -1169,41 +1427,66 @@ pub const Editor = struct {
         if (menu_open) menu_rows = self.writeMenuRows(last - first + 1);
         self.end_fresh = self.end_fresh and last == end.row and menu_rows == 0;
 
-        self.write("\r");
-        if (self.command_frame_active and self.command_cursor_row > 0) {
-            var up: [64]u8 = undefined;
-            const sequence = std.fmt.bufPrint(&up, "\x1b[{d}A", .{self.command_cursor_row}) catch "";
-            self.write(sequence);
-        }
-        self.write("\x1b[J");
-        self.drawn_width = width;
-        self.drawn_window = !(first == 0 and last == end.row);
-        if (!self.drawn_window) {
-            self.write(self.frame.writer.buffered());
-        } else {
-            const frame = self.frame.writer.buffered();
+        const whole = first == 0 and last == end.row and menu_rows == 0;
+        var end_row = last - first + menu_rows;
+        const cursor_row = cursor_cell.row - first;
+        // Typing usually changes only the cells at the end of the line, so
+        // when the frame on screen and this one are both whole, short, and
+        // drawn at the same size, write just the difference.
+        var diffed = false;
+        if (whole and self.prev_valid and self.command_frame_active and !self.drawn_window and
+            width == self.drawn_width and self.height == self.drawn_height and
+            end_row < screen_rows and self.command_cursor_row == self.drawn_cursor.row)
+        {
             self.body.writer.end = 0;
-            writeRows(&self.body.writer, frame[0..command_len], width, first, last);
-            tryWrite(&self.body.writer, frame[command_len..]);
-            self.write(self.body.writer.buffered());
+            diffed = diffFrames(&self.body.writer, self.prev_frame.items, self.frame.writer.buffered()[0..command_len], self.drawn_cursor, .{ .row = cursor_row, .col = cursor_cell.col }, width);
+            if (diffed) self.write(self.body.writer.buffered());
+        }
+        self.prev_valid = false;
+        if (whole and self.hints and end_row < screen_rows) {
+            self.prev_frame.clearRetainingCapacity();
+            self.prev_frame.appendSlice(self.sh.gpa, self.frame.writer.buffered()[0..command_len]) catch {};
+            self.prev_valid = self.prev_frame.items.len == command_len;
         }
 
-        // Rows are counted from the top of what was drawn from here on.
-        const cursor_row = cursor_cell.row - first;
-        self.drawn_cursor = .{ .row = cursor_row, .col = cursor_cell.col };
-        var end_row = last - first + menu_rows;
-        self.write("\r");
-        var scratch: [64]u8 = undefined;
-        if (end_row > cursor_row) {
-            const sequence = std.fmt.bufPrint(&scratch, "\x1b[{d}A", .{end_row - cursor_row}) catch "";
-            self.write(sequence);
-        } else if (cursor_row > end_row) {
-            const sequence = std.fmt.bufPrint(&scratch, "\x1b[{d}B", .{cursor_row - end_row}) catch "";
-            self.write(sequence);
+        if (!diffed) {
+            self.write("\r");
+            if (self.command_frame_active and self.command_cursor_row > 0) {
+                var up: [64]u8 = undefined;
+                const sequence = std.fmt.bufPrint(&up, "\x1b[{d}A", .{self.command_cursor_row}) catch "";
+                self.write(sequence);
+            }
+            self.write("\x1b[J");
+            if (first == 0 and last == end.row) {
+                self.write(self.frame.writer.buffered());
+            } else {
+                const frame = self.frame.writer.buffered();
+                self.body.writer.end = 0;
+                writeRows(&self.body.writer, frame[0..command_len], width, first, last);
+                tryWrite(&self.body.writer, frame[command_len..]);
+                self.write(self.body.writer.buffered());
+            }
         }
-        if (cursor_cell.col > 0) {
-            const sequence = std.fmt.bufPrint(&scratch, "\x1b[{d}C", .{cursor_cell.col}) catch "";
-            self.write(sequence);
+        self.drawn_width = width;
+        self.drawn_height = self.height;
+        self.drawn_window = !(first == 0 and last == end.row);
+
+        // Rows are counted from the top of what was drawn from here on.
+        self.drawn_cursor = .{ .row = cursor_row, .col = cursor_cell.col };
+        if (!diffed) {
+            self.write("\r");
+            var scratch: [64]u8 = undefined;
+            if (end_row > cursor_row) {
+                const sequence = std.fmt.bufPrint(&scratch, "\x1b[{d}A", .{end_row - cursor_row}) catch "";
+                self.write(sequence);
+            } else if (cursor_row > end_row) {
+                const sequence = std.fmt.bufPrint(&scratch, "\x1b[{d}B", .{cursor_row - end_row}) catch "";
+                self.write(sequence);
+            }
+            if (cursor_cell.col > 0) {
+                const sequence = std.fmt.bufPrint(&scratch, "\x1b[{d}C", .{cursor_cell.col}) catch "";
+                self.write(sequence);
+            }
         }
 
         // A whole frame taller than the screen scrolled its top away: the
@@ -1286,10 +1569,15 @@ pub const Editor = struct {
                     .interrupted => {
                         if (term.takeResize()) return .resize;
                         if (proc.hangupPending()) return .eof;
+                        if (term.takeChild()) return .child;
+                        // A session request is checked before the `set -b`
+                        // fallback, which would otherwise hide it: the
+                        // request stays unread until the editor returns.
                         if (term.wakePending()) {
                             self.woken = true;
                             return .eof;
                         }
+                        if (self.sh.notifiesAtOnce()) return .child;
                     },
                 }
             }
@@ -1298,7 +1586,19 @@ pub const Editor = struct {
         if (b >= 0xC0) return self.readUtf8(b);
         if (b != 0x1b) return .{ .byte = b };
 
-        const second = self.readByteTimeout(30) orelse return .escape;
+        var second = self.readByteTimeout(30) orelse return .escape;
+        // `ESC ESC [ C` is Alt-Right from terminals that prefix arrows with
+        // an extra escape; treat it as the Alt-modified arrow.
+        var alt_prefix = false;
+        if (second == 0x1b) {
+            const third = self.readByteTimeout(30) orelse return .{ .alt = second };
+            if (third != '[' and third != 'O') {
+                self.pending_byte = third;
+                return .{ .alt = second };
+            }
+            alt_prefix = true;
+            second = third;
+        }
         if (second != '[' and second != 'O') return .{ .alt = second };
 
         var params: [16]u8 = undefined;
@@ -1310,7 +1610,7 @@ pub const Editor = struct {
                 count += 1;
                 continue;
             }
-            return decodeCsi(params[0..count], c);
+            return decodeCsi(params[0..count], c, alt_prefix);
         }
         return .unknown;
     }
@@ -1333,9 +1633,9 @@ pub const Editor = struct {
         return key;
     }
 
-    fn decodeCsi(params: []const u8, final: u8) Key {
+    fn decodeCsi(params: []const u8, final: u8, alt_prefix: bool) Key {
         const ctrl = std.mem.endsWith(u8, params, ";5");
-        const alt = std.mem.endsWith(u8, params, ";3");
+        const alt = alt_prefix or std.mem.endsWith(u8, params, ";3");
 
         return switch (final) {
             'A' => .up,
@@ -1345,6 +1645,9 @@ pub const Editor = struct {
             'H' => .home,
             'F' => .end,
             'Z' => .back_tab,
+            // Ctrl-Shift-Z with extended keys: the key's code point (either
+            // case) and the Shift+Ctrl modifier.
+            'u' => if (std.mem.eql(u8, params, "90;6") or std.mem.eql(u8, params, "122;6")) .redo else .unknown,
             '~' => blk: {
                 const number = std.fmt.parseInt(u32, params, 10) catch 0;
                 break :blk switch (number) {
@@ -1520,6 +1823,7 @@ pub const Editor = struct {
 
     /// True while the line is a history entry shown as it was recalled.
     fn browsingHistory(self: *Editor) bool {
+        self.syncHistory();
         const index = self.hist_index orelse return false;
         if (index >= self.sh.hist.count()) return false;
         return std.mem.eql(u8, self.buf.items, self.sh.hist.get(index));
@@ -1581,10 +1885,18 @@ pub const Editor = struct {
     fn moveWordRight(self: *Editor) void {
         if (self.cursor == self.buf.items.len and self.currentCachedCorrection() == null) {
             if (self.currentSuggestion()) |hint| {
+                const from_history = self.hint_is_hist;
                 var end: usize = 0;
                 while (end < hint.len and !isWordByte(hint[end])) end += 1;
                 while (end < hint.len and isWordByte(hint[end])) end += 1;
                 self.insertSlice(hint[0..end]);
+                // A word of a history suggestion is taking it, as Right is.
+                if (self.hint_hist) |index| {
+                    if (from_history and std.mem.startsWith(u8, self.sh.hist.get(index), self.buf.items)) {
+                        self.sh.hist.noteAccepted(index);
+                        self.hint_taken = true;
+                    }
+                }
                 return;
             }
         }
@@ -1732,6 +2044,12 @@ pub const Editor = struct {
     fn clearUndo(self: *Editor) void {
         for (self.undo_stack.items) |snapshot| self.sh.gpa.free(snapshot.text);
         self.undo_stack.clearRetainingCapacity();
+        self.clearRedo();
+    }
+
+    fn clearRedo(self: *Editor) void {
+        for (self.redo_stack.items) |snapshot| self.sh.gpa.free(snapshot.text);
+        self.redo_stack.clearRetainingCapacity();
     }
 
     /// Records the line as it was before this key when the key changed it.
@@ -1739,6 +2057,8 @@ pub const Editor = struct {
     fn recordUndo(self: *Editor, before_cursor: usize) void {
         if (self.this_command == .undo) return;
         if (std.mem.eql(u8, self.before.items, self.buf.items)) return;
+        // A new edit forks the history: what undo stepped back from is gone.
+        self.clearRedo();
         if (self.this_command == .insert and self.last == .insert and self.undo_stack.items.len > 0) return;
         const gpa = self.sh.gpa;
         const text = gpa.dupe(u8, self.before.items) catch return;
@@ -1750,8 +2070,40 @@ pub const Editor = struct {
         self.this_command = .undo;
         const snapshot = self.undo_stack.pop() orelse return;
         defer self.sh.gpa.free(snapshot.text);
+        self.pushSnapshot(&self.redo_stack);
         self.setLine(snapshot.text);
         self.cursor = @min(snapshot.cursor, self.buf.items.len);
+    }
+
+    /// Steps forward again after an undo. It counts as an undo-family key,
+    /// so it is not itself recorded as an edit.
+    pub fn redo(self: *Editor) void {
+        self.this_command = .undo;
+        const snapshot = self.redo_stack.pop() orelse return;
+        defer self.sh.gpa.free(snapshot.text);
+        self.pushSnapshot(&self.undo_stack);
+        self.setLine(snapshot.text);
+        self.cursor = @min(snapshot.cursor, self.buf.items.len);
+    }
+
+    /// Puts the line as it stands, with the cursor, on `stack`.
+    fn pushSnapshot(self: *Editor, stack: *std.ArrayList(Snapshot)) void {
+        const gpa = self.sh.gpa;
+        const text = gpa.dupe(u8, self.buf.items) catch return;
+        if (stack.items.len == undo_max) gpa.free(stack.orderedRemove(0).text);
+        stack.append(gpa, .{ .text = text, .cursor = self.cursor }) catch gpa.free(text);
+    }
+
+    // --- cancelled line -----------------------------------------------------
+
+    /// The line Ctrl-C abandoned, when the line is empty and it was not
+    /// brought back already this prompt. It replaces the line (an edit, so
+    /// undo takes it away).
+    pub fn recallCancelled(self: *Editor) void {
+        if (self.cancelled.items.len == 0 or self.recall_used) return;
+        if (self.buf.items.len != 0 or self.hist_index != null) return;
+        self.recall_used = true;
+        self.setLine(self.cancelled.items);
     }
 
     // --- external editor ----------------------------------------------------
@@ -1811,6 +2163,12 @@ pub const Editor = struct {
     // --- history ------------------------------------------------------------
 
     pub fn historyPrev(self: *Editor) void {
+        self.syncHistory();
+        // First Up on an empty line: the line Ctrl-C threw away, then history.
+        if (self.buf.items.len == 0 and self.hist_index == null and self.cancelled.items.len > 0 and !self.recall_used) {
+            self.recallCancelled();
+            return;
+        }
         const count = self.sh.hist.count();
         if (count == 0) return;
         if (self.hist_index == null) {
@@ -1825,6 +2183,7 @@ pub const Editor = struct {
     }
 
     pub fn historyNext(self: *Editor) void {
+        self.syncHistory();
         const index = self.hist_index orelse return;
         const count = self.sh.hist.count();
         if (index + 1 >= count) {
@@ -1838,6 +2197,7 @@ pub const Editor = struct {
 
     /// Shows history entry `index`, stashing the edited line the first time.
     pub fn showHistoryEntry(self: *Editor, index: usize) void {
+        self.syncHistory();
         if (self.hist_index == null) {
             self.stashed.clearRetainingCapacity();
             self.stashed.appendSlice(self.sh.gpa, self.buf.items) catch return;
@@ -1849,22 +2209,64 @@ pub const Editor = struct {
     // --- autosuggestion -----------------------------------------------------
 
     fn currentSuggestion(self: *Editor) ?[]const u8 {
+        self.hint_is_hist = false;
         if (!self.sh.config.autosuggest) return null;
         if (self.cursor != self.buf.items.len) return null;
         if (self.buf.items.len == 0) return null;
-        if (self.hist_index != null) return null;
+        if (self.hist_index != null) {
+            // A browsed entry is the user's own choice, not a suggestion.
+            self.hint_hist = null;
+            return null;
+        }
 
-        if (self.sh.hist.suggest(self.buf.items, self.sh.cwd, self.sh.config.suggest)) |index| {
+        if (self.prediction()) |index| {
+            self.hint_is_hist = true;
+            if (self.hint_hist != index) {
+                self.hint_hist = index;
+                self.hint_taken = false;
+            }
             return self.sh.hist.get(index)[self.buf.items.len..];
         }
         return self.completionHint();
     }
 
+    /// Drops every history index the editor holds once the history has
+    /// changed under it: a `bind -x` command can run `history -c` or
+    /// `history -d` while a suggestion shows and the line stays the same.
+    fn syncHistory(self: *Editor) void {
+        const gen = self.sh.hist.generation;
+        if (gen == self.hist_gen) return;
+        self.hist_gen = gen;
+        self.pred_known = false;
+        self.pred_hist = null;
+        self.hint_hist = null;
+        self.hint_taken = false;
+        self.hist_index = null;
+    }
+
+    /// The history suggestion for the line as it stands, ranked once per
+    /// edit: the inline hint and the live list share it.
+    fn prediction(self: *Editor) ?usize {
+        self.syncHistory();
+        if (self.pred_known and std.mem.eql(u8, self.pred_line.items, self.buf.items)) return self.pred_hist;
+        self.pred_known = false;
+        self.pred_line.clearRetainingCapacity();
+        self.pred_line.appendSlice(self.sh.gpa, self.buf.items) catch return null;
+        self.pred_known = true;
+        self.pred_low = false;
+        self.hint_known = false;
+        self.hist_ranks += 1;
+        self.pred_hist = self.sh.hist.suggest(self.buf.items, self.sh.cwd, self.sh.config.suggest);
+        return self.pred_hist;
+    }
+
     /// What Tab would insert when that is unambiguous, as the hint when
-    /// history has none, as fish shows it.
+    /// history has none, as fish shows it. The low tier shows none.
     fn completionHint(self: *Editor) ?[]const u8 {
         // The open menu already shows what Tab offers.
         if (!self.sh.config.completion or self.menu != null) return null;
+        _ = self.prediction();
+        if (self.pred_low) return null;
         const gpa = self.sh.gpa;
         if (self.hint_known and std.mem.eql(u8, self.hint_line.items, self.buf.items)) {
             return if (self.hint_text.items.len > 0) self.hint_text.items else null;
@@ -1876,10 +2278,44 @@ pub const Editor = struct {
 
         var arena_state = std.heap.ArenaAllocator.init(gpa);
         defer arena_state.deinit();
+        self.candidate_builds += 1;
         const hint = (complete.suggest(self.sh, arena_state.allocator(), self.buf.items) catch return null) orelse "";
         self.hint_text.appendSlice(gpa, hint) catch return null;
         self.hint_known = true;
         return if (hint.len > 0) self.hint_text.items else null;
+    }
+
+    /// How many paths the glob word under the cursor matches, as the dim
+    /// hint after the line. Worked out once per word, so redraws are free.
+    fn globPreview(self: *Editor) ?[]const u8 {
+        if (!self.sh.config.autosuggest) return null;
+        const line = self.buf.items;
+        // `set -f`: Enter would not expand anything, so show nothing.
+        if (self.sh.options.noglob) return null;
+        const word = globhint.wordAt(line, self.cursor) orelse return null;
+        // The key is the line up to the word's end: where the word sits in
+        // the command decides whether it is previewed at all.
+        const text = line[0..word.end];
+        if (self.glob_known and std.mem.eql(u8, self.glob_word.items, text)) {
+            return if (self.glob_text.items.len > 0) self.glob_text.items else null;
+        }
+        const gpa = self.sh.gpa;
+        self.glob_known = false;
+        self.glob_word.clearRetainingCapacity();
+        self.glob_text.clearRetainingCapacity();
+        self.glob_word.appendSlice(gpa, text) catch return null;
+        var arena_state = std.heap.ArenaAllocator.init(gpa);
+        defer arena_state.deinit();
+        var buf: [64]u8 = undefined;
+        if (globhint.hint(arena_state.allocator(), &buf, line, self.cursor, .{
+            .dotglob = self.sh.options.dotglob,
+            .nocaseglob = self.sh.options.nocaseglob,
+            .extglob = self.sh.options.extglob,
+        })) |shown| {
+            self.glob_text.appendSlice(gpa, shown) catch return null;
+        }
+        self.glob_known = true;
+        return if (self.glob_text.items.len > 0) self.glob_text.items else null;
     }
 
     fn acceptSuggestionOrMoveRight(self: *Editor) void {
@@ -1893,10 +2329,32 @@ pub const Editor = struct {
             return true;
         }
         if (self.currentSuggestion()) |remaining| {
+            const from_history = self.hint_is_hist;
             self.insertSlice(remaining);
+            if (self.hint_hist) |index| if (from_history) {
+                self.sh.hist.noteAccepted(index);
+                self.hint_taken = true;
+            };
             return true;
         }
         return false;
+    }
+
+    /// Tells the history what became of the suggestion this line was shown:
+    /// taken, typed out in full (with arguments or not), or passed over for
+    /// something else.
+    fn noteSuggestionRun(self: *Editor) void {
+        self.syncHistory();
+        const index = self.hint_hist orelse return;
+        self.hint_hist = null;
+        const taken = self.hint_taken;
+        self.hint_taken = false;
+        if (taken) return;
+        if (std.mem.startsWith(u8, self.buf.items, self.sh.hist.get(index))) {
+            self.sh.hist.noteAccepted(index);
+        } else {
+            self.sh.hist.noteRejected(index);
+        }
     }
 
     fn currentCachedCorrection(self: *Editor) ?[]const u8 {
@@ -1948,9 +2406,6 @@ pub const Editor = struct {
         self.menu_live = false;
     }
 
-    /// Most rows the live list takes, so it never pushes the screen around
-    /// as much as a menu Tab opened.
-    const live_rows = 8;
     /// Most candidates the live list copies; the rest only count in its
     /// "…and N more" row.
     const live_items = 400;
@@ -1970,16 +2425,35 @@ pub const Editor = struct {
         // A move that leaves the end of the line drops the list; other keys
         // that change nothing keep it.
         if (!changed and (self.menu == null or self.cursor == self.buf.items.len)) return;
+        const was_shown = self.live_shown;
+        self.live_shown = false;
         self.closeMenu();
         if (!self.wantsLive()) return;
 
         var arena_state = std.heap.ArenaAllocator.init(self.sh.gpa);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
+        const hist_index = self.prediction();
+        self.candidate_builds += 1;
         var result = complete.live(self.sh, arena, self.buf.items) catch return;
+        self.keepHint(complete.hintOf(result, self.buf.items) orelse "");
         if (result.items.len == 0) return;
         const typed = self.buf.items[result.start..];
         if (result.items.len == 1 and std.mem.startsWith(u8, result.items[0], typed)) return;
+        if (self.sh.config.autocomplete == .auto) {
+            const ranked = self.sh.config.autosuggest and blk: {
+                const index = hist_index orelse break :blk false;
+                break :blk confidence.historyDominates(result.items, self.buf.items, result.start, self.sh.hist.get(index));
+            };
+            const shown = was_shown and self.live_start == result.start;
+            const tier = confidence.classify(result.items, typed, ranked, self.sh.config.autocomplete_rows, shown);
+            // Too many candidates to list also means none to extend the line
+            // with; a history suggestion is unaffected.
+            self.pred_low = tier == .low;
+            if (tier != .medium) return;
+        }
+        self.live_shown = true;
+        self.live_start = result.start;
         const total = result.items.len;
         if (total > live_items) {
             result.items = result.items[0..live_items];
@@ -1991,9 +2465,21 @@ pub const Editor = struct {
         self.decorateMenu(arena, result);
     }
 
+    /// Keeps the inline completion hint worked out from the live candidates,
+    /// so the redraw builds none of its own.
+    fn keepHint(self: *Editor, hint: []const u8) void {
+        const gpa = self.sh.gpa;
+        self.hint_line.clearRetainingCapacity();
+        self.hint_text.clearRetainingCapacity();
+        self.hint_known = false;
+        self.hint_line.appendSlice(gpa, self.buf.items) catch return;
+        self.hint_text.appendSlice(gpa, hint) catch return;
+        self.hint_known = true;
+    }
+
     fn wantsLive(self: *Editor) bool {
         const config = self.sh.config;
-        if (!config.autocomplete or !config.completion or self.live_hidden) return false;
+        if (config.autocomplete == .tab or !config.completion or self.live_hidden) return false;
         if (self.cursor != self.buf.items.len or self.buf.items.len == 0 or self.hist_index != null) return false;
         if (std.mem.indexOfScalar(u8, self.buf.items, '\n') != null) return false;
         if (self.sh.options.vi and self.vi.mode == .normal) return false;
@@ -2065,7 +2551,7 @@ pub const Editor = struct {
     fn writeMenuRows(self: *Editor, command_rows: usize) usize {
         const menu = &(self.menu orelse return 0);
         const limit = pager.maxRows(self.height, command_rows);
-        return pager.draw(&self.frame.writer, menu, self.width, if (self.menu_live) @min(limit, live_rows) else limit);
+        return pager.draw(&self.frame.writer, menu, self.width, if (self.menu_live) @min(limit, self.sh.config.autocomplete_rows) else limit);
     }
 
     /// A key while the menu is open. Tab, Shift-Tab and the arrows move the
@@ -2177,6 +2663,9 @@ pub const Editor = struct {
                     match_index = self.sh.hist.searchBackwardContains(self.sh.hist.count(), query.items);
                 },
                 .resize => self.updateWidth(),
+                // `set -b`: a finished job is reported, then the search
+                // frame is drawn again below it.
+                .child => self.reportJobs(),
                 .eof => return,
                 // Esc keeps the match for editing, and a movement key keeps
                 // it and moves from where the query matched, as in Bash.
@@ -2353,6 +2842,32 @@ test "undo restores earlier states" {
     try testing.expectEqualStrings("", ed.buf.items);
 }
 
+test "abbreviations expand on space and enter, and undo restores them" {
+    var sh = try Shell.initBare(testing.allocator);
+    defer sh.deinit();
+    try sh.setAbbr("gco", "git checkout");
+    var ed = Editor.init(&sh, -1, -1);
+    defer ed.deinit();
+
+    typeText(&ed, "gco ");
+    try testing.expectEqualStrings("git checkout ", ed.buf.items);
+    try testing.expectEqual(ed.buf.items.len, ed.cursor);
+    _ = ed.handleKey(.{ .byte = 31 });
+    try testing.expectEqualStrings("gco", ed.buf.items);
+
+    ed.setLine("ls | gco");
+    try testing.expectEqual(Outcome.accept, ed.handleKey(.{ .byte = '\r' }));
+    try testing.expectEqualStrings("ls | git checkout", ed.buf.items);
+
+    ed.setLine("echo gco");
+    typeText(&ed, " ");
+    try testing.expectEqualStrings("echo gco ", ed.buf.items);
+    ed.setLine("'gco");
+    typeText(&ed, "'");
+    typeText(&ed, " ");
+    try testing.expectEqualStrings("'gco' ", ed.buf.items);
+}
+
 test "yank-last-arg walks back through history" {
     var sh = try Shell.initBare(testing.allocator);
     defer sh.deinit();
@@ -2417,6 +2932,65 @@ test "autosuggestion comes from history" {
     try testing.expectEqualStrings("git checkout main", ed.buf.items);
 }
 
+test "a suggestion cached before the history changes is dropped, not read" {
+    var sh = try Shell.initBare(testing.allocator);
+    defer sh.deinit();
+    sh.config.completion = false;
+    try sh.hist.add(sh.gpa, "git checkout main");
+
+    var ed = Editor.init(&sh, -1, -1);
+    defer ed.deinit();
+
+    ed.setLine("git ch");
+    try testing.expectEqualStrings("eckout main", ed.currentSuggestion().?);
+    // What `bind -x '...': history -c` does while the suggestion shows: the
+    // line is the same, the entry the cache points at is gone.
+    sh.hist.clear(sh.gpa);
+    try testing.expect(ed.currentSuggestion() == null);
+    ed.noteSuggestionRun();
+
+    // An entry replaced at the same index is not the cached one either.
+    try sh.hist.add(sh.gpa, "git cherry-pick x");
+    try testing.expectEqualStrings("erry-pick x", ed.currentSuggestion().?);
+    sh.hist.remove(sh.gpa, 0);
+    try sh.hist.add(sh.gpa, "git checkout dev");
+    try testing.expectEqualStrings("eckout dev", ed.currentSuggestion().?);
+
+    // Browsing state does not outlive the entries it points at.
+    ed.setLine("");
+    ed.historyPrev();
+    try testing.expectEqualStrings("git checkout dev", ed.buf.items);
+    sh.hist.clear(sh.gpa);
+    ed.historyPrev();
+    ed.historyNext();
+}
+
+test "Right and Alt-F on a history suggestion count as accepting it" {
+    var sh = try Shell.initBare(testing.allocator);
+    defer sh.deinit();
+    try sh.hist.add(sh.gpa, "make tidy");
+    try sh.hist.add(sh.gpa, "make test");
+
+    var ed = Editor.init(&sh, -1, -1);
+    defer ed.deinit();
+
+    ed.setLine("make t");
+    try testing.expectEqualStrings("est", ed.currentSuggestion().?);
+    ed.moveWordRight();
+    try testing.expect(ed.hint_taken);
+    try testing.expectEqual(@as(usize, 1), sh.hist.feedback_len);
+    try testing.expectEqual(@as(i32, 1), sh.hist.feedback[0].net);
+    // Running it afterwards adds nothing: it was taken.
+    ed.noteSuggestionRun();
+    try testing.expectEqual(@as(i32, 1), sh.hist.feedback[0].net);
+
+    ed.setLine("make ti");
+    try testing.expectEqualStrings("dy", ed.currentSuggestion().?);
+    ed.setLine("make tix");
+    ed.noteSuggestionRun();
+    try testing.expectEqual(@as(i32, -1), sh.hist.feedback[1].net);
+}
+
 test "a completion is the hint when history has none, and Alt-F takes a word of it" {
     var sh = try Shell.initBare(testing.allocator);
     defer sh.deinit();
@@ -2438,6 +3012,29 @@ test "a completion is the hint when history has none, and Alt-F takes a word of 
     try testing.expectEqualStrings("ain.zig", ed.currentSuggestion().?);
     ed.moveWordRight();
     try testing.expectEqualStrings("cat src/main", ed.buf.items);
+}
+
+test "accepting a completion hint does not credit an earlier history hint" {
+    var sh = try Shell.initBare(testing.allocator);
+    defer sh.deinit();
+    try sh.hist.add(sh.gpa, "cat src/lexical");
+
+    var ed = Editor.init(&sh, -1, -1);
+    defer ed.deinit();
+
+    ed.setLine("cat src/lex");
+    try testing.expectEqualStrings("ical", ed.currentSuggestion().?);
+    // One more character leaves the history entry behind; the completion of
+    // `src/lexer.zig` is what Right takes now.
+    ed.setLine("cat src/lexe");
+    try testing.expectEqualStrings("r.zig", ed.currentSuggestion().?);
+    try testing.expect(ed.acceptSuggestion());
+    try testing.expectEqualStrings("cat src/lexer.zig", ed.buf.items);
+    try testing.expect(!ed.hint_taken);
+    try testing.expectEqual(@as(usize, 0), sh.hist.feedback_len);
+    // Running the line then tells the history its hint was passed over.
+    ed.noteSuggestionRun();
+    try testing.expectEqual(@as(i32, -1), sh.hist.feedback[0].net);
 }
 
 test "cached command correction appears inline and Right accepts it" {
@@ -2554,6 +3151,9 @@ test "the completion menu replaces the word as the selection moves" {
 test "Enter keeps the menu selection and other keys close the menu" {
     var sh = try Shell.initBare(testing.allocator);
     defer sh.deinit();
+    // The menus here are built by hand; live completion would list the
+    // working directory's files and make the test depend on them.
+    sh.config.autocomplete = .tab;
     var ed = Editor.init(&sh, -1, -1);
     defer ed.deinit();
 
@@ -2582,6 +3182,75 @@ test "Enter keeps the menu selection and other keys close the menu" {
     try testing.expectEqualStrings("cat apple q1", ed.buf.items);
     _ = ed.handleKey(.{ .byte = 7 });
     try testing.expectEqualStrings("cat apple xz", ed.buf.items);
+}
+
+test "redo steps forward again and any new edit clears it" {
+    var sh = try Shell.initBare(testing.allocator);
+    defer sh.deinit();
+    sh.config.autocomplete = .tab;
+    var ed = Editor.init(&sh, -1, -1);
+    defer ed.deinit();
+
+    typeText(&ed, "abc");
+    _ = ed.handleKey(.{ .byte = 1 });
+    typeText(&ed, "X");
+    try testing.expectEqualStrings("Xabc", ed.buf.items);
+    _ = ed.handleKey(.{ .byte = 31 });
+    try testing.expectEqualStrings("abc", ed.buf.items);
+    _ = ed.handleKey(.{ .byte = 31 });
+    try testing.expectEqualStrings("", ed.buf.items);
+    _ = ed.handleKey(.{ .alt = '/' });
+    try testing.expectEqualStrings("abc", ed.buf.items);
+    _ = ed.handleKey(.redo);
+    try testing.expectEqualStrings("Xabc", ed.buf.items);
+    // Nothing more to redo.
+    _ = ed.handleKey(.{ .alt = '/' });
+    try testing.expectEqualStrings("Xabc", ed.buf.items);
+
+    // Undo, then type: the undone text cannot come back.
+    _ = ed.handleKey(.{ .byte = 31 });
+    typeText(&ed, "x");
+    try testing.expectEqualStrings("xabc", ed.buf.items);
+    try testing.expectEqual(@as(usize, 0), ed.redo_stack.items.len);
+    _ = ed.handleKey(.{ .alt = '/' });
+    try testing.expectEqualStrings("xabc", ed.buf.items);
+
+    // Redo is a bindable function.
+    try testing.expect(bindings.functionByName("redo").? == .redo);
+    try testing.expect(bindings.functionByName("recall-cancelled").? == .recall_cancelled);
+}
+
+test "Ctrl-C keeps the line, Up on an empty line offers it first" {
+    var sh = try Shell.initBare(testing.allocator);
+    defer sh.deinit();
+    sh.config.autocomplete = .tab;
+    var ed = Editor.init(&sh, -1, -1);
+    defer ed.deinit();
+
+    typeText(&ed, "git commit -m");
+    try testing.expectEqual(Outcome.cancel, ed.handleKey(.{ .byte = 3 }));
+    try testing.expectEqualStrings("", ed.buf.items);
+    try testing.expectEqualStrings("git commit -m", ed.cancelled.items);
+
+    // The next prompt starts empty (what `edit` does between lines).
+    ed.resetLine();
+    _ = ed.handleKey(.up);
+    try testing.expectEqualStrings("git commit -m", ed.buf.items);
+    // Up again goes to history (empty here, so the line stays).
+    _ = ed.handleKey(.up);
+    try testing.expectEqualStrings("git commit -m", ed.buf.items);
+    try testing.expectEqualStrings("git commit -m", ed.cancelled.items);
+
+    // An empty Ctrl-C does not lose it, the Alt-R key brings it back, and
+    // undo takes it away again.
+    ed.resetLine();
+    try testing.expectEqual(Outcome.cancel, ed.handleKey(.{ .byte = 3 }));
+    try testing.expectEqualStrings("git commit -m", ed.cancelled.items);
+    ed.resetLine();
+    _ = ed.handleKey(.{ .alt = 'r' });
+    try testing.expectEqualStrings("git commit -m", ed.buf.items);
+    _ = ed.handleKey(.{ .byte = 31 });
+    try testing.expectEqualStrings("", ed.buf.items);
 }
 
 test "layout wraps the way the terminal does" {
@@ -2699,4 +3368,144 @@ test "reflowedCursorRow re-wraps each drawn line at the new width" {
     try testing.expectEqual(@as(usize, 4), reflowedCursorRow(frame, 10, 5, .{ .row = 3, .col = 4 }));
     try testing.expectEqual(@as(usize, 6), reflowedCursorRow(frame, 10, 5, .{ .row = 4, .col = 4 }));
     try testing.expectEqual(@as(usize, 2), reflowedCursorRow(frame, 10, 5, .{ .row = 1, .col = 0 }));
+}
+
+fn diffOutput(buf: []u8, old: []const u8, new: []const u8, old_col: usize, new_col: usize, width: usize) ?[]const u8 {
+    var w: std.Io.Writer = .fixed(buf);
+    if (!diffFrames(&w, old, new, .{ .col = old_col }, .{ .col = new_col }, width)) return null;
+    return w.buffered();
+}
+
+test "frame diff appends only the new character" {
+    var buf: [128]u8 = undefined;
+    try testing.expectEqualStrings("o", diffOutput(&buf, "$ ech", "$ echo", 5, 6, 80).?);
+    // Nothing changed but the cursor.
+    try testing.expectEqualStrings("\x1b[2D", diffOutput(&buf, "$ echo", "$ echo", 6, 4, 80).?);
+    try testing.expectEqualStrings("", diffOutput(&buf, "$ echo", "$ echo", 6, 6, 80).?);
+}
+
+test "frame diff redraws from an insert in the middle" {
+    var buf: [128]u8 = undefined;
+    // "c" typed after "e" in "$ eho": the cursor moves back to the changed
+    // cell, the rest of the line is rewritten, and the cursor returns.
+    try testing.expectEqualStrings("\x1b[1Dcho\x1b[1D", diffOutput(&buf, "$ eho", "$ echo", 4, 5, 80).?);
+}
+
+test "frame diff erases only when the line gets shorter" {
+    var buf: [128]u8 = undefined;
+    try testing.expectEqualStrings("\x1b[1D\x1b[K", diffOutput(&buf, "$ echo", "$ ech", 6, 5, 80).?);
+    // Same length, different text: overwritten, no erase.
+    try testing.expectEqualStrings("\x1b[1Dx", diffOutput(&buf, "$ echo", "$ echx", 6, 6, 80).?);
+}
+
+test "frame diff recolours from the start of the word when its class changes" {
+    var buf: [128]u8 = undefined;
+    const old = "$ \x1b[31mgi\x1b[0m";
+    const new = "$ \x1b[32mgit\x1b[0m";
+    // The common prefix ends inside the colour sequence, so the cut backs up
+    // to its start (column 2) and the whole word is drawn again.
+    try testing.expectEqualStrings("\x1b[2D\x1b[32mgit\x1b[0m", diffOutput(&buf, old, new, 4, 5, 80).?);
+}
+
+test "frame diff keeps the colour the common prefix set" {
+    var buf: [128]u8 = undefined;
+    // Red `zz` becomes red `zzz`: the prefix holds the red, the cut falls
+    // after it, and the new `z` must be drawn red too.
+    const old = "\x1b[31mzz\x1b[0m";
+    const new = "\x1b[31mzzz\x1b[0m";
+    try testing.expectEqualStrings("\x1b[31mz\x1b[0m", diffOutput(&buf, old, new, 2, 3, 80).?);
+    // Two attributes in the prefix both stay.
+    const bold_red_old = "\x1b[1m\x1b[31mzz\x1b[0m";
+    const bold_red_new = "\x1b[1m\x1b[31mzzz\x1b[0m";
+    try testing.expectEqualStrings("\x1b[1m\x1b[31mz\x1b[0m", diffOutput(&buf, bold_red_old, bold_red_new, 2, 3, 80).?);
+    // Text after a reset is plain, so nothing is re-emitted.
+    try testing.expectEqualStrings("y", diffOutput(&buf, "\x1b[31mz\x1b[0mx", "\x1b[31mz\x1b[0mxy", 2, 3, 80).?);
+}
+
+test "frame diff draws and removes a suggestion" {
+    var buf: [128]u8 = undefined;
+    try testing.expectEqualStrings("\x1b[2mit\x1b[0m\x1b[2D", diffOutput(&buf, "$ g", "$ g\x1b[2mit\x1b[0m", 3, 3, 80).?);
+    try testing.expectEqualStrings("\x1b[K", diffOutput(&buf, "$ g\x1b[2mit\x1b[0m", "$ g", 3, 3, 80).?);
+}
+
+test "frame diff counts a wide character as two columns" {
+    var buf: [128]u8 = undefined;
+    try testing.expectEqualStrings("日", diffOutput(&buf, "$ a", "$ a日", 3, 5, 80).?);
+    // Deleting it erases two cells, and the cursor lands where it was.
+    try testing.expectEqualStrings("\x1b[2D\x1b[K", diffOutput(&buf, "$ a日", "$ a", 5, 3, 80).?);
+    // A combining mark joins the character before it, so the cut backs up.
+    try testing.expectEqualStrings("\x1b[1De\u{301}", diffOutput(&buf, "$ e", "$ e\u{301}", 3, 3, 80).?);
+}
+
+test "frame diff falls back near the margin and across rows" {
+    var buf: [128]u8 = undefined;
+    // The new text reaches column 10 of 10: wrapping is pending.
+    try testing.expect(diffOutput(&buf, "$ abcdefg", "$ abcdefgh", 9, 10, 10) == null);
+    // The changed part holds a line break (a multi-line buffer).
+    try testing.expect(diffOutput(&buf, "$ a", "$ a\r\n> b", 3, 3, 80) == null);
+    try testing.expect(diffOutput(&buf, "$ a\r\n> b", "$ a\r\n> bc", 3, 3, 80) != null);
+}
+
+fn lowTierFixture(sh: *Shell) !void {
+    const names = [_][]const u8{ "ZQ_01", "ZQ_02", "ZQ_03", "ZQ_04", "ZQ_05", "ZQ_06", "ZQ_07", "ZQ_08", "ZQ_09", "ZQ_10", "ZQ_11", "ZQ_12" };
+    for (names) |name| try sh.setVar(name, .{ .string = "x" });
+}
+
+test "the low confidence tier shows no inline completion extension" {
+    var sh = try Shell.initBare(testing.allocator);
+    defer sh.deinit();
+    try lowTierFixture(&sh);
+    sh.config.autocomplete = .auto;
+
+    var ed = Editor.init(&sh, -1, -1);
+    defer ed.deinit();
+
+    ed.setLine("echo $Z");
+    ed.refreshLive(true);
+    try testing.expect(ed.menu == null);
+    try testing.expect(ed.currentSuggestion() == null);
+
+    // The same line with the list switched off keeps the inline extension.
+    sh.config.autocomplete = .tab;
+    var plain = Editor.init(&sh, -1, -1);
+    defer plain.deinit();
+    plain.setLine("echo $Z");
+    plain.refreshLive(true);
+    try testing.expectEqualStrings("Q_", plain.currentSuggestion().?);
+}
+
+test "a history suggestion still shows inline in the low tier" {
+    var sh = try Shell.initBare(testing.allocator);
+    defer sh.deinit();
+    try lowTierFixture(&sh);
+    try sh.hist.add(sh.gpa, "echo $ZQ_07 done");
+    sh.config.autocomplete = .auto;
+
+    var ed = Editor.init(&sh, -1, -1);
+    defer ed.deinit();
+    ed.setLine("echo $Z");
+    ed.refreshLive(true);
+    try testing.expectEqualStrings("Q_07 done", ed.currentSuggestion().?);
+}
+
+test "one edit ranks history and builds candidates once" {
+    var sh = try Shell.initBare(testing.allocator);
+    defer sh.deinit();
+    try lowTierFixture(&sh);
+    sh.config.autocomplete = .auto;
+
+    var ed = Editor.init(&sh, -1, -1);
+    defer ed.deinit();
+    ed.setLine("echo $Z");
+    ed.refreshLive(true);
+    _ = ed.currentSuggestion();
+    _ = ed.currentSuggestion();
+    try testing.expectEqual(@as(usize, 1), ed.hist_ranks);
+    try testing.expectEqual(@as(usize, 1), ed.candidate_builds);
+    // Another edit is another prediction.
+    ed.setLine("echo $ZQ_0");
+    ed.refreshLive(true);
+    _ = ed.currentSuggestion();
+    try testing.expectEqual(@as(usize, 2), ed.hist_ranks);
+    try testing.expectEqual(@as(usize, 2), ed.candidate_builds);
 }

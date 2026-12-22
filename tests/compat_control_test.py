@@ -330,6 +330,79 @@ class ControlFlowTests(unittest.TestCase):
         self.assertEqual(custom.stderr, b"took 0.0\n")
         self.assertEqual(custom.stdout, b"quiet\n")
 
+    def test_select_with_an_empty_list_does_not_run(self):
+        # Bash prints no menu or prompt and the loop's status is 0.
+        for script in ('select x; do echo ran; done; echo "st $?"', 'select x in; do echo ran; done; echo "st $?"'):
+            result = run_shell(script, input=b"1\n")
+            self.assertEqual(result.stdout, b"st 0\n")
+            self.assertEqual(result.stderr, b"")
+
+    def test_select_with_an_empty_list_does_not_run(self):
+        # Bash prints no menu or prompt and the loop's status is 0.
+        for script in ('select x; do echo ran; done; echo "st $?"', 'select x in; do echo ran; done; echo "st $?"'):
+            result = run_shell(script, input=b"1\n")
+            self.assertEqual(result.stdout, b"st 0\n")
+            self.assertEqual(result.stderr, b"")
+
+    def test_select_ends_at_eof_with_a_newline_after_the_prompt(self):
+        # A final line with no newline is end of input, as in Bash.
+        for data in (b"", b"abc"):
+            result = run_shell('select x in a b; do echo "got $x"; done; echo "st $?"', input=data)
+            self.assertEqual(result.stdout, b"st 1\n")
+            self.assertEqual(result.stderr, b"1) a\n2) b\n#? \n")
+
+    def test_select_with_an_empty_list_does_not_run(self):
+        # Bash prints no menu or prompt and the loop's status is 0.
+        for script in ('select x; do echo ran; done; echo "st $?"', 'select x in; do echo ran; done; echo "st $?"'):
+            result = run_shell(script, input=b"1\n")
+            self.assertEqual(result.stdout, b"st 0\n")
+            self.assertEqual(result.stderr, b"")
+
+    def test_select_ends_at_eof_with_a_newline_after_the_prompt(self):
+        # A final line with no newline is end of input, as in Bash.
+        for data in (b"", b"abc"):
+            result = run_shell('select x in a b; do echo "got $x"; done; echo "st $?"', input=data)
+            self.assertEqual(result.stdout, b"st 1\n")
+            self.assertEqual(result.stderr, b"1) a\n2) b\n#? \n")
+
+    def test_time_and_bang_combine_in_either_order(self):
+        script = "TIMEFORMAT=T\n! time false; echo $?\ntime ! false; echo $?\n! time true; echo $?\ntime ! time false; echo $?\n! ! time false; echo $?\n"
+        result = run_shell(script)
+        self.assertEqual(result.stdout, b"0\n0\n1\n0\n1\n")
+        self.assertEqual(result.stderr, b"T\n" * 5)
+
+    def test_select_with_an_empty_list_does_not_run(self):
+        # Bash prints no menu or prompt and the loop's status is 0.
+        for script in ('select x; do echo ran; done; echo "st $?"', 'select x in; do echo ran; done; echo "st $?"'):
+            result = run_shell(script, input=b"1\n")
+            self.assertEqual(result.stdout, b"st 0\n")
+            self.assertEqual(result.stderr, b"")
+
+    def test_select_ends_at_eof_with_a_newline_after_the_prompt(self):
+        # A final line with no newline is end of input, as in Bash.
+        for data in (b"", b"abc"):
+            result = run_shell('select x in a b; do echo "got $x"; done; echo "st $?"', input=data)
+            self.assertEqual(result.stdout, b"st 1\n")
+            self.assertEqual(result.stderr, b"1) a\n2) b\n#? \n")
+
+    def test_time_and_bang_combine_in_either_order(self):
+        script = "TIMEFORMAT=T\n! time false; echo $?\ntime ! false; echo $?\n! time true; echo $?\ntime ! time false; echo $?\n! ! time false; echo $?\n"
+        result = run_shell(script)
+        self.assertEqual(result.stdout, b"0\n0\n1\n0\n1\n")
+        self.assertEqual(result.stderr, b"T\n" * 5)
+
+    def test_backgrounded_timed_job_reports_when_it_ends(self):
+        for body in ("time ( sleep 0.3 ) &", "time sleep 0.3 &"):
+            result = run_shell(f"TIMEFORMAT=T\n{body}\necho after\nwait\necho done")
+            self.assertEqual(result.stdout, b"after\ndone\n")
+            self.assertEqual(result.stderr, b"T\n")
+            # The report arrives after `echo after`, not before it.
+            merged = subprocess.run(
+                [str(SHELL), "--no-config", "-c", f"TIMEFORMAT=T\n{body}\necho after\nwait"],
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=10, check=False,
+            )
+            self.assertEqual(merged.stdout, b"after\nT\n")
+
     def test_check_accepts_new_syntax_without_running_it(self):
         with tempfile.TemporaryDirectory(prefix="wsh-control-") as temp_dir:
             marker = pathlib.Path(temp_dir) / "marker"

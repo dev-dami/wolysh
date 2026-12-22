@@ -15,7 +15,11 @@ import subprocess
 import tempfile
 import termios
 import time
+import sys
 import unittest
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from editor_render_test import Screen  # noqa: E402
 
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -54,13 +58,26 @@ class Session:
             os.execve(str(SHELL), ["wsh"], full_env)
             os._exit(127)
         self.buf = b""
+        # Everything wsh wrote, never cleared, for `screen_text`.
+        self.stream = b""
         if not self.read_until(PROMPT):
             raise AssertionError(f"no prompt: {self.buf!r}")
 
-    def read_until(self, needle, timeout=TIMEOUT, plain=False):
+    def screen_text(self):
+        """What the terminal shows: the whole stream replayed on a screen.
+        The editor redraws only the cells that changed, so a line is never
+        written in one piece and the output cannot be searched as text."""
+        screen = Screen(80, 24)
+        screen.feed(self.stream)
+        return "\n".join("".join(row) for row in screen.grid).encode()
+
+    def read_until(self, needle, timeout=TIMEOUT, plain=False, screen=False):
         deadline = time.time() + timeout
         while True:
-            haystack = strip_ansi(self.buf).replace(b"\r", b"") if plain else self.buf
+            if screen:
+                haystack = self.screen_text()
+            else:
+                haystack = strip_ansi(self.buf).replace(b"\r", b"") if plain else self.buf
             if needle in haystack:
                 return True
             remaining = deadline - time.time()
@@ -75,6 +92,7 @@ class Session:
                 if not chunk:
                     return False
                 self.buf += chunk
+                self.stream += chunk
 
     def drain(self, duration=0.4):
         deadline = time.time() + duration
@@ -89,6 +107,7 @@ class Session:
             if not chunk:
                 return
             self.buf += chunk
+            self.stream += chunk
 
     def send(self, data):
         os.write(self.fd, data if isinstance(data, bytes) else data.encode())
@@ -155,22 +174,25 @@ class EditorTests(unittest.TestCase):
 
     def test_kill_ring_alt_d_and_yank(self):
         s = self.session()
+        # Each step waits for the next prompt: keys sent while the previous
+        # command is still running are echoed by the cooked terminal (^Y)
+        # instead of reaching the editor.
         # Ctrl-A, Alt-F past "echo", Alt-D kills " alpha" forward, Ctrl-E,
         # Ctrl-Y yanks it back at the end.
         s.buf = b""
         s.send(b"echo alpha beta\x01\x1bf\x1bd\x05\x19\r")
-        self.assertTrue(s.read_until(b"beta alpha\n", plain=True), s.plain()[-300:])
+        self.assertTrue(s.read_until(b"beta alpha\n" + PROMPT, plain=True), s.plain()[-300:])
 
         # Alt-D at the start of the line kills forward, not backward.
         s.buf = b""
         s.send(b"Xecho kept\x01\x1bdecho\r")
-        self.assertTrue(s.read_until(b"\nkept\n", plain=True), s.plain()[-300:])
+        self.assertTrue(s.read_until(b"\nkept\n" + PROMPT, plain=True), s.plain()[-300:])
 
         # Ctrl-W twice builds one kill ("one two"); Ctrl-Y yanks it and Alt-Y
         # rotates to the older kill "Xecho".
         s.buf = b""
         s.send(b"echo one two\x17\x17\x19\x1by\r")
-        self.assertTrue(s.read_until(b"\nXecho\n", plain=True), s.plain()[-300:])
+        self.assertTrue(s.read_until(b"\nXecho\n" + PROMPT, plain=True), s.plain()[-300:])
 
     def test_yank_last_argument_walks_history(self):
         s = self.session()
@@ -214,7 +236,7 @@ class EditorTests(unittest.TestCase):
         self.assertTrue(s.run("complete -W 'zebra zulu' mycmd", PROMPT))
         s.buf = b""
         s.send(b"mycmd zeb\t")
-        self.assertTrue(s.read_until(b"mycmd zebra ", plain=True), s.plain()[-300:])
+        self.assertTrue(s.read_until(b"mycmd zebra ", screen=True), s.screen_text()[-300:])
         s.send(b"\x15")
         self.assertTrue(s.run("complete -p mycmd", b"complete -W 'zebra zulu' mycmd\n"))
 
@@ -232,7 +254,7 @@ class EditorTests(unittest.TestCase):
         s = self.session(cwd=directory)
         s.buf = b""
         s.send(b"make dep\t")
-        self.assertTrue(s.read_until(b"make deploy-prod ", plain=True), s.plain()[-300:])
+        self.assertTrue(s.read_until(b"make deploy-prod ", screen=True), s.screen_text()[-300:])
 
     @unittest.skipUnless(shutil.which("git"), "git is not installed")
     def test_git_subcommands_and_branches(self):
@@ -285,6 +307,58 @@ class EditorTests(unittest.TestCase):
         s.send(b"echo plain | cat")
         s.drain(0.4)
         self.assertIsNone(re.search(rb"\x1b\[[0-9;]*3[0-9]m", s.buf), s.buf[-300:])
+        s.send(b"\x15")
+
+
+    ABBR_CONFIG = 'let prompt = "wsh>"\nabbr -a ee echo expanded-ok\n'
+
+    def test_abbreviation_expands_on_space(self):
+        s = self.session(config=self.ABBR_CONFIG)
+        s.buf = b""
+        s.send(b"ee ")
+        self.assertTrue(s.read_until(b"echo expanded-ok ", plain=True), s.plain()[-300:])
+        s.send(b"\x15")
+
+    def test_abbreviation_expands_on_enter_and_history_keeps_it(self):
+        s = self.session(config=self.ABBR_CONFIG)
+        self.assertTrue(s.run("ee", b"\nexpanded-ok\n"), s.plain()[-300:])
+        s.buf = b""
+        s.send(b"history\r")
+        self.assertTrue(s.read_until(b"echo expanded-ok", plain=True), s.plain()[-300:])
+        self.assertNotRegex(s.plain().decode(), r"\d\s+ee\n")
+
+    def test_abbreviation_expands_after_a_pipe_only_in_command_position(self):
+        s = self.session(config=self.ABBR_CONFIG)
+        s.buf = b""
+        s.send(b"echo hi | ee ")
+        self.assertTrue(s.read_until(b"echo hi | echo expanded-ok ", screen=True), s.screen_text()[-300:])
+        s.send(b"\x15")
+        s.buf = b""
+        s.send(b"echo ee ")
+        s.drain(0.4)
+        self.assertNotIn(b"expanded-ok", s.plain())
+        s.send(b"\x15")
+
+    def test_quoted_abbreviation_does_not_expand(self):
+        s = self.session(config=self.ABBR_CONFIG)
+        s.buf = b""
+        s.send(b"'ee' ")
+        s.drain(0.4)
+        self.assertNotIn(b"expanded-ok", s.plain())
+        s.send(b"\x15")
+        s.buf = b""
+        s.send(b"\\ee ")
+        s.drain(0.4)
+        self.assertNotIn(b"expanded-ok", s.plain())
+        s.send(b"\x15")
+
+    def test_undo_restores_an_expanded_abbreviation(self):
+        s = self.session(config=self.ABBR_CONFIG)
+        s.send(b"ee ")
+        self.assertTrue(s.read_until(b"echo expanded-ok ", plain=True))
+        s.buf = b""
+        s.send(b"\x1fX")
+        self.assertTrue(s.read_until(b"eeX", plain=True), s.plain()[-300:])
         s.send(b"\x15")
 
 

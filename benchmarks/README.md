@@ -64,6 +64,67 @@ Inspect the source before extending claims to another workload, architecture,
 or machine. In particular, CPU-bound external tools, disk, and network delays
 can dominate shell overhead.
 
+## Interactive latency
+
+`shell_bench.py` measures script speed. What a person feels instead is the time
+between a key and the screen, which `benchmarks/ux_bench.py` measures through a
+real pty:
+
+```sh
+zig build -Doptimize=ReleaseFast
+python3 benchmarks/ux_bench.py --runs 15 --json ux.json
+python3 benchmarks/ux_bench.py --runs 15 --compare fish,zsh,bash
+```
+
+The harness builds a private `HOME`, `XDG_CONFIG_HOME`, `XDG_DATA_HOME`,
+`XDG_CACHE_HOME` and `XDG_RUNTIME_DIR`, seeds `--history` (default 5000)
+entries in wsh's history file, and fills one directory with `--files` (default
+2000) files whose names share a prefix. Each run starts a fresh shell at 24x80
+in that directory with `--no-config`, so a run measures one shell from its first
+prompt to its first Tab. `--warmup` runs (default 1) are discarded, and `--runs`
+(default 15) are reported. `--wsh PATH` measures another binary, such as an
+extracted release; `--compare` measures the listed shells with the same
+keystrokes and directory and skips the ones that are not installed.
+
+| Metric | Meaning | Target |
+| --- | --- | --- |
+| `startup` | fork and exec to the first prompt | - |
+| `keystroke` | one printable byte of `git status` until it is drawn; the median of the ten keystrokes | < 8 ms |
+| `suggestion` | after the last byte of a typed history prefix, until the dim inline suggestion is drawn | < 15 ms |
+| `completion_cold` | the first Tab of a fresh shell on `cat fl-1`, until the candidate list is drawn: 1,000 matches, directory not yet read | < 50 ms |
+| `completion_warm` | the second Tab, redrawing the open menu | < 50 ms |
+| `render_bytes` | bytes the shell writes for one keystroke | - |
+| `full_clears` | erase-line and erase-display sequences per keystroke, a flicker proxy | - |
+
+The table prints the median, p95 and max over the runs, and the verdict compares
+the median with the target. p95 and max are reported rather than judged: one
+scheduling hiccup should not fail a run, but a slow tail should not be invisible
+either. A metric without a target is measured and reported with no verdict, and
+one that never arrived (an uninstalled shell's missing history, bash's readline
+listing only on the second Tab) shows as `-`. `--json` writes every sample,
+along with the parameters, versions, binary checksums and the targets.
+
+History is wsh's own format, so `suggestion` is measured for wsh only. The other
+shells are measured with `--compare` for startup, keystroke echo and Tab, which
+need no seeded state.
+
+### Noise caveats
+
+These are wall-clock measurements through a pty on the machine that runs them.
+Python's scheduling, the pty round trip, CPU frequency changes and other
+processes on the machine all land inside a sample, and single keystrokes vary
+by several milliseconds between runs; the medians do not. Read them as what this
+machine did in this run: run the benchmark back to back when comparing two
+binaries, and never against numbers recorded on another machine. The targets are
+only meaningful on an otherwise idle machine: with other load on the box, a
+keystroke stalls for tens of milliseconds and the verdicts describe the box
+rather than the shell. Timings include fork and exec for `startup` and the
+shell's own write for the rest, but not the terminal emulator, which renders a
+frame late by its own latency. Measured values are also workload-specific: a
+prefix that matches many history entries, a cold page cache or a slow external
+completion helper is slower than what is seeded here. Run it with nothing
+else heavy on the machine, as with `shell_bench.py`.
+
 ## Recorded local run
 
 Measured on 2026-10-04 on Linux x86_64 with glibc 2.44, Bash 5.3.15,

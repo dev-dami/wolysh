@@ -7,6 +7,10 @@
 //! status. The supervisor holds an exclusive `flock` on the run directory
 //! for as long as it lives, so a reader can tell a running run from one whose
 //! supervisor died (`lost`) without trusting a pid that may have been reused.
+//! Only a supervisor ever holds that lock: sweeps and `run rm` serialise on
+//! a lock on the runs directory and just probe a run's lock, so they never
+//! make a dead run look live. `run kill` also checks that the supervisor in
+//! the meta data is still that process before it signals the group.
 //! Every other subcommand reads or signals through the files directly.
 
 const std = @import("std");
@@ -47,6 +51,9 @@ pub const Meta = struct {
     pid: ?i32 = null,
     pgid: ?i32 = null,
     supervisor: ?i32 = null,
+    /// The supervisor's start time (`/proc/<pid>/stat` field 22), so
+    /// `run kill` can tell it from a later process that reused its pid.
+    supervisor_start: ?u64 = null,
     /// The session holding every process of the run, background jobs too.
     sid: ?i32 = null,
     started_ms: i64 = 0,
@@ -110,7 +117,7 @@ fn decodeMeta(arena: std.mem.Allocator, bytes: []const u8) ?Meta {
 fn writeMeta(arena: std.mem.Allocator, dir: []const u8, meta: Meta) bool {
     const path = std.fmt.allocPrint(arena, "{s}/meta.json", .{dir}) catch return false;
     const bytes = encodeMeta(arena, meta) catch return false;
-    return state.writeAtomic(arena, path, bytes);
+    return state.publish(arena, path, bytes);
 }
 
 /// Loads `<runs>/<name>`. Null when the run does not exist or has not
@@ -158,29 +165,93 @@ pub fn loadAll(arena: std.mem.Allocator, runs: [:0]const u8) []Run {
     return list.items;
 }
 
-/// Deletes finished runs older than `ttl_ms`. With `persist_lost`, also
-/// records `lost` for runs whose supervisor died without writing a status.
-/// Returns the runs that are left, oldest first.
-pub fn sweep(arena: std.mem.Allocator, runs: [:0]const u8, ttl_ms: i64, persist_lost: bool) []Run {
+/// A finished run bound for a sweep or `run rm`, with its meta data reread
+/// once its supervisor was seen to be gone. `fd` holds the runs directory's
+/// lock; closing it releases the lock.
+const Locked = struct { fd: i32, meta: Meta };
+
+/// Binds an act on a previously loaded run to that run. Takes the runs
+/// directory's lock, so no other sweep or `run rm` is acting, then opens the
+/// run's directory and checks through it that the meta data still describes
+/// `run` and that no supervisor holds the run's lock. It only probes that
+/// lock: holding it would make the run look live to every reader, and `run
+/// kill` would then signal a group nobody supervises. The meta data is read
+/// once more after the probe, since a supervisor writes its final record
+/// before its exit frees the lock. Null when the run is live, gone, or the
+/// name now belongs to another run, so a stale load never deletes or rewrites
+/// a successor. Nothing takes a freed run lock again, and a directory is only
+/// replaced once removed, which needs the lock this holds. A new run holds
+/// its lock before it writes meta data, so a directory with none yet is
+/// skipped before the probe could get in the supervisor's way. The caller
+/// acts on the returned meta data, not on the earlier load, then closes the fd.
+/// With `block` false a busy runs directory lock gives null at once.
+fn lockLoaded(arena: std.mem.Allocator, run: Run, block: bool) ?Locked {
+    const runs = arena.dupeZ(u8, std.fs.path.dirname(run.dir) orelse return null) catch return null;
+    const lock_fd = state.openDirFd(runs) orelse return null;
+    if (if (block) state.lockWait(lock_fd) else state.tryLock(lock_fd)) {
+        if (state.openDirFd(run.dir)) |fd| {
+            defer _ = linux.close(fd);
+            const path = std.fmt.allocPrintSentinel(arena, "/proc/self/fd/{d}/meta.json", .{fd}, 0) catch null;
+            if (path) |p| {
+                if (readMetaFile(arena, p)) |first| {
+                    if (sameRun(run.meta, first) and !state.lockHeld(fd)) {
+                        if (readMetaFile(arena, p)) |now_meta| {
+                            if (sameRun(run.meta, now_meta)) return .{ .fd = lock_fd, .meta = now_meta };
+                        }
+                    }
+                }
+            }
+        }
+    }
+    _ = linux.close(lock_fd);
+    return null;
+}
+
+/// Deletes `run`'s directory if it is still that run and not live.
+fn removeLoaded(arena: std.mem.Allocator, run: Run, block: bool) bool {
+    const held = lockLoaded(arena, run, block) orelse return false;
+    defer _ = linux.close(held.fd);
+    return state.removeTree(arena, run.dir);
+}
+
+/// Deletes finished runs that ended at least `ttl_ms` ago, and records
+/// `lost` for runs whose supervisor died without writing a status. A finished
+/// run with no recorded end (its supervisor died, or its final publication
+/// failed) is given one now and kept: neither its start nor its last output
+/// says when it ended, and a quiet run must still be kept for the whole
+/// interval. Returns the runs that are left, oldest first. With `block` false
+/// (the daemon, whose event loop must not stall behind a paused CLI holding
+/// the runs directory lock) a run whose lock is busy is left for a later pass.
+pub fn sweep(arena: std.mem.Allocator, runs: [:0]const u8, ttl_ms: i64, block: bool) []Run {
     const now = state.nowMs();
     const all = loadAll(arena, runs);
     var kept: usize = 0;
     for (all) |run| {
         if (run.state.finished()) {
-            if (run.state == .lost and persist_lost and !std.mem.eql(u8, run.meta.state, "lost")) {
-                var meta = run.meta;
-                meta.state = "lost";
-                meta.ended_ms = now;
-                _ = writeMeta(arena, run.dir, meta);
-            } else {
-                const ended = run.meta.ended_ms orelse run.meta.started_ms;
-                if (now - ended >= ttl_ms and state.removeTree(arena, run.dir)) continue;
-            }
+            if (run.meta.ended_ms) |ended| {
+                if (now - ended >= ttl_ms and removeLoaded(arena, run, block)) continue;
+            } else recordEnd(arena, run, now, block);
         }
         all[kept] = run;
         kept += 1;
     }
     return all[0..kept];
+}
+
+/// Gives a finished `run` that had no recorded end the end `now`, and
+/// `"state":"lost"` if no status was recorded either. The change is made to
+/// the meta data reread under the lock, and only if that copy still has no
+/// end, so a concurrent sweep's earlier stamp (or a supervisor's final record
+/// that landed after the load) is kept. A failed write leaves the end
+/// unknown, so a later sweep tries again rather than expiring the run.
+fn recordEnd(arena: std.mem.Allocator, run: Run, now: i64, block: bool) void {
+    const held = lockLoaded(arena, run, block) orelse return;
+    defer _ = linux.close(held.fd);
+    if (held.meta.ended_ms != null) return;
+    var meta = held.meta;
+    meta.ended_ms = now;
+    if (meta.status == null) meta.state = "lost";
+    _ = writeMeta(arena, run.dir, meta);
 }
 
 fn ttlMs(ctx: Context) i64 {
@@ -332,7 +403,7 @@ fn start(ctx: Context, args: []const []const u8) u8 {
     const arena = ctx.arena;
     const root = state.ensureDir(ctx, "run") orelse return 1;
     const runs = state.ensureSubdir(ctx, root, "runs", "run") orelse return 1;
-    _ = sweep(arena, runs, ttlMs(ctx), false);
+    _ = sweep(arena, runs, ttlMs(ctx), true);
 
     const command_text = joinWords(arena, options.words) catch return 1;
     var name: []const u8 = undefined;
@@ -443,17 +514,23 @@ fn supervise(launch: *const Launch) noreturn {
     if (pair) |p| pty.plainNewlines(p.slave);
     var sync: [2]i32 = undefined;
     if (linux.errno(linux.pipe2(&sync, .{ .CLOEXEC = true })) != .SUCCESS) linux.exit(1);
+    // The worker waits on `go` until the meta data is published, so a run
+    // the launcher reports as not started never ran any of its command.
+    var go: [2]i32 = undefined;
+    if (linux.errno(linux.pipe2(&go, .{ .CLOEXEC = true })) != .SUCCESS) linux.exit(1);
 
     const rc = linux.fork();
     if (linux.errno(rc) != .SUCCESS) linux.exit(1);
     if (rc == 0) {
         _ = linux.close(sync[0]);
+        _ = linux.close(go[1]);
         _ = linux.close(ready_fd);
         _ = linux.close(dir_fd);
-        work(launch, log_fd, pair, sync[1]);
+        work(launch, log_fd, pair, sync[1], go[0]);
     }
     const pid: i32 = @intCast(rc);
     _ = linux.close(sync[1]);
+    _ = linux.close(go[0]);
     if (pair == null) sys.setpgid(pid, pid);
     if (pair) |p| _ = linux.close(p.slave);
     // The worker reports once it leads its own group, so `run kill` cannot
@@ -471,15 +548,19 @@ fn supervise(launch: *const Launch) noreturn {
         .pid = pid,
         .pgid = pid,
         .supervisor = linux.getpid(),
+        .supervisor_start = if (state.processIds(linux.getpid())) |ids| ids.start else null,
         .sid = if (pair != null) pid else state.getsid(),
         .started_ms = launch.started_ms,
         .session = launch.session,
         .tty = launch.tty,
     };
     if (!writeMeta(arena, launch.dir, meta)) {
+        // Closing `go` unwritten makes the worker exit before the command.
         proc.signalGroup(pid, .KILL);
         linux.exit(1);
     }
+    _ = sys.writeAll(go[1], "g");
+    _ = linux.close(go[1]);
     _ = sys.writeAll(ready_fd, "r");
     _ = linux.close(ready_fd);
 
@@ -517,7 +598,7 @@ fn relay(master: i32, log_fd: i32, pid: i32) ?proc.Status {
     return finished orelse proc.waitPid(pid, 0);
 }
 
-fn work(launch: *const Launch, log_fd: i32, pair: ?pty.Pair, sync_fd: i32) noreturn {
+fn work(launch: *const Launch, log_fd: i32, pair: ?pty.Pair, sync_fd: i32, go_fd: i32) noreturn {
     if (pair) |p| {
         _ = sys.setsid();
         _ = pty.makeControlling(p.slave);
@@ -533,6 +614,11 @@ fn work(launch: *const Launch, log_fd: i32, pair: ?pty.Pair, sync_fd: i32) noret
     _ = linux.close(log_fd);
     _ = sys.writeAll(sync_fd, "w");
     _ = linux.close(sync_fd);
+    // End of file instead of a byte means the meta data was not published
+    // and the launcher reports that the run did not start, so nothing runs.
+    var go: [1]u8 = undefined;
+    if (sys.readAll(go_fd, &go) != 1) linux.exit(1);
+    _ = linux.close(go_fd);
     proc.resetSignals();
 
     const ctx = launch.ctx;
@@ -601,7 +687,7 @@ fn status(ctx: Context, args: []const []const u8) u8 {
         return 0;
     }
     const runs = runsDir(ctx) orelse return 0;
-    const all = sweep(ctx.arena, runs, ttlMs(ctx), false);
+    const all = sweep(ctx.arena, runs, ttlMs(ctx), true);
     if (!json and all.len != 0) ctx.out("NAME             STATE    STATUS  ELAPSED        BYTES  COMMAND\n");
     for (all) |run| {
         if (json) printJson(ctx, run, now) else printRow(ctx, run, now);
@@ -740,6 +826,22 @@ fn wait(ctx: Context, args: []const []const u8) u8 {
     const log_path = std.fmt.allocPrintSentinel(arena, "{s}/output.log", .{run.dir}, 0) catch return 1;
     var scanner = LineScanner{ .fd = sys.openRead(log_path) orelse -1 };
     defer if (scanner.fd >= 0) sys.closeFd(scanner.fd);
+    const runs = runsDir(ctx) orelse return 1;
+    // The log is opened by name after the meta data was read, so the run
+    // may have expired and its name been reused in between. A run's meta
+    // data is never rewritten under another directory, so if a fresh read
+    // still names the same run, the log opened before it is that run's.
+    if (matcher != null and scanner.fd >= 0) {
+        const check = load(arena, runs, run_name) orelse {
+            ctx.errFmt("wsh: run: {s}: removed while waiting\n", .{run_name});
+            return 1;
+        };
+        if (!sameRun(run.meta, check.meta)) {
+            ctx.errFmt("wsh: run: {s}: removed while waiting\n", .{run_name});
+            return 1;
+        }
+        run = check;
+    }
 
     // inotify wakes the wait on new output or a rewritten `meta.json`; the
     // poll timeout still catches a supervisor that dies without writing. The
@@ -749,8 +851,7 @@ fn wait(ctx: Context, args: []const []const u8) u8 {
     var watch_tried = false;
     defer if (notify >= 0) sys.closeFd(notify);
 
-    const deadline = if (timeout_ms) |ms| state.monotonicMs() + ms else null;
-    const runs = runsDir(ctx) orelse return 1;
+    const deadline = if (timeout_ms) |ms| state.deadlineAfterMs(ms) else null;
     while (true) {
         if (matcher) |*m| {
             if (scanner.fd >= 0) {
@@ -788,10 +889,17 @@ fn wait(ctx: Context, args: []const []const u8) u8 {
             }
         } else state.sleepMs(@intCast(@min(wait_ms, 50)));
         if (interrupted(ctx)) return 130;
-        run = load(arena, runs, run_name) orelse {
+        const next = load(arena, runs, run_name) orelse {
             ctx.errFmt("wsh: run: {s}: removed while waiting\n", .{run_name});
             return 1;
         };
+        // The run may expire and its name be reused while this waits: the
+        // replacement's status and end say nothing about the run waited for.
+        if (!sameRun(run.meta, next.meta)) {
+            ctx.errFmt("wsh: run: {s}: removed while waiting\n", .{run_name});
+            return 1;
+        }
+        run = next;
     }
 
     if (matcher) |*m| {
@@ -811,6 +919,13 @@ fn wait(ctx: Context, args: []const []const u8) u8 {
         return if (run.exitStatus() != 0) run.exitStatus() else 1;
     }
     return run.exitStatus();
+}
+
+/// True when two reads of a run's meta data describe the same run: a run
+/// keeps its start time and supervisor for life, and a new run under the
+/// same name gets new ones.
+fn sameRun(a: Meta, b: Meta) bool {
+    return a.started_ms == b.started_ms and std.meta.eql(a.supervisor, b.supervisor);
 }
 
 /// Ctrl-C in an interactive shell ends a blocking `run wait`.
@@ -1110,7 +1225,10 @@ fn kill(ctx: Context, args: []const []const u8) u8 {
         ctx.errFmt("wsh: run: {s}: not running\n", .{run_name});
         return 1;
     }
-    const pgid = run.meta.pgid orelse return 1;
+    const pgid = liveGroup(run.meta) orelse {
+        ctx.errFmt("wsh: run: {s}: not running; its supervisor is gone\n", .{run_name});
+        return 1;
+    };
     const err = proc.sendSignal(-pgid, sig);
     if (err != .SUCCESS) {
         ctx.errFmt("wsh: run: {s}: {s}\n", .{ run_name, proc.errorText(err) });
@@ -1121,6 +1239,48 @@ fn kill(ctx: Context, args: []const []const u8) u8 {
     return 0;
 }
 
+/// The process group of a running run, or null unless the supervisor named
+/// in `meta` is still the process that started the run. A held run lock alone
+/// does not prove that, and a pid or group id may have been reused since. A
+/// pidfd pins the supervisor while `/proc` is read: if it is still alive
+/// afterwards, what was read was its. The group leader need not be alive: a
+/// `--tty` worker can exit while a descendant still writes, and the leader is
+/// then a zombie, or reaped while the supervisor drains the output. A group
+/// id is not reused while any process is in that group, so only a live
+/// leader that is not the supervisor's child (a reused pid) is refused.
+/// Where pidfds are unavailable (ENOSYS, or EPERM under a sandbox), the
+/// held run lock is taken as proof of life, as before pidfds were used.
+fn liveGroup(meta: Meta) ?i32 {
+    const supervisor = meta.supervisor orelse return null;
+    const pgid = meta.pgid orelse return null;
+    if (supervisor <= 0 or pgid <= 0) return null;
+    const rc = linux.pidfd_open(supervisor, 0);
+    const pidfd: ?i32 = switch (linux.errno(rc)) {
+        .SUCCESS => @intCast(rc),
+        .NOSYS, .PERM => null,
+        else => return null,
+    };
+    defer if (pidfd) |fd| {
+        _ = linux.close(fd);
+    };
+    const ids = state.processIds(supervisor) orelse return null;
+    if (meta.supervisor_start) |recorded| {
+        if (ids.start != recorded) return null;
+    }
+    if (state.processStat(pgid)) |leader| {
+        if (leader.parent != supervisor or leader.group != pgid) return null;
+    }
+    if (pidfd) |fd| {
+        // Signal 0 checks that the pinned supervisor has not exited meanwhile.
+        const alive = linux.syscall4(.pidfd_send_signal, @as(usize, @bitCast(@as(isize, fd))), 0, 0, 0);
+        switch (linux.errno(alive)) {
+            .SUCCESS, .NOSYS, .PERM => {},
+            else => return null,
+        }
+    }
+    return pgid;
+}
+
 fn remove(ctx: Context, args: []const []const u8) u8 {
     if (args.len == 0) return usageError(ctx);
     var result: u8 = 0;
@@ -1129,24 +1289,14 @@ fn remove(ctx: Context, args: []const []const u8) u8 {
             result = 1;
             continue;
         };
-        // The exclusive lock proves no supervisor is left. A reader holds a
-        // shared lock only for a moment, so try a few times.
-        const fd = state.openDirFd(run.dir) orelse {
+        // The probe of the run's lock proves no supervisor is left, and the
+        // reload proves the name still belongs to the run just loaded.
+        const held = lockLoaded(ctx.arena, run, true) orelse {
+            ctx.errFmt("wsh: run: {s}: still running or replaced; use `run kill {s}` first\n", .{ name, name });
             result = 1;
             continue;
         };
-        defer _ = linux.close(fd);
-        var locked = false;
-        for (0..5) |_| {
-            locked = state.tryLock(fd);
-            if (locked) break;
-            state.sleepMs(2);
-        }
-        if (!locked) {
-            ctx.errFmt("wsh: run: {s}: still running; use `run kill {s}` first\n", .{ name, name });
-            result = 1;
-            continue;
-        }
+        defer _ = linux.close(held.fd);
         if (!state.removeTree(ctx.arena, run.dir)) {
             ctx.errFmt("wsh: run: {s}: cannot remove {s}\n", .{ name, run.dir });
             result = 1;
@@ -1240,4 +1390,207 @@ test "head and tail find line boundaries" {
     try testing.expectEqual(@as(u64, 4), tailStart(fd, 14, 2));
     try testing.expectEqual(@as(u64, 0), tailStart(fd, 14, 5));
     try testing.expectEqual(@as(u64, 8), tailStart(fd, 13, 1));
+}
+
+test "a finished run without an end time is kept for the whole interval" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const runs = try std.fmt.allocPrintSentinel(arena, "/tmp/wsh-runs-{d}-endms", .{linux.getpid()}, 0);
+    _ = state.removeTree(arena, runs);
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.mkdirat(linux.AT.FDCWD, runs.ptr, 0o700)));
+    defer _ = state.removeTree(arena, runs);
+    const dir = try std.fmt.allocPrintSentinel(arena, "{s}/quiet", .{runs}, 0);
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.mkdirat(linux.AT.FDCWD, dir.ptr, 0o700)));
+    const now = state.nowMs();
+    // Started a day ago, wrote nothing, and its final record never landed:
+    // the supervisor is gone (no lock), so the run is lost.
+    const meta = Meta{ .name = "quiet", .command = "x", .cwd = "/", .pid = 1, .pgid = 1, .started_ms = now - 86_400_000 };
+    try std.testing.expect(writeMeta(arena, dir, meta));
+    try std.testing.expectEqual(@as(usize, 1), sweep(arena, runs, 3_600_000, true).len);
+    const after = load(arena, runs, "quiet").?;
+    try std.testing.expect(after.meta.ended_ms.? >= now);
+    try std.testing.expectEqualStrings("lost", after.meta.state);
+    // Its end is now recorded, so expiry counts from there.
+    try std.testing.expectEqual(@as(usize, 1), sweep(arena, runs, 3_600_000, true).len);
+    try std.testing.expectEqual(@as(usize, 0), sweep(arena, runs, 0, true).len);
+}
+
+test "a sweep leaves a run alone when its directory now holds a different run" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const runs = try std.fmt.allocPrintSentinel(arena, "/tmp/wsh-runs-{d}-reuse", .{linux.getpid()}, 0);
+    _ = state.removeTree(arena, runs);
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.mkdirat(linux.AT.FDCWD, runs.ptr, 0o700)));
+    defer _ = state.removeTree(arena, runs);
+    const dir = try std.fmt.allocPrintSentinel(arena, "{s}/job", .{runs}, 0);
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.mkdirat(linux.AT.FDCWD, dir.ptr, 0o700)));
+    const old = Meta{ .name = "job", .command = "x", .cwd = "/", .pid = 1, .pgid = 1, .supervisor = 1, .started_ms = 1000, .ended_ms = 2000, .status = 0, .state = "exited" };
+    try std.testing.expect(writeMeta(arena, dir, old));
+    const loaded = loadAll(arena, runs);
+    try std.testing.expectEqual(@as(usize, 1), loaded.len);
+    // Another actor removes that run and a new one takes the name.
+    try std.testing.expect(state.removeTree(arena, dir));
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.mkdirat(linux.AT.FDCWD, dir.ptr, 0o700)));
+    // A directory with no meta data yet (a run being created) is skipped.
+    try std.testing.expect(!removeLoaded(arena, loaded[0], true));
+    var fresh = old;
+    fresh.started_ms = 5000;
+    fresh.supervisor = 2;
+    fresh.ended_ms = null;
+    fresh.status = null;
+    fresh.state = "running";
+    try std.testing.expect(writeMeta(arena, dir, fresh));
+    try std.testing.expect(!removeLoaded(arena, loaded[0], true));
+    try std.testing.expect(lockLoaded(arena, loaded[0], true) == null);
+    const after = load(arena, runs, "job").?;
+    try std.testing.expectEqual(@as(i64, 5000), after.meta.started_ms);
+    try std.testing.expect(after.meta.ended_ms == null);
+}
+
+test "a sweep keeps an end another sweep recorded after its load" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const runs = try std.fmt.allocPrintSentinel(arena, "/tmp/wsh-runs-{d}-race", .{linux.getpid()}, 0);
+    _ = state.removeTree(arena, runs);
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.mkdirat(linux.AT.FDCWD, runs.ptr, 0o700)));
+    defer _ = state.removeTree(arena, runs);
+    const dir = try std.fmt.allocPrintSentinel(arena, "{s}/orphan", .{runs}, 0);
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.mkdirat(linux.AT.FDCWD, dir.ptr, 0o700)));
+    const meta = Meta{ .name = "orphan", .command = "x", .cwd = "/", .pid = 1, .pgid = 1, .supervisor = 1, .started_ms = 1000 };
+    try std.testing.expect(writeMeta(arena, dir, meta));
+    // Two sweeps both load the run with no end.
+    const first = load(arena, runs, "orphan").?;
+    const second = load(arena, runs, "orphan").?;
+    try std.testing.expect(first.meta.ended_ms == null and second.meta.ended_ms == null);
+    recordEnd(arena, first, 5000, true);
+    // The second, with its stale load and a later clock, keeps the first end.
+    recordEnd(arena, second, 9000, true);
+    const after = load(arena, runs, "orphan").?;
+    try std.testing.expectEqual(@as(i64, 5000), after.meta.ended_ms.?);
+    try std.testing.expectEqualStrings("lost", after.meta.state);
+}
+
+test "a sweep acting on an orphan never makes it look running" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const runs = try std.fmt.allocPrintSentinel(arena, "/tmp/wsh-runs-{d}-probe", .{linux.getpid()}, 0);
+    _ = state.removeTree(arena, runs);
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.mkdirat(linux.AT.FDCWD, runs.ptr, 0o700)));
+    defer _ = state.removeTree(arena, runs);
+    const dir = try std.fmt.allocPrintSentinel(arena, "{s}/orphan", .{runs}, 0);
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.mkdirat(linux.AT.FDCWD, dir.ptr, 0o700)));
+    // Its supervisor died before recording a status.
+    const meta = Meta{ .name = "orphan", .command = "x", .cwd = "/", .pid = 1, .pgid = 1, .supervisor = 1, .started_ms = 1000 };
+    try std.testing.expect(writeMeta(arena, dir, meta));
+    const loaded = load(arena, runs, "orphan").?;
+    try std.testing.expectEqual(State.lost, loaded.state);
+    // While a sweep holds the run, a concurrent reader still sees it lost.
+    const held = lockLoaded(arena, loaded, true).?;
+    try std.testing.expectEqual(State.lost, load(arena, runs, "orphan").?.state);
+    _ = linux.close(held.fd);
+    // A run whose lock is held (as by its supervisor) is left alone.
+    const dir_fd = state.openDirFd(dir).?;
+    defer _ = linux.close(dir_fd);
+    try std.testing.expect(state.tryLock(dir_fd));
+    try std.testing.expectEqual(State.running, load(arena, runs, "orphan").?.state);
+    try std.testing.expect(lockLoaded(arena, loaded, true) == null);
+}
+
+test "run kill signals a group only through its live supervisor" {
+    const self_pid = linux.getpid();
+    const self_start = state.processIds(self_pid).?.start.?;
+    const base = Meta{ .name = "k", .command = "x", .cwd = "/", .started_ms = 1 };
+    const child_rc = linux.fork();
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(child_rc));
+    if (child_rc == 0) {
+        sys.setpgid(0, 0);
+        while (true) _ = linux.pause();
+    }
+    const child: i32 = @intCast(child_rc);
+    defer {
+        _ = linux.kill(child, .KILL);
+        _ = proc.waitPid(child, 0);
+    }
+    sys.setpgid(child, child);
+
+    var live = base;
+    live.supervisor = self_pid;
+    live.supervisor_start = self_start;
+    live.pgid = child;
+    try std.testing.expectEqual(@as(?i32, child), liveGroup(live));
+    // A supervisor pid now held by another process (a different start).
+    var reused = live;
+    reused.supervisor_start = self_start + 1;
+    try std.testing.expect(liveGroup(reused) == null);
+    // A group whose leader is not the supervisor's child.
+    var stranger = live;
+    stranger.pgid = self_pid;
+    try std.testing.expect(liveGroup(stranger) == null);
+    // A supervisor that no longer exists.
+    var gone = live;
+    gone.supervisor = std.math.maxInt(i32);
+    gone.supervisor_start = null;
+    try std.testing.expect(liveGroup(gone) == null);
+    try std.testing.expect(liveGroup(base) == null);
+}
+
+test "run kill accepts a zombie or reaped leader while its supervisor lives" {
+    const self_pid = linux.getpid();
+    const child_rc = linux.fork();
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(child_rc));
+    if (child_rc == 0) {
+        // The leader leaves a member of its group behind and exits.
+        sys.setpgid(0, 0);
+        if (linux.fork() == 0) {
+            while (true) _ = linux.pause();
+        }
+        linux.exit(0);
+    }
+    const child: i32 = @intCast(child_rc);
+    sys.setpgid(child, child);
+    var reaped = false;
+    defer {
+        _ = linux.kill(-child, .KILL);
+        if (!reaped) _ = proc.waitPid(child, 0);
+    }
+    var tries: usize = 0;
+    while (tries < 2000) : (tries += 1) {
+        if (state.processStat(child)) |ids| {
+            if (ids.zombie) break;
+        }
+        state.sleepMs(1);
+    }
+    try std.testing.expect(state.processStat(child).?.zombie);
+    var meta = Meta{ .name = "k", .command = "x", .cwd = "/", .started_ms = 1 };
+    meta.supervisor = self_pid;
+    meta.supervisor_start = state.processIds(self_pid).?.start;
+    meta.pgid = child;
+    try std.testing.expectEqual(@as(?i32, child), liveGroup(meta));
+    _ = proc.waitPid(child, 0);
+    reaped = true;
+    try std.testing.expectEqual(@as(?i32, child), liveGroup(meta));
+}
+
+test "a sweep that must not wait skips runs while another actor holds the lock" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const runs = try std.fmt.allocPrintSentinel(arena, "/tmp/wsh-runs-{d}-nowait", .{linux.getpid()}, 0);
+    _ = state.removeTree(arena, runs);
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.mkdirat(linux.AT.FDCWD, runs.ptr, 0o700)));
+    defer _ = state.removeTree(arena, runs);
+    const dir = try std.fmt.allocPrintSentinel(arena, "{s}/done", .{runs}, 0);
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.mkdirat(linux.AT.FDCWD, dir.ptr, 0o700)));
+    const meta = Meta{ .name = "done", .command = "x", .cwd = "/", .pid = 1, .pgid = 1, .started_ms = 1000, .ended_ms = 2000, .status = 0, .state = "exited" };
+    try std.testing.expect(writeMeta(arena, dir, meta));
+    // A paused `run rm` or CLI sweep holds the runs directory lock.
+    const busy = state.openDirFd(runs).?;
+    try std.testing.expect(state.tryLock(busy));
+    try std.testing.expectEqual(@as(usize, 1), sweep(arena, runs, 0, false).len);
+    _ = linux.close(busy);
+    try std.testing.expectEqual(@as(usize, 0), sweep(arena, runs, 0, false).len);
 }

@@ -75,7 +75,9 @@ fn runHandler(sh: *Shell, handler: []const u8) void {
     defer sh.current_line = saved_line;
     sh.return_pending = false;
     running_traps += 1;
+    sh.jobs.sweep_held += 1;
     _ = runner(sh, text, @max(saved_line, 1));
+    sh.jobs.sweep_held -|= 1;
     running_traps -= 1;
     sh.return_pending = saved_return;
     sh.return_code = saved_code;
@@ -109,6 +111,15 @@ pub fn terminate(sh: *Shell, sig: u32) noreturn {
 /// it to `foregroundDone`.
 pub fn interruptPending() bool {
     return shellmod.signalPending(@intFromEnum(linux.SIG.INT));
+}
+
+/// Whether a builtin that waits (for a lock, say) should give up now: Ctrl-C
+/// or a hangup reached the interactive shell, or a trapped SIGINT or SIGHUP
+/// is waiting to run. An untrapped SIGINT in a script ends the shell itself.
+pub fn interruptRequested() bool {
+    return proc.interruptRaised() or
+        shellmod.signalPending(@intFromEnum(linux.SIG.INT)) or
+        shellmod.signalPending(@intFromEnum(linux.SIG.HUP));
 }
 
 /// After a foreground job: as in bash, a Ctrl-C that arrived while the job
@@ -211,6 +222,8 @@ fn syncFatalHandlers(sh: *Shell) void {
 /// unless `set -E`) are dropped. Traps the child sets itself still run.
 pub fn enterSubshell(sh: *Shell) void {
     sh.subshell_depth += 1;
+    // The parent's trap action does not run in this process: no hold to keep.
+    sh.jobs.sweep_held = 0;
     var sig: u32 = 1;
     while (sig <= Shell.max_signal) : (sig += 1) {
         // A signal the parent has yet to handle is the parent's business.

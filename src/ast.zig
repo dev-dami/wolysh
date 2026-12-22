@@ -65,6 +65,10 @@ pub const Redirect = struct {
     /// `{name}>file`: the shell picks a free descriptor (10 or above), stores
     /// its number in `name`, and leaves it open after the command.
     fd_var: []const u8 = "",
+    /// `&>file` / `&>>file` lower to the file redirect (`both`) followed by
+    /// `2>&1` (`implied`); a job's text prints the pair back as one `&>`.
+    both: bool = false,
+    implied: bool = false,
 
     pub fn targetFd(self: Redirect) i32 {
         return if (self.fd >= 0) self.fd else self.kind.fd();
@@ -117,6 +121,10 @@ pub const Pipeline = struct {
     negate: bool = false,
     /// Source line of the pipeline's first word, for `$LINENO`.
     line: u32 = 0,
+    /// Source line of the last token of the whole list, where Bash's reader
+    /// stands once it has read the command (the closing `)`, `}`, `fi` or
+    /// `done` of a compound). Kill notices name it. 0 when not recorded.
+    end_line: u32 = 0,
     time: TimeMode = .none,
 };
 
@@ -294,4 +302,21 @@ pub const Block = struct {
 
 pub const Program = struct {
     stmts: []Stmt,
+    /// Where the last statement sits in the text, for `-c` (`exec.forkFree`).
+    tail: Tail = .{},
+};
+
+/// How Bash would have read the last statement of a text. Bash parses a `-c`
+/// string one line at a time and execs the final command only when nothing
+/// is left of the string after it (`should_suppress_fork`): spaces, `;` or a
+/// comment, and one newline at the very end.
+pub const Tail = struct {
+    /// Nothing but that follows the last statement.
+    at_end: bool = false,
+    /// The last statement starts its line, so Bash parsed it on its own and
+    /// may exec the last command of its `&&`/`||` list.
+    starts_line: bool = false,
+    /// A `&` on the same line comes just before it: Bash's `&` list is not
+    /// one it execs from.
+    after_amp: bool = false,
 };

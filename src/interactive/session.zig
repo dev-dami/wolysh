@@ -12,6 +12,8 @@ const proc = @import("../proc.zig");
 const jobs = @import("../jobs.zig");
 const prompt = @import("prompt.zig");
 const node = @import("../node.zig");
+const universal = @import("../universal.zig");
+const workspace = @import("../workspace.zig");
 
 const Shell = shellmod.Shell;
 
@@ -35,6 +37,8 @@ pub fn begin(sh: *Shell) void {
 }
 
 pub fn end(sh: *Shell) void {
+    // A `zig build -l` still running for Tab dies with the shell.
+    workspace.stopSteps(sh.gpa);
     session_pid = 0;
     known_cwd.deinit(sh.gpa);
     known_cwd = .empty;
@@ -91,8 +95,19 @@ fn run(sh: *Shell, hook: Hook, args: []const []const u8) void {
 /// Before each prompt: `precmd`, then `PROMPT_COMMAND`, then the terminal's
 /// directory, title and prompt-start mark.
 pub fn beforePrompt(sh: *Shell) void {
-    // Before the hooks, so they see the PATH of this directory's Node.
+    // One stat; picks up universal variables another terminal has set.
+    universal.refresh(sh);
+    // A refreshed `prompt` or colour reaches the editor before it is drawn.
+    sh.applyConfig();
+    // A `git init` or `git checkout` that just ran shows in the next
+    // suggestions, not only after the next command.
+    sh.hist.refreshBranch(sh.cwd);
+    // Before the hooks, so they see the PATH of this directory's Node and
+    // its virtualenv.
     node.switchVersion(sh);
+    workspace.switchVenv(sh);
+    // A `zig build -l` Tab started may have finished; never waits.
+    workspace.collectSteps(sh);
     run(sh, .precmd, &.{});
     run(sh, .PROMPT_COMMAND, &.{});
     integration = integrationEnabled(sh);

@@ -64,6 +64,16 @@ def kill_session(sid):
             pass
 
 
+def has_open(pid, path):
+    """True when process `pid` holds a descriptor open on `path`."""
+    fd_dir = pathlib.Path("/proc") / str(pid) / "fd"
+    try:
+        links = [os.readlink(fd_dir / entry) for entry in os.listdir(fd_dir)]
+    except OSError:
+        return False
+    return str(path) in links
+
+
 def wait_until(predicate, timeout=5.0, interval=0.02):
     deadline = time.time() + timeout
     while time.time() < deadline:
@@ -372,6 +382,54 @@ class RunTests(AgentTestCase):
         names = [json.loads(line)["name"] for line in self.ok("session", "ls", "--json").stdout.splitlines()]
         self.assertEqual(names, ["w2"])
 
+    def test_wait_does_not_report_a_replacement_run(self):
+        self.ok("run", "-d", "--name", "reused", "sleep 30")
+        waiter = subprocess.Popen([str(SHELL), "run", "wait", "reused"], env=self.env,
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        try:
+            # The waiter opens the log once it has loaded the original run.
+            log = (self.state / "runs" / "reused" / "output.log").resolve()
+            self.assertTrue(wait_until(lambda: has_open(waiter.pid, log)))
+            self.assertIsNone(waiter.poll())
+            # As if the run expired and a new one took its name: a finished
+            # run with another start time and supervisor.
+            meta = self.meta("reused")
+            path = self.state / "runs" / "reused" / "meta.json"
+            replacement = dict(meta, started_ms=meta["started_ms"] + 1000,
+                               ended_ms=meta["started_ms"] + 2000, status=7, state="exited")
+            tmp = path.with_name("meta.json.new")
+            tmp.write_text(json.dumps(replacement) + "\n")
+            os.replace(tmp, path)
+            _, err = waiter.communicate(timeout=10)
+        finally:
+            if waiter.poll() is None:
+                waiter.kill()
+                waiter.wait()
+        self.assertEqual(waiter.returncode, 1, err)
+        self.assertIn(b"removed while waiting", err)
+
+    def test_run_that_did_not_start_never_ran_its_command(self):
+        # A file size limit of 0 makes publishing the meta data fail. The
+        # launcher then reports that the run did not start, and the command
+        # must not have run, so a retry does not repeat its work.
+        import resource
+
+        marker = pathlib.Path(self.runtime) / "marker"
+        result = subprocess.run(
+            [str(SHELL), "run", "-d", "--name", "nostart", f"touch {marker}"],
+            env=self.env,
+            cwd=self.runtime,
+            capture_output=True,
+            timeout=20,
+            check=False,
+            preexec_fn=lambda: resource.setrlimit(resource.RLIMIT_FSIZE, (0, 0)),
+        )
+        self.assertEqual(result.returncode, 1, result)
+        self.assertIn(b"did not start", result.stderr)
+        time.sleep(0.5)
+        self.assertFalse(marker.exists())
+        self.assertFalse((self.state / "runs" / "nostart").exists())
+
     def test_lost_run_is_marked(self):
         self.ok("run", "-d", "--name", "orphan", "sleep 30")
         meta = self.meta("orphan")
@@ -381,10 +439,43 @@ class RunTests(AgentTestCase):
         self.assertEqual(lost.returncode, 125)
         self.assertIn(b"lost", lost.stderr)
         os.killpg(meta["pgid"], signal.SIGKILL)
-        # A starting daemon rescans the runs and records the loss on disk.
-        self.ok("session", "new", "s")
-        self.assertTrue(wait_until(lambda: self.meta("orphan")["state"] == "lost"))
+        # A `run` command's sweep records the loss and when it was noticed,
+        # so the run is kept for the full interval from then.
+        self.ok("run", "status")
+        self.assertEqual(self.meta("orphan")["state"], "lost")
         self.assertIsNotNone(self.meta("orphan")["ended_ms"])
+        # A starting daemon rescans the runs too. A second orphan, seen only
+        # by `run status NAME` (which does not persist), proves that the
+        # daemon's sweep is the one that records it.
+        self.ok("run", "-d", "--name", "orphan2", "sleep 30")
+        meta2 = self.meta("orphan2")
+        os.kill(meta2["supervisor"], signal.SIGKILL)
+        self.assertTrue(wait_until(lambda: self.status("orphan2")["state"] == "lost"))
+        os.killpg(meta2["pgid"], signal.SIGKILL)
+        self.assertEqual(self.meta("orphan2")["state"], "running")
+        self.assertIsNone(self.meta("orphan2").get("ended_ms"))
+        self.ok("session", "new", "s")
+        self.assertTrue(wait_until(lambda: self.meta("orphan2")["state"] == "lost"))
+        self.assertIsNotNone(self.meta("orphan2")["ended_ms"])
+
+    def test_kill_refuses_an_orphan_whose_lock_is_held(self):
+        self.ok("run", "-d", "--name", "orphan", "sleep 30")
+        meta = self.meta("orphan")
+        os.kill(meta["supervisor"], signal.SIGKILL)
+        self.assertTrue(wait_until(lambda: not pid_alive(meta["supervisor"])))
+        # Someone other than the supervisor holds the run's lock, so a reader
+        # still calls the run running, but nothing supervises its group.
+        fd = os.open(self.state / "runs" / "orphan", os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            self.assertEqual(self.status("orphan")["state"], "running")
+            refused = self.wsh("run", "kill", "orphan", "--signal", "KILL")
+            self.assertEqual(refused.returncode, 1)
+            self.assertIn(b"supervisor is gone", refused.stderr)
+            self.assertTrue(pid_alive(meta["pid"]))
+        finally:
+            os.close(fd)
+            os.killpg(meta["pgid"], signal.SIGKILL)
 
 
 class SessionTests(AgentTestCase):
@@ -692,7 +783,13 @@ class OtherUserTests(AgentTestCase):
             "s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\n"
             "s.connect(sys.argv[1])\n"
             "body = json.dumps({'op': 'ls'}).encode()\n"
-            "s.sendall(struct.pack('<I', len(body)) + body)\n"
+            "try:\n"
+            "    s.sendall(struct.pack('<I', len(body)) + body)\n"
+            "except (BrokenPipeError, ConnectionResetError):\n"
+            "    # The daemon refuses on the peer uid before it reads the\n"
+            "    # request and hangs up, so a slow client can lose the race to\n"
+            "    # send. The refusal is already queued and is read below.\n"
+            "    pass\n"
             "head = s.recv(4)\n"
             "n = struct.unpack('<I', head)[0]\n"
             "data = b''\n"

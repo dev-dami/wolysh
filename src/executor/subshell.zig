@@ -16,20 +16,33 @@ const Payload = struct {
     scope: assign.State,
     statements: []ast.Stmt,
     run_statements: RunStatements,
+    /// The subshell's standard input is not the shell's own (see
+    /// `Shell.stdin_redirected`).
+    stdin_redirected: bool,
 };
 
 fn child(ctx_ptr: *anyopaque) noreturn {
     const payload: *Payload = @ptrCast(@alignCast(ctx_ptr));
     const sh = payload.sh;
     sh.default_in = 0;
+    sh.stdin_redirected = payload.stdin_redirected;
     sh.default_out = 1;
     sh.default_err = 2;
     sh.job_control = false;
     sh.tty_fd = -1;
     sh.should_exit = false;
+    sh.quiet_notices = false;
+    sh.subshell_exec = true;
+    sh.subshell_process = true;
     sh.return_pending = false;
     sh.break_pending = false;
     sh.continue_pending = false;
+    // `( jobs )`, `{ jobs; } | cat` and `$( (jobs) )` list nothing in
+    // Bash: a subshell starts without the parent's jobs. A lone builtin in
+    // a pipeline (`jobs | cat`) or `$(jobs)` still sees them, as in Bash.
+    sh.jobs.forgetAll();
+    // Its coprocesses' variables stay, but no longer follow the jobs.
+    sh.coproc_list.clearRetainingCapacity();
     strict.enterSubshell(sh);
     payload.scope.apply() catch linux.exit(1);
     strict.exitChild(sh, payload.run_statements(sh, payload.statements));
@@ -44,7 +57,7 @@ pub fn makeStage(
     run_statements: RunStatements,
 ) !proc.Stage {
     const payload = try arena.create(Payload);
-    payload.* = .{ .sh = sh, .scope = scope, .statements = statements, .run_statements = run_statements };
+    payload.* = .{ .sh = sh, .scope = scope, .statements = statements, .run_statements = run_statements, .stdin_redirected = sh.stdinRedirected(redirects) };
     return .{
         .child_fn = child,
         .child_ctx = payload,

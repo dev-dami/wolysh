@@ -17,12 +17,6 @@ fn leaderPid(ctx: Ctx, job: *const Job) i32 {
     return job.last_pid;
 }
 
-fn marker(ctx: Ctx, job: *const Job) u8 {
-    if (ctx.sh.jobs.current() == job) return '+';
-    if (ctx.sh.jobs.previous() == job) return '-';
-    return ' ';
-}
-
 const Select = struct {
     running: bool = false,
     stopped: bool = false,
@@ -40,10 +34,12 @@ const Select = struct {
 const Format = enum { normal, long, pids };
 
 fn show(ctx: Ctx, job: *Job, format: Format) void {
-    switch (format) {
-        .pids => ctx.outFmt("{d}\n", .{leaderPid(ctx, job)}),
-        .long => ctx.outFmt("[{d}] {c} {d} {s}  {s}\n", .{ job.id, marker(ctx, job), leaderPid(ctx, job), job.state.label(), job.command }),
-        .normal => ctx.outFmt("[{d}] {c} {s}  {s}\n", .{ job.id, marker(ctx, job), job.state.label(), job.command }),
+    if (format == .pids) {
+        ctx.outFmt("{d}\n", .{leaderPid(ctx, job)});
+    } else {
+        var buf: [4096]u8 = undefined;
+        const kind: jobs.Format = if (format == .long) .long else .short;
+        ctx.out(jobs.formatJob(&buf, job, ctx.sh.jobs.marker(job), kind));
     }
     job.notified = job.notified or job.state == .done;
 }
@@ -74,7 +70,15 @@ pub fn jobsBuiltin(ctx: Ctx) u8 {
     ctx.sh.reapJobs();
     var status: u8 = 0;
     const specs = parser.rest();
+    // A plain `jobs` first drops the finished jobs already reported, as
+    // Bash's does: with `-c` that is every reaped one, so it never lists a
+    // finished job; a script file lists one once, and not after `wait %N`
+    // reported it. `jobs %N` drops nothing first (`wait -n %1; jobs %2`
+    // still shows job 2), but drops the reported jobs after listing, as
+    // Bash's `list_one_job` does.
     if (specs.len == 0) {
+        ctx.sh.jobs.sweepNow(ctx.sh.gpa);
+        ctx.sh.reapForCommandString();
         for (ctx.sh.jobs.jobs.items) |*job| {
             if (select.wants(job)) show(ctx, job, format);
         }
@@ -87,7 +91,9 @@ pub fn jobsBuiltin(ctx: Ctx) u8 {
             if (select.wants(job)) show(ctx, job, format);
         }
     }
-    ctx.sh.jobs.sweep(ctx.sh.gpa);
+    // After a plain `jobs`, a script keeps what it listed until the line
+    // ends (`jobs; wait %1` still finds the job), as in Bash.
+    if (specs.len != 0 or ctx.sh.interactive) ctx.sh.jobs.sweepNow(ctx.sh.gpa);
     return status;
 }
 
@@ -138,6 +144,8 @@ pub fn disownBuiltin(ctx: Ctx) u8 {
         }
     }
 
+    // A finished job stays findable until something drops it, as in Bash:
+    // `wait -n %1; disown %2` succeeds for a job reaped during the wait.
     ctx.sh.reapJobs();
     const specs = parser.rest();
     var targets: std.ArrayList(u32) = .empty;
@@ -171,7 +179,7 @@ pub fn disownBuiltin(ctx: Ctx) u8 {
         if (keep) {
             job.no_hup = true;
         } else {
-            ctx.sh.jobs.removeAt(ctx.sh.gpa, ctx.sh.jobs.indexOf(job).?);
+            ctx.sh.jobs.disownAt(ctx.sh.gpa, ctx.sh.jobs.indexOf(job).?);
         }
     }
     return status;

@@ -13,6 +13,12 @@ if exists("/usr/local/bin") {
     env PATH += ":/usr/local/bin"
 }
 
+# Variables and PATH entries that should outlive this file's shell live in the
+# universal store (~/.config/wsh/universal), not here. Run them once:
+#     universal -x EDITOR=hx      # set, export and remember, in every terminal
+#     path add ~/.local/bin       # remembered in wsh_user_paths
+# They load before this file, so lines above can still override them.
+
 # --- prompt -----------------------------------------------------------------
 #
 # Leave `prompt` empty for the built-in prompt:
@@ -30,7 +36,18 @@ let git_prompt = true
 # let autosuggest = true      # inline history suggestions
 # let suggest = "context"     # rank them by directory and previous command; "recent" = newest match
 # let highlight = true        # syntax highlighting
+# Colours: names (black red green yellow blue magenta cyan white, bright-NAME),
+# bold, dim, underline, or #rrggbb; separate several with spaces.
+# let color_command = "bold green"
+# let color_error = "bold red"       # unknown commands, unterminated quotes
+# let color_param = ""               # arguments
+# let color_quote = "yellow"
+# let color_operator = "magenta"
+# let color_comment = "bright-black"
+# let color_suggestion = "bright-black"
+# let color_path = "underline"       # existing paths
 # let completion = true       # tab completion
+# let python_venv = false     # enter a project's .venv on arrival, leave it on the way out
 
 # --- aliases ----------------------------------------------------------------
 
@@ -40,6 +57,11 @@ alias lh = ls -lh
 alias gs = git status --short
 alias gd = git diff
 alias .. = cd ..
+
+# --- abbreviations ----------------------------------------------------------
+# Expanded in the editor on Space or Enter, so you see the full command.
+
+abbr -a gco git checkout
 
 # --- functions --------------------------------------------------------------
 

@@ -27,6 +27,7 @@ def run_shell(command, cwd=ROOT, env=None):
         [str(SHELL), "--no-config", "-c", command],
         cwd=cwd,
         env=env,
+        stdin=subprocess.DEVNULL,
         capture_output=True,
         timeout=10,
         check=False,
@@ -38,6 +39,7 @@ def run_bash(command, cwd, env=None):
         [BASH, "--norc", "--noprofile", "-c", BASH_PRELUDE + command],
         cwd=cwd,
         env=env,
+        stdin=subprocess.DEVNULL,
         capture_output=True,
         timeout=10,
         check=False,
@@ -101,6 +103,233 @@ class RedirectCompatibilityTests(unittest.TestCase):
             self.assertEqual(wsh.stderr.decode(), normalize_errors(bash.stderr).decode(), f"stderr differs for: {script}")
         self.assertEqual(wsh.returncode, bash.returncode, f"status differs for: {script}")
         return wsh
+
+    # --- /dev/stdin and friends follow the shell's own descriptors -------------
+
+    def test_dev_stdin_in_a_function_reads_the_function_redirection(self):
+        self.same_as_bash("echo hello > f\nf(){ cat </dev/stdin; }\nf <f\n")
+
+    def test_dev_stdin_in_a_background_job_inside_a_function(self):
+        self.same_as_bash("echo hello > f\ng(){ cat </dev/stdin & wait; }\ng <f\n")
+
+    def test_dev_stdin_in_group_subshell_and_builtin(self):
+        self.same_as_bash(
+            "echo hello > f\n{ cat </dev/stdin; } <f\n( cat </dev/stdin ) <f\n"
+            "k(){ read x </dev/stdin; echo got=$x; }\nk <f\n"
+        )
+
+    def test_dev_fd_names_a_numbered_descriptor(self):
+        self.same_as_bash("echo hello > f\ncat 3<f </dev/fd/3\nm(){ cat </dev/fd/0; }\nm <f\n")
+
+    def test_dev_stdout_and_stderr_in_a_function(self):
+        self.same_as_bash(
+            "w(){ echo out >/dev/stdout; echo err >/dev/stderr; echo e2 2>/dev/stdout >&2; }\n"
+            "w >o 2>e\ncat o; echo --; cat e\n"
+            "v(){ echo both 2>/dev/stdout >&2; }\nv 2>&1 >/dev/null | cat\n"
+        )
+
+    def test_dev_fd_in_a_pipeline_stage_follows_the_pipe(self):
+        self.same_as_bash("/bin/echo x 3>&1 >/dev/fd/3 | wc -c\n/bin/echo y 3>&1 >/dev/stdout | wc -c\n")
+
+    def test_dev_fd_of_a_descriptor_closed_by_the_command_fails(self):
+        self.same_as_bash("exec 3>f\n/bin/echo hi 3>&- 1>/dev/fd/3\necho rc=$?\ncat f\n")
+
+    def test_dev_fd_closed_while_a_temporary_holds_its_number_fails(self):
+        # `>f` puts a shell temporary at the free fd 64; `{v}>&-` closes 64 for
+        # the command, so /dev/fd/64 must not reach that temporary.
+        self.same_as_bash(
+            "v=64\n/bin/echo marker >f {v}>&- >/dev/fd/64\necho rc=$?\ncat f\n"
+            "echo builtin >g {v}>&- >/dev/fd/64\necho rc=$?\ncat g\n"
+            "/bin/echo again >h {v}>&- 64>h2 >/dev/fd/64\necho rc=$?\ncat h h2\n"
+        )
+
+    def test_dev_stdout_on_the_shells_own_file_truncates_as_bash_does(self):
+        # Bash opens /dev/stdout by path with O_TRUNC, so it truncates a regular
+        # file the shell's stdout points at, in a stage, a function or a group.
+        # wsh must do exactly the same, no more and no less.
+        for body in (
+            "echo a; echo b | cat >/dev/stdout; echo c",
+            "echo a; echo b | cat >/dev/fd/1; echo c",
+            "f(){ echo b >/dev/stdout; }; echo a; f; echo c",
+            "echo a; echo b >/dev/stdout; echo c",
+            "echo a; exec >/dev/stdout; echo b",
+        ):
+            with self.subTest(body=body):
+                self.same_as_bash("{ " + body + "\n} > o\ncat o | od -c\n")
+
+    def test_dev_stdout_append_and_noclobber_keep_the_shells_own_file(self):
+        for body in (
+            "echo a; echo b | cat >>/dev/stdout; echo c",
+            "set -C; echo a; echo b | cat >/dev/stdout; echo c",
+            "echo a; echo b | cat 2>/dev/null >/dev/stdout >/dev/null; echo c",
+        ):
+            with self.subTest(body=body):
+                self.same_as_bash("{ " + body + "\n} > o\ncat o | od -c\n")
+
+    def test_noclobber_error_names_the_path_as_written(self):
+        self.same_as_bash("echo old >f\n{ set -C; echo a >/dev/stdout; echo rc=$?; } >f\ncat f\n")
+
+    def test_named_descriptor_sees_the_commands_own_descriptors(self):
+        self.same_as_bash("true 4>f {v}>&4\necho rc=$?\ntrue 4>f {w}>/dev/fd/4\necho rc=$?\n")
+
+    def test_failed_redirection_after_a_named_descriptor_leaks_no_fd(self):
+        script = (
+            "n(){ c=0; for f in /proc/$$/fd/*; do case ${f##*/} in 1[0-9]) c=$((c+1));; esac; done; echo $c; }\n"
+            "before=$(n)\n"
+            "for i in 1 2 3; do\n"
+            "  /bin/true {v}>/dev/null </nonexistent 2>/dev/null\n"
+            "  : {w}>/dev/null </nonexistent 2>/dev/null\n"
+            "  /bin/true {x}>/dev/null 3>/dev/null </nonexistent 2>/dev/null\n"
+            "done\n"
+            "echo grew=$(( $(n) - before ))\n"
+            "echo \"[${v-unset}]\"\n"
+        )
+        result = run_shell(script)
+        self.assertIn(b"grew=0\n", result.stdout, result.stderr)
+        # Bash drops the variable for an external command.
+        self.assertIn(b"[unset]", result.stdout)
+
+    def test_dev_stdout_in_a_piped_stage_leaves_the_shells_file_alone(self):
+        # The stage's fd 1 is the pipe, so Bash truncates nothing the shell's
+        # own stdout points at.
+        self.same_as_bash(
+            "{ echo start; echo a >/dev/fd/1 | cat >/dev/null; /bin/echo b >/dev/stdout | cat >/dev/null\n"
+            "echo c 2>/dev/stdout >/dev/null | cat >/dev/null; } >o\ncat o | od -c\n"
+        )
+
+    def test_dev_fd_a_stage_cannot_open_fails_the_stage(self):
+        self.same_as_bash("{ echo s; true | /bin/echo e >/dev/fd/9; echo rc=$?; } >o\ncat o\necho hi | cat >/dev/fd/7\necho rc=$?\n")
+
+    def test_named_move_closes_the_source_descriptor(self):
+        self.same_as_bash(
+            "/bin/sh -c 'echo hi >&4' 4>f {v}>&4-\necho rc=$?\ncat f\n"
+            "echo in >f\n/bin/sh -c 'cat <&4' 4<f {v}<&4-\necho rc=$?\n"
+            "exec 5>g\n: {v}>&5-\necho kept >&5\ncat g\n"
+            "fn(){ echo fn >&6; }\nexec 6>g\nfn {v}>&6- 2>/dev/null\necho rc=$?\n"
+            "exec 4>g\nexec {u}>&4-\necho x >&4\necho rc=$?\n"
+            "true 4>f {v}>&4\n/bin/sh -c 'echo dup >&4' 4>f {v}>&4\ncat f\n"
+        )
+
+    def test_later_named_redirections_keep_earlier_descriptors(self):
+        # `{w}>&-` and `{v}>wb` run left to right: /dev/fd/$w and 4>&3 already
+        # named what those descriptors held, as in Bash.
+        self.same_as_bash(
+            "exec {w}>wa\n/bin/echo X >/dev/fd/$w {w}>&- {v}>wb\necho wa:; cat wa; echo wb:; cat wb\n"
+            "exec 3>x\n/bin/sh -c 'echo Y >&4' 4>&3 {v}>&3-\necho rc=$?\ncat x\n"
+            "exec 3>y\n/bin/echo Z 4>&3 >/dev/fd/4 {v}>&3- | cat\ncat y\n"
+        )
+
+    def test_named_close_under_a_command_leaves_the_shells_descriptor(self):
+        # `{v}>&-` closes the descriptor for that command only; `exec {v}>&-`
+        # is what closes the shell's own.
+        self.same_as_bash(
+            "exec {v}>f\necho \"v=$v\"\n/bin/ls /proc/self/fd {v}>&- | tr '\\n' ' '; echo\n"
+            "echo kept >&$v\ncat f\n"
+            "echo hi | { /bin/ls /proc/self/fd {v}>&- | tr '\\n' ' '; }; echo\n"
+            "echo more >&$v\ncat f\n"
+            "exec {v}>&-\n[ -e /proc/self/fd/$v ]; echo rc=$?\n"
+        )
+
+    def test_named_close_of_an_unopened_descriptor_leaves_later_files_alone(self):
+        # Closing a descriptor nobody opened does nothing, as in Bash; the
+        # command's own file may sit on that number while the shell sets up.
+        self.same_as_bash(
+            "v=64\n/bin/echo ext {v}>&- >f\necho rc=$?; cat f\n"
+            "echo builtin {v}>&- >g\necho rc=$?; cat g\n"
+        )
+
+    def test_named_close_of_a_standard_descriptor_closes_it_in_the_child(self):
+        self.same_as_bash(
+            "v=0\n/bin/sh -c '[ -e /proc/self/fd/0 ]; echo exists=$?' {v}<&-\n"
+            "/bin/sh -c '[ -e /proc/self/fd/0 ]; echo exists=$?' <&-\n"
+            "v=2\n/bin/sh -c '[ -e /proc/self/fd/2 ]; echo exists=$?' {v}>&-\n"
+            "cat <&-; echo rc=$?\n"
+        )
+
+    def test_read_from_a_closed_descriptor_reports_a_read_error(self):
+        # `read` asks whether its input is a terminal; that must not trip over
+        # EBADF. Bash prints the strerror text and returns 1.
+        self.same_as_bash(
+            "read x <&-; echo rc=$?\n"
+            "read -s x <&-; echo rc=$?\n"
+            "read -n1 x <&-; echo rc=$?\n"
+            "read x < /; echo rc=$?\n"
+            "[ -t 0 ] <&-; echo t=$?\n"
+        )
+
+    def test_later_named_descriptor_reuses_one_the_command_closed(self):
+        # `{w}` gets the lowest number free as the command sees it, so the
+        # descriptor `{v}>&-` just closed; the shell's own `v` is back after.
+        self.same_as_bash(
+            "exec {v}>f\n{ echo group >&$v; } {v}>&- {w}>g\necho \"v=$v w=$w\"\n"
+            "/bin/sh -c 'basename \"$(readlink /proc/self/fd/10)\"' {v}>&- {w}>h\n"
+            "echo after >&$v\necho f:; cat f; echo g:; cat g\n"
+        )
+
+    def test_named_descriptor_on_an_external_command_does_not_leak(self):
+        # Bash opens `{v}` in the forked child, so the shell keeps neither the
+        # descriptor nor the variable.
+        self.same_as_bash(
+            "for i in 1 2 3; do /bin/true {v}>/dev/null; done\n"
+            "ls /proc/$$/fd | grep -c '^1[0-9]$'\n"
+            "/bin/true {v}>/dev/null; echo \"v=[$v]\"\n"
+            "/bin/true {v}>/dev/null | cat; echo \"v=[$v]\"\n"
+            "v=5; /bin/true {v}>/dev/null; echo \"v=$v\"\n"
+            "/bin/sh -c 'echo hi >&4' 4>f {w}>&4-\n/bin/true {x}>/dev/null; echo \"x=$x\"\n"
+            "ls /proc/$$/fd | grep -c '^1[0-9]$'\n"
+        )
+
+    def test_named_descriptor_release_keeps_what_the_last_pipe_stage_assigned(self):
+        self.same_as_bash(
+            "shopt -s lastpipe\nv=old\n/bin/echo new {v}>/dev/null | read v\necho \"v=$v\"\n"
+        )
+
+    def test_named_descriptor_with_a_prefix_assignment_restores_the_variable(self):
+        self.same_as_bash(
+            "v=old; v=tmp /bin/true {v}>/dev/null; echo \"v=$v\"\n"
+            "v=7; v=tmp /bin/true {v}>/dev/null; echo \"v=$v\"; { echo x >&$v; } 2>/dev/null; echo rc=$?\n"
+            "v=old; v=tmp /bin/true {v}>/dev/null | cat; echo \"v=$v\"\n"
+            "v=old; v=tmp /bin/true {v}>/dev/null &\nwait; echo \"v=$v\"\n"
+        )
+
+    def test_named_descriptor_release_restores_an_array(self):
+        self.same_as_bash(
+            "v=(a b c); /bin/true {v}>/dev/null; echo \"${v[@]}\"; declare -p v\n"
+            "declare -A m=([k]=1); /bin/true {m}>/dev/null; declare -p m\n"
+            "v=(a b c); /bin/true {v}>/dev/null | cat; declare -p v\n"
+        )
+
+    def test_named_special_path_in_a_forked_stage_reads_the_stage_input(self):
+        self.same_as_bash(
+            "echo hi | { cat <&$v; } {v}</dev/stdin\n"
+            "echo hi | { /bin/cat <&$v; } {v}<&0\n"
+            "echo hi | { cat; } {v}</dev/stdin\n"
+            "echo out | { echo piped >&$v; } {v}>/dev/stdout | cat\n"
+        )
+
+    def test_copy_of_a_named_descriptor_in_a_forked_stage_follows_the_stage(self):
+        # `3<&$v` and `/dev/fd/$v` name `v`'s descriptor as the child wires
+        # it, so they read the pipe rather than the shell's input.
+        self.same_as_bash(
+            "echo hi | { cat <&3; echo rc=$?; } {v}<&0 3<&$v\n"
+            "echo hi | { /bin/cat <&3; } {v}</dev/stdin 3<&$v\n"
+            "f() { cat <&3; echo rc=$?; }\n"
+            "echo hi | f {v}<&0 3<&$v\n"
+            "echo hi | ( cat <&3; echo rc=$? ) {v}<&0 3<&$v\n"
+            "echo hi | { cat </dev/fd/$v; } {v}<&0\n"
+            "echo hi | { cat <&3; echo rc=$?; } {v}<&0 3<&$v {v}<&-\n"
+            "echo hi | cat <&3 {v}<&0 3<&$v 2>/dev/null; echo rc=$?\n"
+            "echo hi | /bin/cat <&3 {v}<&0 3<&$v 2>/dev/null; echo rc=$?\n"
+            "{ cat <&3; echo rc=$?; } {v}<&0 3<&$v <<<here\n"
+        )
+
+    def test_named_descriptor_stays_for_builtins_and_exec(self):
+        self.same_as_bash(
+            ": {v}>f; echo $v; ls /proc/$$/fd | grep -c '^1[0-9]$'\n"
+            "{ echo g; } {w}>/dev/null; echo $w\n"
+            "exec {e}>f2; echo $e; echo hi >&$e; cat f2\n"
+            "ls /proc/$$/fd | grep -c '^1[0-9]$'\n"
+        )
 
     # --- exec ----------------------------------------------------------------
 

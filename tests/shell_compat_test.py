@@ -94,7 +94,15 @@ class ShellCompatibilityTests(unittest.TestCase):
                 "    with open(sys.argv[1], 'a') as out:\n"
                 "        fcntl.flock(out, fcntl.LOCK_EX)\n"
                 "        out.write(f'{kind} {os.getpid()}\\n')\n"
+                "def starts():\n"
+                "    return sum(line.startswith('start ') for line in open(sys.argv[1]).read().splitlines())\n"
                 "event('start')\n"
+                # Wait until a second worker has started, so the overlap is
+                # guaranteed rather than racing a fixed sleep against Python
+                # start-up time on a loaded machine.
+                "deadline = time.monotonic() + 5\n"
+                "while starts() < 2 and time.monotonic() < deadline:\n"
+                "    time.sleep(0.005)\n"
                 "time.sleep(0.06)\n"
                 "event('end')\n"
             )
@@ -185,10 +193,15 @@ class ShellCompatibilityTests(unittest.TestCase):
         self.assertEqual(result.stdout, b"5\n7\n127\n")
 
     def test_wait_next_returns_the_first_completed_job(self):
-        result = run_shell(
-            "/bin/sh -c 'sleep 0.03; exit 5' & /bin/sh -c 'exit 7' & "
-            "wait -n; echo $?; wait %1; echo $?"
-        )
+        # The first job cannot finish until the release file exists, so the
+        # second job is the only one `wait -n` can report, whatever the load.
+        with tempfile.TemporaryDirectory(prefix="wsh-wait-") as temp_dir:
+            release = pathlib.Path(temp_dir) / "release"
+            result = run_shell(
+                f"/bin/sh -c 'i=0; while [ ! -e {release} ] && [ $i -lt 1500 ]; do i=$((i+1)); sleep 0.01; done; exit 5' & "
+                "/bin/sh -c 'exit 7' & "
+                f"wait -n; echo $?; : > {release}; wait %1; echo $?"
+            )
         self.assert_success(result)
         self.assertEqual(result.stdout, b"7\n5\n")
 
@@ -201,14 +214,34 @@ class ShellCompatibilityTests(unittest.TestCase):
         self.assertEqual(result.returncode, 127)
         self.assertIn(b"no such job", result.stderr)
 
-    def test_wait_preserves_stopped_jobs_for_resumption(self):
-        result = run_shell(
-            "/bin/sh -c 'kill -STOP $$; exit 7' & wait %1; echo $?; "
-            "bg %1; wait %1; echo $?"
-        )
-        self.assert_success(result)
-        self.assertEqual(result.stdout.splitlines()[0], b"147")
-        self.assertEqual(result.stdout.splitlines()[-1], b"7")
+    def test_without_job_control_a_stopped_child_is_waited_on_like_bash(self):
+        # Bash without job control asks for no stop reports: a child that
+        # stops itself stays stopped, and once continued it is reaped with its
+        # own exit status. `cont` keeps sending SIGCONT until the child is
+        # gone, so the result does not depend on which signal lands first.
+        cont = "cont() { while kill -0 $1 2>/dev/null; do kill -CONT $1 2>/dev/null; sleep 0.02; done; }; "
+        stopper = "/bin/sh -c 'echo $$ > \"$1\"; kill -STOP $$; exit 7' sh \"$d/pid\""
+        scripts = {
+            "wait_job": cont + "/bin/sh -c 'kill -STOP $$; exit 7' & p=$!; cont $p & wait %1; echo wait=$?",
+            "wait_pid": cont + "/bin/sh -c 'kill -STOP $$; exit 7' & p=$!; cont $p & wait $p; echo wait=$?",
+            "command": cont + "d=$(mktemp -d); "
+            "{ i=0; while [ ! -s \"$d/pid\" ] && [ $i -lt 750 ]; do i=$((i+1)); sleep 0.02; done; cont $(cat \"$d/pid\"); } & "
+            "command " + stopper + "; echo command=$?; rm -r \"$d\"",
+            "stage": cont + "d=$(mktemp -d); "
+            "{ i=0; while [ ! -s \"$d/pid\" ] && [ $i -lt 750 ]; do i=$((i+1)); sleep 0.02; done; cont $(cat \"$d/pid\"); } & "
+            ": | " + stopper + "; echo stage=$?; rm -r \"$d\"",
+        }
+        for name, script in scripts.items():
+            with self.subTest(name=name):
+                # A session of its own, so a regression that stops the
+                # shell's process group cannot stop this test runner.
+                bash = subprocess.run(["bash", "-c", script], capture_output=True, timeout=10, start_new_session=True)
+                wsh = subprocess.run(
+                    [str(SHELL), "--no-config", "-c", script],
+                    capture_output=True, timeout=10, start_new_session=True,
+                )
+                self.assertEqual(bash.stdout.split(b"=")[-1], b"7\n", bash)
+                self.assertEqual((wsh.returncode, wsh.stdout, wsh.stderr), (bash.returncode, bash.stdout, bash.stderr))
 
     def test_check_syntax_has_no_effects_for_command_script_or_stdin(self):
         with tempfile.TemporaryDirectory(prefix="wsh-check-") as temp_dir:

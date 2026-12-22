@@ -13,12 +13,15 @@ const sys = @import("sys.zig");
 const value = @import("value.zig");
 const jobs = @import("jobs.zig");
 const history = @import("history.zig");
+const theme_mod = @import("interactive/theme.zig");
 const fs = @import("fs.zig");
 const proc = @import("proc.zig");
 const command_cache = @import("command_cache.zig");
+const autoload = @import("autoload.zig");
 const special_vars = @import("special_vars.zig");
 const arrays = @import("arrays.zig");
 const strict = @import("strict.zig");
+const settings = @import("settings.zig");
 
 /// Runs `$(...)` and returns its stdout. Installed by `exec.zig`, which breaks
 /// the otherwise circular dependency between expansion and execution.
@@ -32,17 +35,32 @@ pub const Config = struct {
     /// else ranks matches by directory, previous command and status.
     suggest: history.Rank = .context,
     highlight: bool = true,
+    /// Editor colours from the `color_*` variables, parsed in `applyConfig`.
+    theme: theme_mod.Theme = .{},
     completion: bool = true,
-    /// List the completions below the line as you type, as zsh-autocomplete
-    /// does (`let autocomplete = false` turns it off).
-    autocomplete: bool = true,
+    /// When to list the completions below the line as you type:
+    /// `let autocomplete = "auto" | "always" | "tab"` (`true` and `false`
+    /// mean always and tab).
+    autocomplete: settings.AutoMode = .auto,
+    /// Most rows that live list takes (`let autocomplete_rows = 4`).
+    autocomplete_rows: usize = 4,
     /// Run commands PATH lacks from the nearest `node_modules/.bin`
     /// (`let node_bin = false` turns it off).
     node_bin: bool = true,
     /// Follow `.nvmrc` / `.node-version` on entering a directory
     /// (`let node_switch = false` turns it off).
     node_switch: bool = true,
+    /// Enter a project's Python virtualenv on arriving in it and leave it on
+    /// the way out, as `source .venv/bin/activate` would
+    /// (`let python_venv = true` turns it on).
+    python_venv: bool = false,
+    /// Allow completion to run project code (`zig build -l`)
+    /// (`let workspace_exec = true` turns it on).
+    workspace_exec: bool = false,
     git_prompt: bool = true,
+    /// Print up to two dim lines naming the next step after an interactive
+    /// command fails (`let recovery_hints = false` turns it off).
+    recovery_hints: bool = true,
     history_limit: usize = 5000,
 };
 
@@ -62,6 +80,7 @@ pub const Options = struct {
     ignoreeof: bool = false, // set -o ignoreeof
     errtrace: bool = false, // set -E
     braceexpand: bool = true, // set -B
+    notify: bool = false, // set -b: report a finished job at once
     noexec: bool = false, // set -n
     physical: bool = false, // set -P
     // Accepted so scripts that set them run; wsh has no behaviour to change.
@@ -70,7 +89,6 @@ pub const Options = struct {
     interactive_comments: bool = true, // set -o interactive-comments
     keyword: bool = false, // set -k
     monitor: bool = false, // set -m
-    notify: bool = false, // set -b
     onecmd: bool = false, // set -t
     posix: bool = false, // set -o posix
     privileged: bool = false, // set -p
@@ -190,6 +208,9 @@ pub const Shell = struct {
     /// Functions locked by `readonly -f`; they cannot be redefined or unset.
     readonly_funcs: std.StringHashMap(void),
     aliases: std.StringHashMap([]const u8),
+    /// Fish-style abbreviations (`abbr`): name to expansion. Only the line
+    /// editor expands them, as you type.
+    abbrs: std.StringHashMap([]const u8),
     /// Names locked by `readonly`; `setVar`/`setEnv` refuse to rebind them.
     readonly: std.StringHashMap(void),
     /// `declare -i/-l/-u` attributes, applied by `setVar` on every assignment.
@@ -218,6 +239,10 @@ pub const Shell = struct {
     jobs: jobs.Table,
     hist: history.History,
     command_cache: command_cache.Cache = .{},
+    /// Autoloaded-function directory listings and misses (`autoload.zig`).
+    autoload: autoload.State = .{},
+    /// The memory behind `config.prompt`, owned by the shell.
+    prompt_owned: []u8 = &.{},
 
     cwd: []u8,
     last_status: u8 = 0,
@@ -242,12 +267,24 @@ pub const Shell = struct {
     shell_pgid: i32 = 0,
     tty_fd: i32 = -1,
     job_control: bool = false,
+    /// The terminal's modes while the shell owns it, as Bash's
+    /// `shell_tty_info`: read before the first foreground job and after
+    /// each one that exits, put back after one that stops or dies of
+    /// a signal.
+    tty_modes: ?std.posix.termios = null,
+    /// Running a `-c` command string. Bash never lists a finished job from
+    /// one (it is dropped as soon as it is reaped), unlike a script file.
+    command_string: bool = false,
 
     /// Descriptors inherited by commands that do not redirect them. `func >
     /// file` works because the body's commands pick these up.
     default_in: i32 = 0,
     default_out: i32 = 1,
     default_err: i32 = 2,
+    /// Standard input is a pipe or a redirection made by an enclosing
+    /// command, in this process or before it forked. An asynchronous command
+    /// then keeps it instead of reading /dev/null (Bash's `stdin_redir`).
+    stdin_redirected: bool = false,
 
     /// Loop-control flags.
     break_pending: bool = false,
@@ -286,6 +323,32 @@ pub const Shell = struct {
     options: Options = .{},
     /// Source line of the statement being executed, for `$LINENO`.
     current_line: u32 = 0,
+    /// The line Bash's reader has reached, which a kill notice names: the
+    /// end of the top-level command being run (its closing `}`, `fi` or
+    /// `done`), or the header line of the `for`, `case` or function running.
+    /// 0 until a command has run.
+    notice_line: u32 = 0,
+    /// Set for `-c` until its text starts running: its last command is
+    /// where Bash execs instead of forking.
+    exec_last: bool = false,
+    /// Set in a forked `( ... )` subshell until its list starts running: Bash execs the last external command there too, and the
+    /// command may carry redirections, as the subshell is a process of its
+    /// own.
+    subshell_exec: bool = false,
+    /// This process is the shell of a command or process substitution: Bash
+    /// tells nothing there about jobs a signal killed (a `( ... )` subshell
+    /// inside it does).
+    quiet_notices: bool = false,
+    /// This process is such a subshell, so its exec'd command may have
+    /// redirections to apply first.
+    subshell_process: bool = false,
+    /// The last command of `-c` is running and may be one Bash execs
+    /// (`exec.forkFree`).
+    exec_candidate: bool = false,
+    /// That command turned out to be an external one, which Bash runs
+    /// with `exec`, and its `execve` failed: nothing waited for a child, so
+    /// no job notice follows.
+    final_exec: bool = false,
     /// Active function calls, outermost first, for `caller`.
     call_frames: std.ArrayList(Frame) = .empty,
     /// Non-zero while running a condition: an `if`/`while`/`until` test, a
@@ -297,7 +360,11 @@ pub const Shell = struct {
     interrupted: bool = false,
     hostname: []const u8 = "",
     history_path: []const u8 = "",
+    /// `history.feedback` beside the history file, for suggestion feedback.
+    feedback_path: []const u8 = "",
     config_path: []const u8 = "",
+    /// `settings.wsh`, fixed at startup from the incoming environment.
+    settings_path: [:0]const u8 = "",
 
     subst_runner: ?SubstFn = null,
 
@@ -357,6 +424,7 @@ pub const Shell = struct {
             .exported_funcs = std.StringHashMap(void).init(gpa),
             .readonly_funcs = std.StringHashMap(void).init(gpa),
             .aliases = std.StringHashMap([]const u8).init(gpa),
+            .abbrs = std.StringHashMap([]const u8).init(gpa),
             .readonly = std.StringHashMap(void).init(gpa),
             .attrs = std.StringHashMap(Attrs).init(gpa),
             .jobs = .{},
@@ -471,6 +539,13 @@ pub const Shell = struct {
         }
         self.aliases.deinit();
 
+        var abit = self.abbrs.iterator();
+        while (abit.next()) |entry| {
+            self.gpa.free(entry.key_ptr.*);
+            self.gpa.free(entry.value_ptr.*);
+        }
+        self.abbrs.deinit();
+
         var rit = self.readonly.iterator();
         while (rit.next()) |entry| self.gpa.free(entry.key_ptr.*);
         self.readonly.deinit();
@@ -502,10 +577,14 @@ pub const Shell = struct {
         self.jobs.deinit(self.gpa);
         self.hist.deinit(self.gpa);
         self.command_cache.deinit(self.gpa);
+        self.autoload.deinit(self.gpa);
+        if (self.prompt_owned.len != 0) self.gpa.free(self.prompt_owned);
         if (self.cwd.len != 0) self.gpa.free(self.cwd);
         if (self.hostname.len != 0) self.gpa.free(self.hostname);
         if (self.history_path.len != 0) self.gpa.free(self.history_path);
+        if (self.feedback_path.len != 0) self.gpa.free(self.feedback_path);
         if (self.config_path.len != 0) self.gpa.free(self.config_path);
+        if (self.settings_path.len != 0) self.gpa.free(self.settings_path);
         self.line_arena.deinit();
     }
 
@@ -809,6 +888,9 @@ pub const Shell = struct {
     /// `err_trap` and `return_trap`.
     pub fn setTrap(self: *Shell, id: u32, handler: []const u8) !void {
         if (id >= trap_count) return error.InvalidSignal;
+        // Children reaped while no CHLD trap existed are not owed a run, as
+        // in Bash, which only counts a child it reaps with a trap in place.
+        if (id == @intFromEnum(linux.SIG.CHLD) and self.traps[id] == null) _ = proc.takeReapedCount();
         self.putTrap(id, try self.gpa.dupe(u8, handler));
     }
 
@@ -847,6 +929,29 @@ pub const Shell = struct {
         while (sig <= max_signal) : (sig += 1) {
             const bit: u6 = @intCast(sig - 1);
             if ((bits >> bit) & 1 == 0) continue;
+            if (sig == @intFromEnum(linux.SIG.CHLD) and self.getTrap(sig) != null) {
+                // Bash reaps every exited child in its SIGCHLD handler and
+                // runs the trap once for each; here background children are
+                // reaped now, and the kernel's coalesced signal is expanded
+                // to one run per child reaped since the last run.
+                //
+                // The pending bit is cleared before each reap, so an exit that
+                // lands after the bit was taken is reaped and counted here
+                // and its own bit is dropped by the next round, not left to
+                // run the fallback a second time for the same child. Traps
+                // run only after the rounds, so a trap that starts children
+                // cannot keep them going.
+                var runs: u32 = 0;
+                while (true) {
+                    discardPendingSignal(sig);
+                    self.reapJobs();
+                    runs += proc.takeReapedCount();
+                    if (!signalPending(sig)) break;
+                }
+                if (runs == 0) runs = 1;
+                while (runs > 0) : (runs -= 1) strict.signalArrived(self, sig);
+                continue;
+            }
             strict.signalArrived(self, sig);
         }
     }
@@ -1157,6 +1262,32 @@ pub const Shell = struct {
         return self.aliases.get(name);
     }
 
+    pub fn setAbbr(self: *Shell, name: []const u8, val: []const u8) !void {
+        const owned = try self.gpa.dupe(u8, val);
+        errdefer self.gpa.free(owned);
+        const gop = try self.abbrs.getOrPut(name);
+        if (gop.found_existing) {
+            self.gpa.free(gop.value_ptr.*);
+        } else {
+            gop.key_ptr.* = self.gpa.dupe(u8, name) catch |err| {
+                _ = self.abbrs.remove(name);
+                return err;
+            };
+        }
+        gop.value_ptr.* = owned;
+    }
+
+    pub fn getAbbr(self: *const Shell, name: []const u8) ?[]const u8 {
+        return self.abbrs.get(name);
+    }
+
+    pub fn eraseAbbr(self: *Shell, name: []const u8) bool {
+        const kv = self.abbrs.fetchRemove(name) orelse return false;
+        self.gpa.free(kv.key);
+        self.gpa.free(kv.value);
+        return true;
+    }
+
     // --- working directory --------------------------------------------------
     //
     // `cwd` (and `PWD`) is the logical working directory: like bash, it keeps
@@ -1329,6 +1460,21 @@ pub const Shell = struct {
         }
     }
 
+    /// After a foreground job, as Bash's `wait_for`: a job that stopped or
+    /// died of a signal (an editor on Ctrl-Z, `stty raw` then `kill -9`)
+    /// may have left the terminal raw, so the saved modes go back; one that
+    /// exited normally changed them on purpose (`stty -echo`), so they are
+    /// read again and kept. `fg` does not give a job back its own modes,
+    /// as in Bash: the program sets them again on SIGCONT.
+    fn settleTerminalModes(self: *Shell, job: *const jobs.Job, abnormal: bool) void {
+        if (!self.interactive or !self.job_control or self.tty_fd < 0 or !job.foreground) return;
+        if (abnormal) {
+            if (self.tty_modes) |modes| sys.tcsetattr(self.tty_fd, modes);
+        } else {
+            self.tty_modes = sys.tcgetattr(self.tty_fd);
+        }
+    }
+
     pub fn giveTerminal(self: *Shell, pgid: i32) void {
         if (!self.job_control or self.tty_fd < 0) return;
         sys.tcsetpgrp(self.tty_fd, pgid);
@@ -1348,28 +1494,66 @@ pub const Shell = struct {
 
     /// Waits for every process in a foreground job, handing it the terminal
     /// first. Pids are zeroed as they are reaped, so a stopped job can be
-    /// resumed without losing track of the survivors.
+    /// resumed without losing track of the survivors. `wait`, `fg`,
+    /// `command NAME` and `parallel` use it.
     pub fn waitForeground(self: *Shell, job: *jobs.Job) WaitOutcome {
-        return self.waitForegroundStages(job, null);
+        return self.waitJob(job, null);
     }
 
     /// `waitForeground` that also records each process's status, in pipeline
     /// order, for PIPESTATUS and `set -o pipefail`.
     pub fn waitForegroundStages(self: *Shell, job: *jobs.Job, statuses: ?[]u8) WaitOutcome {
+        return self.waitJob(job, statuses);
+    }
+
+    /// The `waitpid` flags that ask for stop reports. Only a shell with job
+    /// control asks, as in Bash: without it (a script, `-c`, a subshell, a
+    /// `parallel` worker) a stopped child just stays stopped and is waited
+    /// on until it exits, so `kill -CONT` lets it finish with its own status.
+    /// Reporting the stop would also make this process SIGSTOP a group it
+    /// shares with an interactive shell, stopping the job again right after
+    /// that shell's `fg` sent SIGCONT.
+    fn stopReports(self: *const Shell) u32 {
+        return if (self.job_control) linux.W.UNTRACED else 0;
+    }
+
+    /// Reads the terminal's modes once, while the shell still owns it in its
+    /// cooked state. Call this before a foreground job launches: a child that
+    /// runs `stty raw` and dies at once would otherwise be snapshotted raw.
+    pub fn captureTerminalModes(self: *Shell) void {
+        if (self.tty_modes == null and self.interactive and self.job_control and self.tty_fd >= 0) {
+            self.tty_modes = sys.tcgetattr(self.tty_fd);
+        }
+    }
+
+    fn waitJob(self: *Shell, job: *jobs.Job, statuses: ?[]u8) WaitOutcome {
+        // The first foreground job finds the terminal as the shell started
+        // with it (the editor has left raw mode), which Bash reads when job
+        // control starts.
+        if (job.foreground) self.captureTerminalModes();
         self.giveTerminal(job.pgid);
 
         var last_status: u8 = job.status;
         var last_signal: ?u32 = job.signal;
         var stopped_signal: ?u32 = null;
+        // Any process of the job, not just the last, as Bash's
+        // `job_signal_status`.
+        var signaled = false;
+        const wait_flags = self.stopReports();
+        // With `set -b` the wait also wakes for the other jobs, so one that
+        // finishes meanwhile is reported at once, as Bash does.
+        var watching = self.notifiesAtOnce();
 
         while (true) {
             var reaped_any = false;
+            const flags = wait_flags | @as(u32, if (watching) linux.W.NOHANG else 0);
             for (job.pids, 0..) |pid, idx| {
                 if (pid == 0) continue;
-                const st = proc.waitPid(pid, linux.W.UNTRACED) orelse continue;
+                const st = takeForegroundExit(job, idx, flags) orelse continue;
                 reaped_any = true;
                 switch (st.kind) {
                     .exited, .signaled => {
+                        if (st.kind == .signaled) signaled = true;
                         if (idx + 1 == job.pids.len) {
                             last_status = st.exitCode();
                             last_signal = if (st.kind == .signaled) st.sig else null;
@@ -1377,7 +1561,7 @@ pub const Shell = struct {
                         if (statuses) |out| {
                             if (idx < out.len) out[idx] = st.exitCode();
                         }
-                        job.pids[idx] = 0;
+                        endProcess(job, idx, st);
                     },
                     .stopped => {
                         stopped_signal = st.sig;
@@ -1391,6 +1575,7 @@ pub const Shell = struct {
                 // Stop the rest of the pipeline too, so the job is coherent.
                 proc.signalGroup(job.pgid, .STOP);
                 self.takeTerminal();
+                self.settleTerminalModes(job, true);
                 const status = 128 +% @as(u8, @intCast(@min(sig, 127)));
                 if (statuses) |out| {
                     for (job.pids, 0..) |pid, idx| {
@@ -1413,10 +1598,18 @@ pub const Shell = struct {
                     }
                 }
                 if (all_gone) break;
+                if (watching) watching = self.awaitChildEvent(job);
             }
         }
 
         self.takeTerminal();
+        self.settleTerminalModes(job, signaled);
+        // Bash reaps every finished child while it waits for a foreground
+        // one, so a coprocess that exited meanwhile loses its variables here.
+        // The sweep of reported jobs waits for the caller: dropping a job
+        // here would move `job` in the table under it.
+        if (self.coproc_list.items.len != 0) self.reapJobs();
+        self.notifyKilledJobs();
         // Ctrl-C reached the job, not the shell; stop the command line too,
         // unless the user trapped SIGINT.
         if (self.interactive and last_signal == @intFromEnum(linux.SIG.INT) and self.getTrap(@intFromEnum(linux.SIG.INT)) == null) {
@@ -1429,69 +1622,406 @@ pub const Shell = struct {
     /// configuration file runs and after every interactive command, so
     /// `let autosuggest = false` takes effect immediately.
     pub fn applyConfig(self: *Shell) void {
-        if (self.getVar("prompt")) |v| {
-            if (std.meta.activeTag(v) == .string) self.config.prompt = v.string;
+        // A colour variable that is unset (or `unset` later) falls back to the
+        // built-in colour, so every slot is cleared before the loop sets the
+        // ones that still have a value.
+        inline for (@typeInfo(@TypeOf(self.config.theme)).@"struct".fields) |f| {
+            @field(self.config.theme, f.name).len = 0;
         }
-        if (self.getVar("git_prompt")) |v| self.config.git_prompt = v.truthy();
-        if (self.getVar("autosuggest")) |v| self.config.autosuggest = v.truthy();
-        if (self.getVar("suggest")) |v| {
-            const recent = std.meta.activeTag(v) == .string and std.mem.eql(u8, v.string, "recent");
-            self.config.suggest = if (recent) .recent else .context;
-        }
-        if (self.getVar("highlight")) |v| self.config.highlight = v.truthy();
-        if (self.getVar("completion")) |v| self.config.completion = v.truthy();
-        if (self.getVar("autocomplete")) |v| self.config.autocomplete = v.truthy();
-        if (self.getVar("node_bin")) |v| self.config.node_bin = v.truthy();
-        if (self.getVar("node_switch")) |v| self.config.node_switch = v.truthy();
-        if (self.getVar("history_limit")) |v| {
-            if (v.asInt()) |n| {
-                if (n > 0) {
-                    self.config.history_limit = @intCast(n);
-                    self.hist.limit = @intCast(n);
-                }
+        // Likewise a prompt that is no longer set falls back to the built-in.
+        self.setPromptCopy("");
+        // Every other setting too: one that was unset (or `let` away) must
+        // not keep its old value.
+        const defaults: Config = .{};
+        inline for (@typeInfo(Config).@"struct".fields) |f| {
+            if (comptime !std.mem.eql(u8, f.name, "prompt") and !std.mem.eql(u8, f.name, "theme")) {
+                @field(self.config, f.name) = @field(defaults, f.name);
             }
         }
+        self.hist.limit = defaults.history_limit;
+        inline for (settings.all) |s| {
+            if (self.getVar(s.name())) |v| self.applySetting(s.id, v);
+        }
+    }
+
+    fn setPromptCopy(self: *Shell, text: []const u8) void {
+        if (std.mem.eql(u8, self.config.prompt, text)) return;
+        const copy: []u8 = if (text.len == 0) &.{} else self.gpa.dupe(u8, text) catch return;
+        if (self.prompt_owned.len != 0) self.gpa.free(self.prompt_owned);
+        self.prompt_owned = copy;
+        self.config.prompt = copy;
+    }
+
+    /// One arm per setting in `settings.zig`; the switch is exhaustive, so a
+    /// new setting cannot be added without its reader.
+    fn applySetting(self: *Shell, id: settings.Id, v: value.Value) void {
+        switch (id) {
+            .prompt => {
+                // A copy, not the variable's own string: a universal refresh
+                // or an `unset` frees that one while the editor still holds
+                // `config.prompt`.
+                if (std.meta.activeTag(v) == .string) self.setPromptCopy(v.string);
+            },
+            .git_prompt => self.config.git_prompt = settingBool(v, self.config.git_prompt),
+            .autosuggest => self.config.autosuggest = settingBool(v, self.config.autosuggest),
+            .suggest => {
+                const recent = std.meta.activeTag(v) == .string and std.mem.eql(u8, v.string, "recent");
+                self.config.suggest = if (recent) .recent else .context;
+            },
+            .highlight => self.config.highlight = settingBool(v, self.config.highlight),
+            .completion => self.config.completion = settingBool(v, self.config.completion),
+            .autocomplete => {
+                self.config.autocomplete = switch (v) {
+                    .boolean => |b| if (b) .always else .tab,
+                    .string => |text| settings.AutoMode.parse(text) orelse .auto,
+                    else => if (v.truthy()) .always else .tab,
+                };
+            },
+            .autocomplete_rows => {
+                if (v.asInt()) |n| {
+                    if (n > 0) self.config.autocomplete_rows = @intCast(@min(n, 100));
+                }
+            },
+            .node_bin => self.config.node_bin = settingBool(v, self.config.node_bin),
+            .node_switch => self.config.node_switch = settingBool(v, self.config.node_switch),
+            .recovery_hints => self.config.recovery_hints = settingBool(v, self.config.recovery_hints),
+            .python_venv => self.config.python_venv = settingBool(v, self.config.python_venv),
+            .workspace_exec => self.config.workspace_exec = settingBool(v, self.config.workspace_exec),
+            .history_limit => {
+                if (v.asInt()) |n| {
+                    if (n > 0) {
+                        self.config.history_limit = @intCast(n);
+                        self.hist.limit = @intCast(n);
+                    }
+                }
+            },
+            .color_command => setColor(&self.config.theme.command, v),
+            .color_error => setColor(&self.config.theme.@"error", v),
+            .color_param => setColor(&self.config.theme.param, v),
+            .color_quote => setColor(&self.config.theme.quote, v),
+            .color_operator => setColor(&self.config.theme.operator, v),
+            .color_comment => setColor(&self.config.theme.comment, v),
+            .color_suggestion => setColor(&self.config.theme.suggestion, v),
+            .color_path => setColor(&self.config.theme.path, v),
+        }
+    }
+
+    /// A boolean setting: a real boolean, or the strings Bash-style scripts
+    /// write for one. Anything else (a non-empty "banana") keeps `fallback`
+    /// rather than counting as true, so `"false"` is false.
+    fn settingBool(v: value.Value, fallback: bool) bool {
+        switch (v) {
+            .boolean => |b| return b,
+            .int => |i| return switch (i) {
+                0 => false,
+                1 => true,
+                else => fallback,
+            },
+            .string => |text| {
+                const on = [_][]const u8{ "true", "1", "yes", "on" };
+                const off = [_][]const u8{ "false", "0", "no", "off" };
+                for (on) |w| if (std.ascii.eqlIgnoreCase(text, w)) return true;
+                for (off) |w| if (std.ascii.eqlIgnoreCase(text, w)) return false;
+                return fallback;
+            },
+            else => return fallback,
+        }
+    }
+
+    fn setColor(slot: anytype, v: value.Value) void {
+        if (std.meta.activeTag(v) == .string) slot.set(v.string);
     }
 
     /// Reaps finished and stopped background jobs without blocking.
     pub fn reapJobs(self: *Shell) void {
+        self.reapJobStates(false);
+        self.forgetFinishedCoprocs();
+        self.reapDisowned();
+    }
+
+    /// Reaps the processes of disowned jobs that have exited, as Bash does.
+    fn reapDisowned(self: *Shell) void {
+        const list = &self.jobs.disowned;
+        var i: usize = 0;
+        while (i < list.items.len) {
+            const pid = list.items[i];
+            var wstatus: u32 = 0;
+            const rc = linux.waitpid(pid, &wstatus, linux.W.NOHANG);
+            switch (linux.errno(rc)) {
+                .INTR => continue,
+                .SUCCESS => {
+                    if (rc == 0) {
+                        i += 1;
+                        continue;
+                    }
+                    // Bash runs the CHLD trap for this exit too.
+                    proc.countReaped(proc.decode(wstatus));
+                    // Bash keeps no status for a disowned job: `wait $pid`
+                    // reports 0, as it does while the process still runs.
+                    self.jobs.rememberPid(pid, 0);
+                },
+                // Reaped elsewhere (`wait $pid`) or not ours any more.
+                else => {},
+            }
+            _ = list.swapRemove(i);
+        }
+    }
+
+    /// `reapJobs` without the coprocess cleanup, optionally leaving the
+    /// foreground job to its own wait.
+    fn reapJobStates(self: *Shell, skip_foreground: bool) void {
         for (self.jobs.jobs.items) |*job| {
-            if (job.state == .done) continue;
-            var any_stopped = false;
+            if (job.state == .done or (skip_foreground and job.foreground)) continue;
+            self.reapJobState(job);
+        }
+    }
 
-            for (job.pids, 0..) |*pid, idx| {
-                if (pid.* == 0) continue;
-                const st = proc.waitPid(pid.*, linux.W.NOHANG | linux.W.UNTRACED) orelse continue;
-                switch (st.kind) {
-                    .exited, .signaled => {
-                        if (idx + 1 == job.pids.len) {
-                            job.status = st.exitCode();
-                            job.signal = if (st.kind == .signaled) st.sig else null;
-                        }
-                        pid.* = 0;
-                    },
-                    .stopped => {
-                        any_stopped = true;
-                        job.signal = st.sig;
-                    },
-                    .continued => {},
-                }
-            }
+    /// Collects whatever `job`'s processes have to report, without blocking.
+    fn reapJobState(self: *Shell, job: *jobs.Job) void {
+        var any_stopped = false;
 
-            var all_gone = true;
-            for (job.pids) |pid| {
-                if (pid != 0) {
-                    all_gone = false;
-                    break;
-                }
-            }
-            if (all_gone) {
-                job.state = .done;
-            } else if (any_stopped) {
-                job.state = .stopped;
+        for (job.pids, 0..) |pid, idx| {
+            if (pid == 0) continue;
+            const st = takeExit(job, idx, linux.W.NOHANG | self.stopReports()) orelse continue;
+            switch (st.kind) {
+                .exited, .signaled => endProcess(job, idx, st),
+                .stopped => {
+                    any_stopped = true;
+                    job.signal = st.sig;
+                },
+                .continued => {},
             }
         }
-        self.forgetFinishedCoprocs();
+
+        var all_gone = true;
+        for (job.pids) |pid| {
+            if (pid != 0) {
+                all_gone = false;
+                break;
+            }
+        }
+        if (all_gone) {
+            job.state = .done;
+        } else if (any_stopped and job.state != .stopped) {
+            self.jobs.markStopped(job);
+        }
+    }
+
+    /// A shell without a terminal tells about a background job a signal
+    /// killed after its next foreground wait, as Bash's
+    /// `notify_of_job_status` does: `NAME: line N: 4242 Killed  sleep 5`.
+    /// The job is then marked reported, so it leaves the table at the next
+    /// sweep. Jobs that ended normally stay unreported, as in Bash.
+    pub fn notifyKilledJobs(self: *Shell) void {
+        if (self.interactive or self.final_exec or self.quiet_notices or self.jobs.count() == 0) return;
+        self.reapJobStates(true);
+        for (self.jobs.jobs.items) |*job| {
+            if (job.foreground or job.state != .done or job.notified or job.signal == null) continue;
+            self.reportKilled(job);
+        }
+    }
+
+    /// Reports one finished background job a signal killed, in a shell
+    /// without a terminal, and marks it reported. Bash says nothing for
+    /// SIGINT, SIGPIPE and SIGTERM, nor for a signal the shell traps.
+    pub fn reportKilled(self: *Shell, job: *jobs.Job) void {
+        if (self.interactive) return;
+        const sig = job.signal orelse return;
+        job.notified = true;
+        if (self.quiet_notices) return;
+        if (sig == 2 or sig == 13 or sig == 15 or self.getTrap(sig) != null) return;
+        self.writeKilledNotice(job);
+    }
+
+    /// Tells how a foreground job a signal killed ended, before it leaves
+    /// the table. Bash prints the bare signal name interactively, and for
+    /// SIGTERM or a trapped signal in a script; otherwise a script gets the
+    /// `NAME: line N: 4242 Killed  cmd` notice. SIGINT and SIGPIPE are
+    /// silent.
+    pub fn reportForegroundSignal(self: *Shell, job: *jobs.Job) void {
+        const sig = job.signal orelse return;
+        job.state = .done;
+        // Bash exec'd this command, so its own parent reports the signal.
+        if (sig == 2 or sig == 13 or self.final_exec or self.quiet_notices) return;
+        if (self.interactive or sig == 15 or self.getTrap(sig) != null) {
+            var buf: [64]u8 = undefined;
+            const core: []const u8 = if (job.core) " (core dumped)" else "";
+            const line = std.fmt.bufPrint(&buf, "{s}{s}\n", .{ jobs.signalDescription(sig), core }) catch return;
+            sys.writeStr(self.default_err, line);
+            return;
+        }
+        self.writeKilledNotice(job);
+    }
+
+    /// True when an EXIT, ERR, DEBUG or RETURN trap is set: a nested subshell
+    /// then needs its own process boundary, which drops those traps.
+    pub fn hasScopedTraps(self: *const Shell) bool {
+        return self.traps[exit_trap] != null or self.traps[err_trap] != null or
+            self.traps[debug_trap] != null or self.traps[return_trap] != null;
+    }
+
+    /// True when the external command `stage`, the last command of `-c`
+    /// (`exec_candidate`), may replace the shell, as Bash decides in
+    /// `should_suppress_fork` once the command runs: no EXIT or ERR trap,
+    /// even an ignoring one, and no signal with a handler (a signal
+    /// `trap ''` ignores stays ignored across `execve`). The command must
+    /// run on the shell's own descriptors, as it has no redirections.
+    /// True when an asynchronous command with `redirects` keeps the shell's
+    /// standard input: job control is on, or the input is already a pipe or
+    /// a redirection (`{ cmd & } <file`, `cmd <file &`). Otherwise it reads
+    /// /dev/null, as POSIX asks and Bash does.
+    pub fn asyncKeepsStdin(self: *const Shell, redirects: []const proc.Redirection) bool {
+        if (self.job_control or self.options.monitor) return true;
+        return self.stdinRedirected(redirects);
+    }
+
+    /// Whether standard input, after `redirects`, differs from the input the
+    /// shell itself started with. A simple command's own redirection
+    /// (`f <file`, `eval 'cat &' <file`) sets `default_in` but does not
+    /// count, as in Bash, where only a compound command's redirection sets
+    /// `stdin_redir`: an asynchronous command inside `f` reads /dev/null and
+    /// leaves the file to `f`'s foreground readers.
+    pub fn stdinRedirected(self: *const Shell, redirects: []const proc.Redirection) bool {
+        if (self.stdin_redirected) return true;
+        for (redirects) |redirect| {
+            if (redirect.target == 0) return true;
+        }
+        return false;
+    }
+
+    pub fn mayExecInPlace(self: *const Shell, stage: proc.Stage) bool {
+        if (!self.exec_candidate) return false;
+        // Bash execs even with background jobs still running, which leaves
+        // them to a program that will never reap them: they stay zombies
+        // once they exit. Keeping the fork lets this shell reap them.
+        if (self.jobs.hasLiveProcesses()) return false;
+        if (stage.exec == null or stage.child_fn != null) return false;
+        if (stage.redirects.len != 0 and !self.subshell_process) return false;
+        if (stage.stdio.in != 0 or stage.stdio.out != 1 or stage.stdio.err != 2) return false;
+        if (self.traps[exit_trap] != null or self.traps[err_trap] != null) return false;
+        for (self.traps[1 .. max_signal + 1]) |trap| {
+            if (trap != null and trap.?.len != 0) return false;
+        }
+        return true;
+    }
+
+    /// Bash execs the last command of `-c` when it is an external one: the
+    /// program takes over the shell's process, so its parent sees its exit
+    /// or signal directly and its `$PPID` is the shell's parent. Returns
+    /// only when `execve` fails, with the status a child would have had.
+    pub fn execInPlace(self: *Shell, stage: proc.Stage) u8 {
+        self.final_exec = true;
+        return proc.execInPlace(stage);
+    }
+
+    /// A script or `-c` text has run to its end: Bash reads past its last
+    /// line, so a pending notice names the line after it.
+    /// `exit` ends the shell without reading on, so it reports nothing.
+    pub fn notifyAtEnd(self: *Shell, text: []const u8) void {
+        if (self.should_exit) return;
+        var lines: usize = std.mem.count(u8, text, "\n");
+        if (text.len != 0 and text[text.len - 1] != '\n') lines += 1;
+        self.current_line = @intCast(@min(lines + 1, std.math.maxInt(u32)));
+        self.notice_line = self.current_line;
+        self.notifyKilledJobs();
+    }
+
+    fn writeKilledNotice(self: *Shell, job: *const jobs.Job) void {
+        var buf: [4096]u8 = undefined;
+        var name = if (self.script_name.len != 0) self.script_name else "wsh";
+        // A function a `-c` text defines has no source file, and Bash names
+        // it `environment` while one runs.
+        if (self.command_string and self.call_depth > 0) name = "environment";
+        // Bash does not print `0` for a line number.
+        const prefix = std.fmt.bufPrint(&buf, "{s}: line {d}: ", .{ name, @max(if (self.notice_line != 0) self.notice_line else self.current_line, 1) }) catch return;
+        const line = jobs.formatJob(buf[prefix.len..], job, ' ', .notice);
+        sys.writeStr(self.default_err, buf[0 .. prefix.len + line.len]);
+    }
+
+    /// Takes the kernel's exit status of background processes that have
+    /// finished, so they do not stay zombies, but leaves the jobs as they
+    /// were: the status waits in `Job.exits` until `reapJobs` or a wait
+    /// applies it. Bash reaps in its SIGCHLD handler the same way and only
+    /// marks a job done, reports it and unsets a coprocess's variables at its
+    /// own later points, which stay where they are. Called before forks.
+    pub fn collectExits(self: *Shell) void {
+        self.reapDisowned();
+        for (self.jobs.jobs.items) |*job| {
+            if (job.state == .done or job.foreground or job.exits.len != job.pids.len) continue;
+            for (job.pids, job.exits) |pid, *slot| {
+                if (pid == 0 or slot.* != null) continue;
+                // No stop or continue reports: those stay for `reapJobs`.
+                const st = proc.waitPid(pid, linux.W.NOHANG) orelse continue;
+                slot.* = .{ .status = st.exitCode(), .signal = if (st.kind == .signaled) st.sig else null, .core = st.core };
+            }
+        }
+    }
+
+    /// Records that `job.pids[idx]` ended: the job's status when it is the
+    /// last process, and the process's own end for the long listings.
+    fn endProcess(job: *jobs.Job, idx: usize, st: proc.Status) void {
+        const signal: ?u32 = if (st.kind == .signaled) st.sig else null;
+        if (idx + 1 == job.pids.len) {
+            job.status = st.exitCode();
+            job.signal = signal;
+            job.core = st.core;
+        }
+        if (idx < job.exits.len) job.exits[idx] = .{ .status = st.exitCode(), .signal = signal, .core = st.core };
+        job.pids[idx] = 0;
+    }
+
+    /// The status of `job.pids[idx]`: the exit `collectExits` kept, else
+    /// what `waitpid` with `flags` returns.
+    fn takeExit(job: *jobs.Job, idx: usize, flags: u32) ?proc.Status {
+        if (idx < job.exits.len) {
+            if (job.exits[idx]) |kept| {
+                job.exits[idx] = null;
+                if (kept.signal) |sig| return .{ .kind = .signaled, .sig = sig, .core = kept.core };
+                return .{ .kind = .exited, .code = kept.status };
+            }
+        }
+        return proc.waitPid(job.pids[idx], flags);
+    }
+
+    /// `takeExit` for the foreground job this process just started: a
+    /// process the kernel already reaped counts as gone rather than as
+    /// still running, or the wait would never end.
+    fn takeForegroundExit(job: *jobs.Job, idx: usize, flags: u32) ?proc.Status {
+        if (idx < job.exits.len and job.exits[idx] != null) return takeExit(job, idx, flags);
+        return proc.waitOwnChild(job.pids[idx], flags);
+    }
+
+    /// An exit `collectExits` kept, as the event `waitpid(-1)` would give.
+    fn takeAnyExit(self: *Shell) ?proc.ChildEvent {
+        for (self.jobs.jobs.items) |*job| {
+            if (job.exits.len != job.pids.len) continue;
+            for (job.exits, 0..) |slot, idx| {
+                if (slot == null or job.pids[idx] == 0) continue;
+                const pid = job.pids[idx];
+                return .{ .pid = pid, .status = takeExit(job, idx, 0).? };
+            }
+        }
+        return null;
+    }
+
+    /// With `-c` and no job control (`set -m`), Bash drops a finished job
+    /// from the table as soon as it is reaped, so `jobs`, `wait %N` and
+    /// `kill %N` no longer find it (a script file keeps it until it has been
+    /// reported). `wait $pid` still reports its remembered status. This reaps
+    /// and drops; the job builtins call it first, and pipelines and `$(...)`
+    /// call it before forking, since a forked stage cannot reap the shell's
+    /// children and would still see the finished jobs as running. Any other
+    /// shell only collects the exits there (`collectExits`).
+    pub fn reapForCommandString(self: *Shell) void {
+        self.reapDisowned();
+        if (self.jobs.count() == 0) return;
+        if (!self.command_string or self.interactive or self.job_control) return self.collectExits();
+        self.reapJobs();
+        // A job a signal killed stays until its notice is printed.
+        for (self.jobs.jobs.items) |*job| {
+            if (job.state == .done and job.signal == null) job.notified = true;
+        }
+        self.jobs.sweep(self.gpa);
     }
 
     /// A coprocess that has exited loses its `NAME` and `NAME_PID` variables
@@ -1523,6 +2053,15 @@ pub const Shell = struct {
         }
     }
 
+    /// Reaps finished jobs when a coprocess is running, so an exited one
+    /// drops its variables. Callers pick the points where Bash reaps. A
+    /// script also drops the jobs `wait %N` has reported here, as Bash's
+    /// `cleanup_dead_jobs` does, so they stay findable only until then.
+    pub fn reapCoprocs(self: *Shell) void {
+        if (self.coproc_list.items.len != 0) self.reapJobs();
+        if (!self.interactive) self.jobs.sweep(self.gpa);
+    }
+
     fn coprocAlive(self: *const Shell, pid: i32) bool {
         for (self.jobs.jobs.items) |job| {
             if (job.last_pid == pid) return job.state != .done;
@@ -1540,18 +2079,15 @@ pub const Shell = struct {
     /// Block in the kernel until a child changes state, preserving statuses
     /// for jobs other than the one a caller is waiting for.
     pub fn waitJobEvent(self: *Shell) bool {
-        const event = proc.waitAny(linux.W.UNTRACED | linux.W.CONTINUED) orelse return false;
+        const continued: u32 = if (self.job_control) linux.W.CONTINUED else 0;
+        const event = self.takeAnyExit() orelse proc.waitAny(self.stopReports() | continued) orelse return false;
         for (self.jobs.jobs.items) |*job| {
             for (job.pids, 0..) |*pid, index| {
                 if (pid.* != event.pid) continue;
                 const status = event.status;
                 switch (status.kind) {
                     .exited, .signaled => {
-                        if (index + 1 == job.pids.len) {
-                            job.status = status.exitCode();
-                            job.signal = if (status.kind == .signaled) status.sig else null;
-                        }
-                        pid.* = 0;
+                        endProcess(job, index, status);
                         var alive = false;
                         for (job.pids) |candidate| {
                             if (candidate != 0) alive = true;
@@ -1559,8 +2095,8 @@ pub const Shell = struct {
                         if (!alive) job.state = .done;
                     },
                     .stopped => {
-                        job.state = .stopped;
                         job.signal = status.sig;
+                        if (job.state != .stopped) self.jobs.markStopped(job);
                     },
                     .continued => job.state = .running,
                 }
@@ -1570,15 +2106,77 @@ pub const Shell = struct {
         return true;
     }
 
-    /// Prints a line for every job that finished since the last call.
+    /// Prints a line for every job that finished since the last call, as
+    /// Bash does before a prompt: `[1]+  Done                    sleep 1`.
+    /// Every line is written before the reported jobs are dropped, so each
+    /// keeps the mark it had when it finished.
     pub fn notifyFinishedJobs(self: *Shell, fd: i32) void {
+        self.printFinishedJobs(fd, null);
+        self.jobs.sweep(self.gpa);
+    }
+
+    /// The lines of `notifyFinishedJobs` for every job but `skip`, without
+    /// dropping any job, so pointers into the table stay valid.
+    fn printFinishedJobs(self: *Shell, fd: i32, skip: ?*const jobs.Job) void {
         for (self.jobs.jobs.items) |*job| {
-            if (job.state != .done or job.notified) continue;
+            if (job.state != .done or job.notified or job == skip) continue;
             job.notified = true;
-            var buf: [512]u8 = undefined;
-            const line = std.fmt.bufPrint(&buf, "[{d}] Done  {s}\n", .{ job.id, job.command }) catch continue;
-            sys.writeStr(fd, line);
+            var buf: [4096]u8 = undefined;
+            sys.writeStr(fd, jobs.formatJob(&buf, job, self.jobs.marker(job), .short));
         }
+    }
+
+    /// `set -b` in an interactive shell with job control: a finished job is
+    /// reported as soon as the shell sees it end, not at the next prompt.
+    pub fn notifiesAtOnce(self: *const Shell) bool {
+        return self.options.notify and self.interactive and self.job_control;
+    }
+
+    /// `set -b` while the editor waits for a key: reaps the jobs that ended
+    /// and tells whether any has a line `notifyFinishedJobs` would print.
+    pub fn finishedUnreported(self: *Shell) bool {
+        if (!self.notifiesAtOnce()) return false;
+        self.reapJobs();
+        for (self.jobs.jobs.items) |job| {
+            if (job.state == .done and !job.notified) return true;
+        }
+        return false;
+    }
+
+    /// Blocks until any child changes state, leaving it unreaped (`WNOWAIT`)
+    /// unless it belongs to another job: then that job is reaped and, when
+    /// it is done, reported. False when the wait cannot tell (no children
+    /// left, or a child that no job owns), so the caller falls back to
+    /// waiting on its own pids alone.
+    fn awaitChildEvent(self: *Shell, waited: *jobs.Job) bool {
+        var info = std.mem.zeroes(linux.siginfo_t);
+        const stops: u32 = if (self.job_control) linux.W.STOPPED else 0;
+        const rc = linux.waitid(.ALL, 0, &info, linux.W.EXITED | stops | linux.W.NOWAIT, null);
+        switch (linux.errno(rc)) {
+            .SUCCESS => {},
+            .INTR => return true,
+            else => return false,
+        }
+        const pid = info.fields.common.first.piduid.pid;
+        if (std.mem.indexOfScalar(i32, waited.pids, pid) != null) return true;
+        for (self.jobs.jobs.items) |*other| {
+            if (other == waited or std.mem.indexOfScalar(i32, other.pids, pid) == null) continue;
+            self.reapJobState(other);
+            self.printFinishedJobs(2, waited);
+            return true;
+        }
+        return false;
+    }
+
+    /// Records that a foreground job stopped and tells the user, as Bash
+    /// does on Ctrl-Z: `[1]+  Stopped                 sleep 10`.
+    pub fn reportStopped(self: *Shell, job: *jobs.Job) void {
+        self.jobs.markStopped(job);
+        job.notified = true;
+        var buf: [4096]u8 = undefined;
+        buf[0] = '\n';
+        const line = jobs.formatJob(buf[1..], job, self.jobs.marker(job), .short);
+        sys.writeStr(self.default_err, buf[0 .. line.len + 1]);
     }
 };
 
@@ -1681,6 +2279,55 @@ pub fn freeValue(allocator: std.mem.Allocator, v: value.Value) void {
         },
         else => {},
     }
+}
+
+test "config.prompt survives its variable changing or going away" {
+    var sh = try Shell.initBare(std.testing.allocator);
+    defer sh.deinit();
+    try sh.setVar("prompt", .{ .string = "one> " });
+    sh.applyConfig();
+    try std.testing.expectEqualStrings("one> ", sh.config.prompt);
+    // What a universal refresh does between applyConfig and the next prompt.
+    try sh.setVar("prompt", .{ .string = "two> " });
+    try std.testing.expectEqualStrings("one> ", sh.config.prompt);
+    sh.applyConfig();
+    try std.testing.expectEqualStrings("two> ", sh.config.prompt);
+    _ = sh.unsetVar("prompt");
+    try std.testing.expectEqualStrings("two> ", sh.config.prompt);
+    sh.applyConfig();
+    try std.testing.expectEqualStrings("", sh.config.prompt);
+}
+
+test "settings return to their defaults when unset and read booleans strictly" {
+    var sh = try Shell.initBare(std.testing.allocator);
+    defer sh.deinit();
+    // The string "false" is a false setting, not a truthy string.
+    try sh.setVar("workspace_exec", .{ .string = "true" });
+    try sh.setVar("node_bin", .{ .string = "false" });
+    try sh.setVar("git_prompt", .{ .string = "off" });
+    try sh.setVar("python_venv", .{ .string = "banana" });
+    try sh.setVar("history_limit", .{ .int = 77 });
+    sh.applyConfig();
+    try std.testing.expect(sh.config.workspace_exec);
+    try std.testing.expect(!sh.config.node_bin);
+    try std.testing.expect(!sh.config.git_prompt);
+    try std.testing.expect(!sh.config.python_venv);
+    try std.testing.expectEqual(@as(usize, 77), sh.config.history_limit);
+    // Unset, every one goes back to its default.
+    _ = sh.unsetVar("workspace_exec");
+    _ = sh.unsetVar("node_bin");
+    _ = sh.unsetVar("git_prompt");
+    _ = sh.unsetVar("history_limit");
+    sh.applyConfig();
+    try std.testing.expect(!sh.config.workspace_exec);
+    try std.testing.expect(sh.config.node_bin);
+    try std.testing.expect(sh.config.git_prompt);
+    try std.testing.expectEqual(@as(usize, 5000), sh.config.history_limit);
+    try std.testing.expectEqual(@as(usize, 5000), sh.hist.limit);
+    // A real boolean works too.
+    try sh.setVar("workspace_exec", .{ .boolean = false });
+    sh.applyConfig();
+    try std.testing.expect(!sh.config.workspace_exec);
 }
 
 test "variables are deep-copied and freed" {

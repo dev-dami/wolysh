@@ -257,6 +257,8 @@ class Term:
         for name in files:
             open(os.path.join(self.tmp.name, name), "w").close()
         self.screen = Screen(cols, rows, reflow)
+        # Every byte wsh wrote, for tests that look at the sequences.
+        self.raw = bytearray()
         self.pid, self.fd = pty.fork()
         if self.pid == 0:
             os.chdir(self.tmp.name)
@@ -272,6 +274,7 @@ class Term:
                 chunk = os.read(self.fd, 65536)
             except OSError:
                 return
+            self.raw += chunk
             self.screen.feed(chunk)
 
     def wait(self, predicate, timeout=TIMEOUT):
@@ -286,25 +289,37 @@ class Term:
             self.pump(0.05)
         return predicate(self.screen)
 
-    def settle(self, quiet=0.15):
-        last = time.time()
-        while time.time() - last < quiet:
+    def settle(self, quiet=0.15, first=0.0):
+        """Reads output until it has been quiet for `quiet` seconds. A busy
+        machine can delay wsh's reply by more than `quiet`, so with `first`
+        the wait is also held open until the first byte of the reply
+        arrives (or `first` seconds pass, for keys that print nothing)."""
+        start = last = time.time()
+        got = first == 0.0
+        while True:
+            if got and time.time() - last >= quiet:
+                return
+            if not got and time.time() - start >= first:
+                got = True
+                last = time.time()
             r, _, _ = select.select([self.fd], [], [], 0.02)
             if r:
                 try:
                     chunk = os.read(self.fd, 65536)
                 except OSError:
                     return
+                self.raw += chunk
                 self.screen.feed(chunk)
                 last = time.time()
+                got = True
 
-    def send(self, data, quiet=0.15):
+    def send(self, data, quiet=0.15, first=2.0):
         os.write(self.fd, data if isinstance(data, bytes) else data.encode())
-        self.settle(quiet)
+        self.settle(max(quiet, 0.25) if first else quiet, first)
 
     def type(self, text):
         for ch in text:
-            self.send(ch, quiet=0.01)
+            self.send(ch, quiet=0.01, first=0.0)
         self.settle()
 
     def resize(self, cols, rows):
@@ -390,6 +405,35 @@ class EditorRenderTests(unittest.TestCase):
         t.type("Y")
         self.expect(t, ["  … echo 3", "  … echo 4", "  … echo 5",
                         "  … echo 6", "  … echo 7", "  … echo 8Y"], (5, 11))
+
+    def test_a_closing_brace_on_a_continuation_line_is_not_an_error(self):
+        t = self.term()
+        t.type("if true {\recho hi\r")
+        mark = len(t.raw)
+        t.type("}")
+        self.expect(t, ["$ if true {", "  … echo hi", "  … }"])
+        frame = bytes(t.raw[mark:])
+        self.assertIn(b"}", frame)
+        self.assertNotIn(b"\x1b[31m}", frame)
+        # A brace with nothing open is still flagged.
+        t2 = self.term()
+        t2.type("}")
+        self.assertIn(b"\x1b[31m}", bytes(t2.raw))
+
+    def test_a_case_pattern_is_not_painted_as_a_command(self):
+        t = self.term()
+        t.type("case x in\r")
+        mark = len(t.raw)
+        t.type("x) echo y")
+        frame = bytes(t.raw[mark:])
+        self.assertIn(b"x)", frame)
+        self.assertNotIn(b"\x1b[1m\x1b[31mx", frame)
+        # A bare subshell closed on a later line is not an error either.
+        t2 = self.term()
+        t2.type("(\recho hi\r")
+        mark = len(t2.raw)
+        t2.type(")")
+        self.assertNotIn(b"\x1b[31m)", bytes(t2.raw[mark:]))
 
     def test_ctrl_c_on_an_earlier_line_keeps_the_later_ones(self):
         t = self.term()
@@ -514,6 +558,22 @@ class EditorRenderTests(unittest.TestCase):
         t.send(b"\x14")
         self.expect(t, ["$ echo " + "a" * 13, "hi", "$ echo " + "a" * 13, ""], (3, 0))
 
+    def test_a_bound_history_clear_drops_the_shown_suggestion(self):
+        t = self.term(history=["echo hello"], config="bind -x '\"\\C-t\": history -c'\n")
+        t.type("ec")
+        self.expect(t, ["$ echo hello"], (0, 4))
+        t.send(b"\x14")
+        cursor_line = lambda s: s.lines()[s.y]
+        self.assertTrue(t.wait(lambda s: cursor_line(s) == "$ ec" and s.x == 4, timeout=2.0),
+                        "\n" + t.screen.dump())
+        t.send(END)
+        self.assertTrue(t.wait(lambda s: cursor_line(s) == "$ ec" and s.x == 4, timeout=2.0),
+                        "\n" + t.screen.dump())
+        t.send(CTRL_U)
+        t.type("echo ok")
+        t.send(ENTER)
+        self.assertTrue(t.wait(lambda s: "ok" in s.lines(), timeout=2.0), "\n" + t.screen.dump())
+
     def resized(self, reflow, cols, new_cols, keys, expected, files=()):
         """Types `keys` on a `cols` wide screen below some earlier output,
         resizes it to `new_cols` and checks the frame reads `expected` once,
@@ -570,6 +630,96 @@ class EditorRenderTests(unittest.TestCase):
                     t = self.resized(reflow, cols, new_cols, keys, rows + ["apple    avocado", "apricot"]
                                      if new_cols == 20 else rows + ["apple  apricot  avocado"], files)
                     self.assertEqual("\n".join(t.screen.lines()).count("avocado"), 1, t.screen.dump())
+
+    def test_redo_follows_undo_and_a_new_edit_clears_it(self):
+        t = self.term(cols=40)
+        t.type("echo one")
+        t.send(b"\x1f")  # Ctrl-_ undoes the typed run
+        self.expect(t, ["$"])
+        t.send(b"\x1b/")  # Alt-/ redoes it
+        self.expect(t, ["$ echo one"])
+        t.send(b"\x1f")
+        t.send(b"\x1b[90;6u")  # Ctrl-Shift-Z
+        self.expect(t, ["$ echo one"])
+        t.send(b"\x1f")
+        t.type("x")
+        t.send(b"\x1b/")
+        self.expect(t, ["$ x"])
+
+    def test_ctrl_c_then_up_recalls_the_cancelled_line(self):
+        t = self.term(cols=40, history=["echo old"])
+        t.type("echo cancelled")
+        t.send(b"\x03")
+        self.assertTrue(t.wait(lambda s: s.lines()[s.y].startswith("$") and s.y > 0),
+                        "Ctrl-C leaves the cancelled line on screen and a fresh prompt below it\n"
+                        + t.screen.dump())
+        t.send(UP)
+        self.assertTrue(t.wait(lambda s: "$ echo cancelled" in s.lines()[s.y]),
+                        "the first Up recalls the line Ctrl-C cancelled\n" + t.screen.dump())
+        t.send(UP)
+        self.assertTrue(t.wait(lambda s: "$ echo old" in s.lines()[s.y]),
+                        "the second Up recalls the older history entry\n" + t.screen.dump())
+
+    def test_glob_hint_counts_matches_and_a_suggestion_wins(self):
+        t = self.term(cols=40, files=["a1.txt", "a2.txt", "a3.txt"])
+        t.type("ls a*.txt")
+        self.assertTrue(t.wait(lambda s: "3 files" in s.lines()[s.y]), t.screen.dump())
+        t.send(b"\x15")
+        t.type("ls b*")
+        self.assertTrue(t.wait(lambda s: "no match" in s.lines()[s.y]), t.screen.dump())
+        t.send(b"\x15")
+        t.type("a*")
+        self.assertNotIn("\u2192", t.screen.lines()[t.screen.y])
+
+    def test_typing_draws_only_what_changed(self):
+        # After the first character, a printable one at the end of the line
+        # writes itself (and its colour), never an erase: no flicker.
+        t = self.term(cols=40)
+        t.type("e")
+        del t.raw[:]
+        t.type("cho hello")
+        self.expect(t, ["$ echo hello"], cursor=(0, 12))
+        self.assertNotRegex(bytes(t.raw), rb"\x1b\[[012]?[JK]")
+        self.assertLess(len(t.raw), 9 * 40, bytes(t.raw))
+
+    def test_typing_over_a_suggestion_and_deleting_stay_correct(self):
+        t = self.term(cols=40, history=["echo hello world"])
+        t.type("echo he")
+        self.expect(t, ["$ echo hello world"], cursor=(0, 9))
+        t.send(b"\x7f")
+        t.send(b"\x7f")
+        self.expect(t, ["$ echo hello world"], cursor=(0, 7))
+        t.type("x")
+        self.expect(t, ["$ echo x"], cursor=(0, 8))
+        t.send(LEFT)
+        t.type("Y")
+        self.expect(t, ["$ echo Yx"], cursor=(0, 8))
+        t.send(CTRL_U)
+        t.send(CTRL_K)
+        t.type("\u65e5\u672c")
+        self.expect(t, ["$ \u65e5\u672c"], cursor=(0, 6))
+        t.send(b"\x7f")
+        self.expect(t, ["$ \u65e5"], cursor=(0, 4))
+
+    def test_enter_on_an_open_quote_continues_the_command(self):
+        t = self.term(cols=40)
+        t.type('echo "abc')
+        t.send(b"\r")
+        self.assertTrue(t.wait(lambda s: s.y == 1),
+                        "Enter on an open quote opens a second input row\n" + t.screen.dump())
+        t.type('def"')
+        t.send(b"\r")
+        # The echoed command already carries `abc` and `def`, so wait for the
+        # command's own output instead: the two rows it prints, then a fresh
+        # prompt with the cursor on its empty line.
+        def ran(s):
+            lines = s.lines()
+            return (lines[0].startswith('$ echo "abc') and lines[1].endswith('def"')
+                    and lines[2:4] == ["abc", "def"] and lines[4].startswith("$")
+                    and (s.y, s.x) == (4, 2))
+        self.assertTrue(t.wait(ran),
+                        "the continued command prints both rows, then a new prompt\n" + t.screen.dump())
+        t.close()
 
 
 if __name__ == "__main__":

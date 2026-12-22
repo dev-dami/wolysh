@@ -7,6 +7,7 @@
 const std = @import("std");
 const linux = std.os.linux;
 const sys = @import("sys.zig");
+const autoload = @import("autoload.zig");
 const shellmod = @import("shell.zig");
 const value = @import("value.zig");
 const fs = @import("fs.zig");
@@ -24,12 +25,15 @@ const complete_builtin = @import("builtins/complete.zig");
 const printf_builtin = @import("builtins/printf.zig");
 const read_builtin = @import("builtins/read.zig");
 const describe_builtin = @import("builtins/describe.zig");
+const funcsave_builtin = @import("builtins/funcsave.zig");
 const jobctl_builtin = @import("builtins/jobctl.zig");
 const getopts_builtin = @import("builtins/getopts.zig");
 const help_builtin = @import("builtins/help.zig");
 const process_builtin = @import("builtins/process.zig");
 const dirstack_builtin = @import("builtins/dirstack.zig");
+const abbr_builtin = @import("builtins/abbr.zig");
 const exports_builtin = @import("builtins/exports.zig");
+const universal_builtin = @import("builtins/universal.zig");
 const test_builtin = @import("builtins/test.zig");
 const strict = @import("strict.zig");
 const arith = @import("arith.zig");
@@ -41,6 +45,9 @@ const caller_builtin = @import("builtins/caller.zig");
 const fc_builtin = @import("builtins/fc.zig");
 const bind_builtin = @import("builtins/bind.zig");
 const out_builtin = @import("builtins/out.zig");
+const ports_builtin = @import("builtins/ports.zig");
+const workspace_builtin = @import("builtins/workspace.zig");
+const workspace = @import("workspace.zig");
 
 const Shell = shellmod.Shell;
 
@@ -506,48 +513,73 @@ fn exitStatus(text: []const u8) ?u8 {
 
 // --- jobs ------------------------------------------------------------------
 
+/// Resolves a job spec; no spec means the current job (`%+`).
 fn resolveJob(ctx: Ctx, spec: ?[]const u8) ?*jobs.Job {
-    const text = spec orelse return ctx.sh.jobs.mostRecent();
-    if (text.len == 0) return ctx.sh.jobs.mostRecent();
-    return switch (ctx.sh.jobs.lookup(text)) {
+    const text = spec orelse "%+";
+    return switch (ctx.sh.jobs.lookup(if (text.len == 0) "%+" else text)) {
         .found => |job| job,
         .none, .ambiguous => null,
     };
 }
 
+/// The job `fg` or `bg` acts on, reporting a missing one as Bash words it.
+fn jobForResume(ctx: Ctx, builtin: []const u8) ?*jobs.Job {
+    const spec = ctx.arg(1);
+    if (resolveJob(ctx, spec)) |job| return job;
+    ctx.errFmt("wsh: {s}: {s}: no such job\n", .{ builtin, spec orelse "current" });
+    return null;
+}
+
 fn builtinFg(ctx: Ctx) u8 {
-    ctx.sh.reapJobs();
-    const job = resolveJob(ctx, ctx.arg(1)) orelse {
-        ctx.err("wsh: fg: no such job\n");
+    // Without job control (a script or `-c`) Bash refuses `fg` and `bg`.
+    if (!ctx.sh.job_control) {
+        ctx.err("wsh: fg: no job control\n");
         return 1;
-    };
+    }
+    ctx.sh.reapJobs();
+    const job = jobForResume(ctx, "fg") orelse return 1;
     ctx.outFmt("{s}\n", .{job.command});
     return resumeJob(ctx, job, true);
 }
 
 fn builtinBg(ctx: Ctx) u8 {
-    ctx.sh.reapJobs();
-    const job = resolveJob(ctx, ctx.arg(1)) orelse {
-        ctx.err("wsh: bg: no such job\n");
+    if (!ctx.sh.job_control) {
+        ctx.err("wsh: bg: no job control\n");
         return 1;
-    };
+    }
+    ctx.sh.reapJobs();
+    const job = jobForResume(ctx, "bg") orelse return 1;
+    if (job.state == .running) {
+        ctx.errFmt("wsh: bg: job {d} already in background\n", .{job.id});
+        return 0;
+    }
     return resumeJob(ctx, job, false);
 }
 
 fn resumeJob(ctx: Ctx, job: *jobs.Job, foreground: bool) u8 {
     job.state = .running;
     job.notified = false;
+    // `fg` makes the job current; `bg` leaves the marks alone and prints
+    // the one the job has, `[1]+ sleep 10 &`, as Bash's `start_job` does.
+    if (foreground) ctx.sh.jobs.setCurrent(job.id);
+    // `fg` hands over the terminal before SIGCONT, as Bash's `start_job`
+    // does: a job that reads the moment it resumes would otherwise still be
+    // in the background and stop again on SIGTTIN.
+    if (foreground) ctx.sh.giveTerminal(job.pgid);
     proc.signalGroup(job.pgid, .CONT);
     if (!foreground) {
-        ctx.outFmt("[{d}] {s}\n", .{ job.id, job.command });
+        const mark = [1]u8{ctx.sh.jobs.marker(job)};
+        const shown: []const u8 = if (mark[0] == ' ') "" else &mark;
+        ctx.outFmt("[{d}]{s} {s} &\n", .{ job.id, shown, job.command });
         return 0;
     }
+    job.foreground = true;
     const outcome = ctx.sh.waitForeground(job);
     if (outcome.stopped) {
-        job.state = .stopped;
-        job.foreground = false;
+        ctx.sh.reportStopped(job);
         return outcome.status;
     }
+    ctx.sh.reportForegroundSignal(job);
     if (ctx.sh.jobs.indexOf(job)) |index| ctx.sh.jobs.removeAt(ctx.sh.gpa, index);
     return outcome.status;
 }
@@ -573,20 +605,53 @@ fn jobForPid(ctx: Ctx, pid: i32) ?*jobs.Job {
     return null;
 }
 
+/// True when every process of `job` still counted as running has an exit
+/// `Shell.collectExits` already took from the kernel.
+fn exitsCollected(job: *const jobs.Job) bool {
+    if (job.state == .done or job.exits.len != job.pids.len) return false;
+    var any = false;
+    for (job.pids, job.exits) |pid, exit| {
+        if (pid == 0) continue;
+        if (exit == null) return false;
+        any = true;
+    }
+    return any;
+}
+
 fn finishJob(ctx: Ctx, job: *jobs.Job) u8 {
+    // A script tells about a job a signal killed when `wait` reports it,
+    // as Bash does.
     if (job.state == .done) {
+        if (!job.notified) ctx.sh.reportKilled(job);
         job.notified = true;
         return job.status;
     }
     const outcome = ctx.sh.waitForeground(job);
-    job.state = if (outcome.stopped) .stopped else .done;
+    if (outcome.stopped) ctx.sh.jobs.markStopped(job) else job.state = .done;
     job.status = outcome.status;
+    if (!outcome.stopped and !job.notified) ctx.sh.reportKilled(job);
     job.notified = !outcome.stopped;
     return outcome.status;
 }
 
+/// `wait` for one job. A finished job it reports a second time (`wait %1;
+/// wait %1`, or `jobs; wait %1`) leaves the table, as Bash's
+/// `wait_for_job` deletes a job already marked notified, so a third
+/// `wait %1` finds nothing. `wait $pid` still has the remembered status.
+fn waitJob(ctx: Ctx, job: *jobs.Job) u8 {
+    const reported = job.state == .done and job.notified;
+    const status = finishJob(ctx, job);
+    if (reported) {
+        if (ctx.sh.jobs.indexOf(job)) |index| ctx.sh.jobs.removeAt(ctx.sh.gpa, index);
+    }
+    return status;
+}
+
 fn builtinWait(ctx: Ctx) u8 {
     ctx.sh.reapJobs();
+    // A finished job stays until something forks or a `wait` reports it, as
+    // in Bash: `wait -n %1; wait %2` still finds job 2's status. The forks
+    // that drop jobs (`reapForCommandString`) cover `sleep 1; wait %1`.
 
     // `-n` returns the next job to finish; `-p VAR` stores the pid it waited
     // for; `-f` waits for termination, which is what plain `wait` does here.
@@ -651,7 +716,9 @@ fn builtinWait(ctx: Ctx) u8 {
             for (ctx.sh.jobs.jobs.items) |*job| {
                 if (selected.items.len != 0 and std.mem.indexOfScalar(u32, selected.items, job.id) == null) continue;
                 if (job.state == .running) running = true;
-                if (job.state != .done) continue;
+                // A job already reported (by `wait %N` earlier on a script's
+                // line) is skipped, as Bash skips notified jobs.
+                if (job.state != .done or job.notified) continue;
                 const status = job.status;
                 if (pid_var) |name| ctx.sh.setVar(name, .{ .int = job.last_pid }) catch {};
                 const job_index = ctx.sh.jobs.indexOf(job).?;
@@ -664,10 +731,19 @@ fn builtinWait(ctx: Ctx) u8 {
     }
 
     if (index >= ctx.argv.len) {
+        // A bare `wait` discards the statuses of every finished job, as Bash
+        // does (POSIX allows it): `wait $pid` afterwards reports 127. A
+        // non-interactive shell keeps the `$!` job, unless it had already
+        // been reported, so `wait $!` still works.
         for (ctx.sh.jobs.jobs.items) |*job| {
+            const reported = job.notified;
             _ = finishJob(ctx, job);
+            if (job.state != .done) continue;
+            // A job a signal killed has had its notice and goes, as in Bash.
+            job.notified = ctx.sh.interactive or reported or job.signal != null or job.last_pid != ctx.sh.last_bg_pid;
         }
-        ctx.sh.jobs.sweep(ctx.sh.gpa);
+        ctx.sh.jobs.sweepNow(ctx.sh.gpa);
+        ctx.sh.jobs.forgetFinished();
         return 0;
     }
 
@@ -675,7 +751,8 @@ fn builtinWait(ctx: Ctx) u8 {
     while (index < ctx.argv.len) : (index += 1) {
         const spec = ctx.argv[index];
 
-        // A bare number is a job id, a pid belonging to a job, or a raw pid.
+        // A bare number is always a pid (a job's or a raw child's), never a
+        // job id: that takes `%N`, as in Bash.
         if (isDigits(spec)) {
             const number = std.fmt.parseInt(i32, spec, 10) catch {
                 ctx.errFmt("wsh: wait: {s}: no such job\n", .{spec});
@@ -688,20 +765,19 @@ fn builtinWait(ctx: Ctx) u8 {
                 continue;
             }
             if (pid_var) |name| ctx.sh.setVar(name, .{ .int = number }) catch {};
-            if (ctx.sh.jobs.findById(@intCast(number))) |job| {
-                status = finishJob(ctx, job);
-                continue;
-            }
             if (jobForPid(ctx, number)) |job| {
-                status = finishJob(ctx, job);
+                status = waitJob(ctx, job);
                 continue;
             }
-            if (ctx.sh.jobs.finishedStatus(number)) |remembered| {
+            if (std.mem.indexOfScalar(i32, ctx.sh.jobs.disowned.items, number) != null) {
+                // Bash does not wait for a disowned job's process: 0 at once.
+                status = 0;
+            } else if (ctx.sh.jobs.finishedStatus(number)) |remembered| {
                 status = remembered;
             } else if (proc.waitPid(number, 0)) |st| {
                 status = st.exitCode();
             } else {
-                ctx.errFmt("wsh: wait: {s}: not a child of this shell\n", .{spec});
+                ctx.errFmt("wsh: wait: pid {d} is not a child of this shell\n", .{number});
                 status = 127;
             }
             continue;
@@ -713,9 +789,11 @@ fn builtinWait(ctx: Ctx) u8 {
             continue;
         };
         if (pid_var) |name| ctx.sh.setVar(name, .{ .int = job.last_pid }) catch {};
-        status = finishJob(ctx, job);
+        status = waitJob(ctx, job);
     }
-    ctx.sh.jobs.sweep(ctx.sh.gpa);
+    // A script keeps the jobs it waited for until the line ends (`runList`
+    // sweeps them there), as Bash does; with `-c` or interactively they go now.
+    if (ctx.sh.interactive or ctx.sh.command_string) ctx.sh.jobs.sweepNow(ctx.sh.gpa);
     return status;
 }
 
@@ -756,14 +834,26 @@ fn builtinKill(ctx: Ctx) u8 {
     }
 
     var delivered = false;
+    // Nothing is reaped or dropped first: with `-c` a job reaped earlier is
+    // gone already (`(exit 3) & sleep 0.1; kill %1` fails), while one reaped
+    // during `wait -n %1` is still there for `kill %2`, as in Bash.
     for (ctx.argv[index..]) |target| {
         if (target.len != 0 and target[0] == '%') {
             const job = resolveJob(ctx, target) orelse {
                 ctx.errFmt("wsh: kill: {s}: no such job\n", .{target});
                 continue;
             };
+            // Bash's `kill_pid` marks the job unreported, so a script's
+            // `jobs; kill %1; jobs` lists a finished job twice.
+            job.notified = false;
             const err = proc.sendSignal(-job.pgid, sig);
-            if (err == .SUCCESS) {
+            // A job whose exits were collected but not yet applied is, to
+            // Bash, still in the table with its processes; signalling it
+            // succeeds there, as it did while they were zombies. Without job
+            // control Bash signals only the processes still running, so a
+            // finished job succeeds too.
+            const gone = exitsCollected(job) or (job.state == .done and !ctx.sh.job_control);
+            if (err == .SUCCESS or (err == .SRCH and gone)) {
                 delivered = true;
             } else {
                 ctx.errFmt("wsh: kill: {s}: {s}\n", .{ target, proc.errorText(err) });
@@ -774,6 +864,11 @@ fn builtinKill(ctx: Ctx) u8 {
             ctx.errFmt("wsh: kill: `{s}': not a pid or valid job spec\n", .{target});
             continue;
         };
+        // Bash reaps a finished background child in its SIGCHLD handler, so
+        // `kill -0 $!` stops succeeding once it exits. Take the kernel's
+        // status of finished children here (the job and its status stay), or
+        // a builtin-only `until ! kill -0 $!` loop would see a zombie forever.
+        ctx.sh.collectExits();
         const err = proc.sendSignal(pid, sig);
         if (err == .SUCCESS) {
             delivered = true;
@@ -896,6 +991,10 @@ fn builtinWhich(ctx: Ctx) u8 {
         var arena_state = std.heap.ArenaAllocator.init(ctx.sh.gpa);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
+        if (autoload.find(ctx.sh, arena, name)) |path| {
+            ctx.outFmt("{s}: shell function autoloaded from {s}\n", .{ name, path });
+            continue;
+        }
         const resolved = proc.resolve(arena, name, ctx.sh.pathEnv()) catch null;
         if (resolved) |path| {
             ctx.outFmt("{s}\n", .{path});
@@ -964,8 +1063,16 @@ pub fn runExternal(ctx: Ctx, argv: []const []const u8, path_env: []const u8) u8 
         .exec = exec,
         .stdio = .{ .in = ctx.stdin, .out = ctx.stdout, .err = ctx.stderr },
     };
-    const launched = proc.launch(arena, &.{stage}, .{ .new_group = ctx.sh.job_control }) catch return 1;
-    const job = ctx.sh.jobs.add(ctx.sh.gpa, launched.pgid, launched.pids, argv[0], true) catch return 1;
+    // `command cmd` ending `-c` is exec'd like `cmd` (`Shell.mayExecInPlace`).
+    if (ctx.sh.mayExecInPlace(stage)) return ctx.sh.execInPlace(stage);
+    const launched = proc.launch(arena, &.{stage}, .{
+        .new_group = ctx.sh.job_control,
+        .terminal_fd = if (ctx.sh.job_control) ctx.sh.tty_fd else -1,
+    }) catch return 1;
+    const job = ctx.sh.jobs.add(ctx.sh.gpa, launched.pgid, launched.pids, argv[0], true) catch {
+        proc.abortLaunch(launched.pids, launched.pgid, if (ctx.sh.job_control) ctx.sh.tty_fd else -1);
+        return 1;
+    };
     const outcome = ctx.sh.waitForeground(job);
     if (ctx.sh.jobs.indexOf(job)) |idx| ctx.sh.jobs.removeAt(ctx.sh.gpa, idx);
     return outcome.status;
@@ -1027,9 +1134,16 @@ fn builtinExec(ctx: Ctx) u8 {
         if (fd != target) _ = linux.dup3(fd, @intCast(target), 0);
     }
 
+    // A `zig build` run Tab started would outlive the shell it belongs to,
+    // unseen by the new program: end it first.
+    workspace.stopSteps(ctx.sh.gpa);
     // Children get the default dispositions back; exec does not fork.
     proc.resetSignals();
+    proc.ignoreTrappedChld();
     const err = linux.errno(linux.execve(path.ptr, argv, envp));
+    // The script runner below, or this shell if it carries on, must read
+    // its children's statuses.
+    proc.unignoreTrappedChld();
 
     if (err == .NOEXEC) {
         const shell = ctx.sh.shellExecutable();
@@ -1080,6 +1194,8 @@ const table = [_]Builtin{
     .{ .name = "printf", .summary = "format and print arguments", .run = printf_builtin.run },
     .{ .name = "exit", .summary = "exit the shell", .run = builtinExit },
     .{ .name = "export", .summary = "set an environment variable", .run = exports_builtin.exportBuiltin },
+    .{ .name = "universal", .summary = "set variables that persist and are shared between shells", .run = universal_builtin.universal },
+    .{ .name = "path", .summary = "add, remove and list PATH entries", .run = universal_builtin.path },
     .{ .name = "import-env", .summary = "import the environment a bash script exports", .run = import_env.run },
     .{ .name = "unset", .summary = "remove a variable", .run = builtinUnset },
     .{ .name = "set", .summary = "set shell options and positional parameters", .run = set_builtin.run },
@@ -1088,13 +1204,17 @@ const table = [_]Builtin{
     .{ .name = "typeset", .summary = "set variable attributes and arrays", .run = declare_builtin.declare },
     .{ .name = "readonly", .summary = "mark variables readonly", .run = exports_builtin.readonlyBuiltin },
     .{ .name = "alias", .summary = "define or list aliases", .run = builtinAlias },
+    .{ .name = "abbr", .summary = "define fish-style abbreviations expanded as you type", .run = abbr_builtin.run },
     .{ .name = "unalias", .summary = "remove an alias", .run = builtinUnalias },
+    .{ .name = "funcsave", .summary = "save functions to the autoload directory", .run = funcsave_builtin.run },
     .{ .name = "jobs", .summary = "list background jobs", .run = jobctl_builtin.jobsBuiltin },
     .{ .name = "wait", .summary = "wait for background jobs", .run = builtinWait },
     .{ .name = "parallel", .summary = "run commands with bounded concurrency", .run = builtinParallel },
     .{ .name = "run", .summary = "start, follow and stop background runs", .run = builtinAgent },
     .{ .name = "session", .summary = "keep named shells between calls", .run = builtinAgent },
     .{ .name = "out", .summary = "summarize, search and check command output within a byte budget", .run = out_builtin.run },
+    .{ .name = "ports", .summary = "list listening TCP sockets and the processes holding them", .run = ports_builtin.run },
+    .{ .name = "workspace", .summary = "show the project around the current directory", .run = workspace_builtin.run },
     .{ .name = "fg", .summary = "bring a job to the foreground", .run = builtinFg },
     .{ .name = "bg", .summary = "resume a job in the background", .run = builtinBg },
     .{ .name = "kill", .summary = "send a signal to a process or job", .run = builtinKill },
@@ -1249,7 +1369,55 @@ test "wait with no jobs succeeds and rejects unknown specs" {
 }
 
 test "wait blocks on a named job and reports its status" {
-    for ([_]bool{ false, true }) |pre_reap| {
+    // A script keeps the job `wait %1` reported until the line ends (where
+    // `reapCoprocs` sweeps it); with `-c` it goes at once. A job that finished
+    // before `wait` ran is still found (only a fork drops it), as in Bash.
+    for ([_]bool{ false, true }) |command_string| {
+        for ([_]bool{ false, true }) |pre_reap| {
+            var sh = try Shell.initBare(std.testing.allocator);
+            defer sh.deinit();
+            sh.command_string = command_string;
+
+            var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+            defer arena_state.deinit();
+            const arena = arena_state.allocator();
+
+            const exec = try arena.create(proc.Exec);
+            exec.* = .{
+                .path = "/bin/sh",
+                .argv = try proc.buildArgv(arena, &.{ "sh", "-c", "exit 7" }),
+                .envp = try proc.buildArgv(arena, &.{"PATH=/usr/bin:/bin"}),
+            };
+            const launched = try proc.launch(arena, &.{.{ .exec = exec }}, .{ .new_group = false });
+            _ = try sh.jobs.add(testing.allocator, launched.pgid, launched.pids, "sh -c exit 7", false);
+
+            if (pre_reap) {
+                while (sh.jobs.findById(1).?.state != .done) {
+                    try testing.expect(sh.waitJobEvent());
+                }
+            }
+            const argv = [_][]const u8{ "wait", "%1" };
+            const ctx = Ctx{ .sh = &sh, .argv = &argv, .stderr = -1 };
+            if (command_string) {
+                try testing.expectEqual(@as(u8, 7), builtinWait(ctx));
+                try testing.expectEqual(@as(usize, 0), sh.jobs.count());
+                continue;
+            }
+            // A script keeps the job after the first `wait %1`; the second
+            // reports it again and drops it, as Bash does.
+            try testing.expectEqual(@as(u8, 7), builtinWait(ctx));
+            try testing.expectEqual(@as(usize, 1), sh.jobs.count());
+            try testing.expectEqual(@as(u8, 7), builtinWait(ctx));
+            try testing.expectEqual(@as(usize, 0), sh.jobs.count());
+            try testing.expectEqual(@as(u8, 127), builtinWait(ctx));
+        }
+    }
+}
+
+test "collecting an exit reaps the zombie but leaves the job running until applied" {
+    // `reapJobs` applies the kept exit, and so does `waitJobEvent` (what
+    // `wait -n` blocks in), which must not wait in the kernel for it.
+    for ([_]bool{ false, true }) |via_wait| {
         var sh = try Shell.initBare(std.testing.allocator);
         defer sh.deinit();
 
@@ -1264,16 +1432,26 @@ test "wait blocks on a named job and reports its status" {
             .envp = try proc.buildArgv(arena, &.{"PATH=/usr/bin:/bin"}),
         };
         const launched = try proc.launch(arena, &.{.{ .exec = exec }}, .{ .new_group = false });
-        _ = try sh.jobs.add(testing.allocator, launched.pgid, launched.pids, "sh -c exit 7", false);
+        const job = try sh.jobs.add(testing.allocator, launched.pgid, launched.pids, "sh -c exit 7", false);
 
-        if (pre_reap) {
-            while (sh.jobs.findById(1).?.state != .done) {
-                try testing.expect(sh.waitJobEvent());
-            }
+        var tries: usize = 0;
+        while (job.exits[0] == null and tries < 500) : (tries += 1) {
+            sh.collectExits();
+            if (job.exits[0] == null) _ = linux.nanosleep(&.{ .sec = 0, .nsec = 10 * std.time.ns_per_ms }, null);
         }
-        const argv = [_][]const u8{ "wait", "%1" };
-        try testing.expectEqual(@as(u8, 7), builtinWait(Ctx{ .sh = &sh, .argv = &argv, .stderr = -1 }));
-        try testing.expectEqual(@as(usize, 0), sh.jobs.count());
+        try testing.expect(job.exits[0] != null);
+        // The zombie is gone, yet the job still counts as running.
+        var wstatus: u32 = 0;
+        try testing.expectEqual(linux.E.CHILD, linux.errno(linux.waitpid(launched.pids[0], &wstatus, linux.W.NOHANG)));
+        try testing.expectEqual(jobs.State.running, job.state);
+
+        if (via_wait) {
+            try testing.expect(sh.waitJobEvent());
+        } else {
+            sh.reapJobs();
+        }
+        try testing.expectEqual(jobs.State.done, job.state);
+        try testing.expectEqual(@as(u8, 7), job.status);
     }
 }
 

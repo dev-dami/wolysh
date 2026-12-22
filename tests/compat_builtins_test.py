@@ -6,6 +6,7 @@ import pty
 import re
 import select
 import shlex
+import socket
 import signal
 import subprocess
 import tempfile
@@ -18,9 +19,9 @@ SHELL = ROOT / "zig-out" / "bin" / "wsh"
 
 
 def run_shell(command, **kwargs):
+    kwargs.setdefault("cwd", ROOT)
     return subprocess.run(
         [str(SHELL), "--no-config", "-c", command],
-        cwd=ROOT,
         capture_output=True,
         timeout=10,
         check=False,
@@ -29,9 +30,9 @@ def run_shell(command, **kwargs):
 
 
 def run_bash(command, **kwargs):
+    kwargs.setdefault("cwd", ROOT)
     return subprocess.run(
         ["bash", "--norc", "--noprofile", "-c", command],
-        cwd=ROOT,
         capture_output=True,
         timeout=10,
         check=False,
@@ -387,11 +388,54 @@ class MiscBuiltinTests(unittest.TestCase):
                            "disown -h %2; jobs -l %2 | wc -l; kill %2; disown -a; jobs; disown %9; echo rc=$?")
         lines = result.stdout.decode().splitlines()
         self.assertEqual(lines[0].strip(), "2")
-        self.assertRegex(lines[1], r"^\[1\] - Running  sleep 5")
-        self.assertRegex(lines[2], r"^\[2\] \+ Running  sleep 6")
+        self.assertRegex(lines[1], r"^\[1\]-  Running +sleep 5")
+        self.assertRegex(lines[2], r"^\[2\]\+  Running +sleep 6")
         self.assertEqual(lines[3].strip(), "1")
         self.assertEqual(lines[4], "rc=1")
         self.assertIn(b"%9: no such job", result.stderr)
+
+
+class PortsTests(unittest.TestCase):
+    """`ports` names a listener this test starts on a port the kernel picks."""
+
+    def setUp(self):
+        self.listener = socket.socket()
+        self.listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.listener.bind(("127.0.0.1", 0))
+        self.listener.listen(8)
+        self.port = self.listener.getsockname()[1]
+
+    def tearDown(self):
+        self.listener.close()
+
+    def test_a_listening_socket_is_named(self):
+        result = run_shell(f"ports {self.port}")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        fields = result.stdout.decode().split()
+        self.assertEqual(fields[0], str(self.port))
+        self.assertEqual(fields[1], str(os.getpid()))
+        self.assertIn("python", fields[2])
+
+    def test_the_listing_holds_every_listener(self):
+        result = run_shell("ports")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        ports = [int(line.split()[0]) for line in result.stdout.decode().splitlines()]
+        self.assertIn(self.port, ports)
+        self.assertEqual(ports, sorted(ports))
+
+    def test_a_free_port_exits_one(self):
+        spare = socket.socket()
+        spare.bind(("127.0.0.1", 0))
+        free = spare.getsockname()[1]
+        spare.close()
+        result = run_shell(f"ports {free}")
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.stdout, b"")
+
+    def test_a_bad_port_is_a_usage_error(self):
+        result = run_shell("ports http")
+        self.assertEqual(result.returncode, 2)
+        self.assertIn(b"not a port", result.stderr)
 
 
 class InteractiveReadTests(unittest.TestCase):
@@ -421,6 +465,60 @@ class InteractiveReadTests(unittest.TestCase):
         self.assertTrue(s.read_until(b"\nkey? "), strip_ansi(s.buf))
         s.send("x")
         self.assertTrue(s.read_until(b"|key=x"), strip_ansi(s.buf))
+
+class AbbrTests(unittest.TestCase):
+    def test_add_list_query_and_erase(self):
+        script = (
+            "abbr -a gco git checkout; abbr gp git push; abbr -a q \"it's ok\"; "
+            "abbr -l; abbr -q gco; echo q=$?; abbr -q nope; echo q=$?; "
+            "abbr -e gco; echo e=$?; abbr -q gco; echo q=$?; abbr -e gco 2>/dev/null; echo e=$?"
+        )
+        out = run_shell(script).stdout.decode()
+        self.assertEqual(
+            out,
+            "abbr -a -- gco 'git checkout'\nabbr -a -- gp 'git push'\nabbr -a -- q 'it'\\''s ok'\n"
+            "q=0\nq=1\ne=0\nq=1\ne=1\n",
+        )
+
+    def test_list_output_can_be_run_again(self):
+        script = "abbr -a a 'x y'; abbr --show > /tmp/wsh-abbr-$$; abbr -e a; . /tmp/wsh-abbr-$$; rm /tmp/wsh-abbr-$$; abbr"
+        self.assertEqual(run_shell(script).stdout.decode(), "abbr -a -- a 'x y'\n")
+
+    def test_list_replays_option_like_and_glob_names(self):
+        script = (
+            "abbr -a -- -g 'git status'; abbr -a -- 'a*b' 'x y'; abbr -a -- 'q?' z; "
+            "abbr > /tmp/wsh-abbr1-$$; eval \"$(cat /tmp/wsh-abbr1-$$)\"; "
+            "abbr > /tmp/wsh-abbr2-$$; cmp /tmp/wsh-abbr1-$$ /tmp/wsh-abbr2-$$ && echo same; "
+            "cat /tmp/wsh-abbr2-$$; rm /tmp/wsh-abbr1-$$ /tmp/wsh-abbr2-$$"
+        )
+        out = run_shell(script).stdout.decode()
+        self.assertEqual(
+            out,
+            "same\nabbr -a -- -g 'git status'\nabbr -a -- 'a*b' 'x y'\nabbr -a -- 'q?' z\n",
+        )
+
+    def test_nothing_expands_outside_the_editor(self):
+        result = run_shell("abbr -a gco echo expanded; gco hi")
+        self.assertEqual(result.returncode, 127)
+        self.assertEqual(result.stdout, b"")
+
+    def test_bad_usage(self):
+        self.assertEqual(run_shell("abbr -a onlyname").returncode, 2)
+        self.assertEqual(run_shell("abbr --bogus").returncode, 2)
+
+
+class HistoryWriteTests(unittest.TestCase):
+    def test_history_w_bare_filename(self):
+        script = "history -s x; history -w backup; cat backup"
+        with tempfile.TemporaryDirectory() as bash_dir, tempfile.TemporaryDirectory() as wsh_dir:
+            b = run_bash(script, cwd=bash_dir)
+            w = run_shell(script, cwd=wsh_dir)
+            self.assertTrue(os.path.exists(os.path.join(wsh_dir, "backup")), w.stderr)
+            self.assertEqual(w.returncode, b.returncode, w.stderr)
+            # wsh keeps its own history file format; the command is the last
+            # tab-separated field of the entry line.
+            self.assertEqual(w.stdout.strip().splitlines()[-1].split(b"\t")[-1], b.stdout.strip())
+
 
 if __name__ == "__main__":
     unittest.main()

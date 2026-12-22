@@ -204,7 +204,7 @@ class Screen:
 class Wsh:
     """An interactive wsh in a pty, with its own config, history and cwd."""
 
-    def __init__(self, cwd, cols=40, rows=16, config=""):
+    def __init__(self, cwd, cols=40, rows=16, config="", autocomplete_default=False):
         self.tmp = tempfile.TemporaryDirectory(prefix="wsh-menu-")
         env = {k: v for k, v in os.environ.items() if not k.startswith("WSH")}
         env.update(TERM="xterm-256color", HOME=self.tmp.name, PS1="$ ",
@@ -213,8 +213,9 @@ class Wsh:
         os.makedirs(os.path.join(env["XDG_CONFIG_HOME"], "wsh"))
         os.makedirs(os.path.join(env["XDG_DATA_HOME"], "wsh"))
         with open(os.path.join(env["XDG_CONFIG_HOME"], "wsh", "config"), "w") as f:
+            # `autocomplete_default` leaves the setting out, to test the built-in default.
             f.write("PS1='$ '\nlet highlight = false\nlet autosuggest = false\n"
-                    "let autocomplete = false\n" + config)
+                    + ("" if autocomplete_default else "let autocomplete = false\n") + config)
         self.screen = Screen(cols, rows)
         self.pid, self.fd = pty.fork()
         if self.pid == 0:
@@ -233,9 +234,14 @@ class Wsh:
         os.kill(self.pid, signal.SIGWINCH)
         self.settle()
 
-    def settle(self, quiet=0.15, limit=3.0):
-        end = time.time() + limit
-        last = time.time()
+    def settle(self, quiet=0.15, limit=3.0, first=0.0):
+        """Reads output until it has been quiet for `quiet` seconds. A busy
+        machine can delay wsh's reply by more than `quiet`, so with `first`
+        the wait is also held open until the first byte of the reply
+        arrives (or `first` seconds pass, for keys that print nothing)."""
+        end = time.time() + limit + first
+        start = last = time.time()
+        got = first == 0.0
         while time.time() < end:
             ready, _, _ = select.select([self.fd], [], [], 0.03)
             if ready:
@@ -247,12 +253,16 @@ class Wsh:
                     return
                 self.screen.feed(chunk)
                 last = time.time()
-            elif time.time() - last > quiet:
+                got = True
+            elif got and time.time() - last > quiet:
                 return
+            elif not got and time.time() - start > first:
+                got = True
+                last = time.time()
 
     def send(self, data):
         os.write(self.fd, data)
-        self.settle()
+        self.settle(0.25, first=2.0)
 
     def type(self, text):
         for ch in text.encode():
@@ -287,6 +297,14 @@ class MenuTests(unittest.TestCase):
         os.mkdir(many)
         for i in range(500):
             open(os.path.join(many, f"file{i:03d}.txt"), "w").close()
+        # For the confidence tiers: one long shared name, a few short
+        # candidates and a crowd.
+        tier = os.path.join(cls.dir.name, "tier")
+        os.mkdir(tier)
+        names = ["longname_alpha", "longname_beta", "mm1", "mm2", "mm3"]
+        names += [f"q{i:02d}" for i in range(1, 13)]
+        for name in names:
+            open(os.path.join(tier, name), "w").close()
         odd = os.path.join(cls.dir.name, "odd")
         os.mkdir(odd)
         for name in ("my file", "my été", "my_long_" + "x" * 60):
@@ -628,6 +646,63 @@ class MenuTests(unittest.TestCase):
         sh.send(ENTER)
         screen = "\n".join(sh.lines())
         self.assertScreen(sh, "zzdir" not in screen, "running the line leaves no list behind")
+
+    def test_auto_high_confidence_shows_only_the_inline_hint(self):
+        sh = self.start(config="let autocomplete = \"auto\"\nlet autosuggest = true\n")
+        sh.type("ls tier/lo")
+        self.assertScreen(sh, sh.lines()[sh.screen.y].startswith("$ ls tier/longname_"),
+                          "the shared extension shows inline")
+        self.assertScreen(sh, self.menu_rows(sh) == [], "and no list opens")
+
+    def test_auto_medium_confidence_lists_a_few_rows(self):
+        sh = self.start(config="let autocomplete = \"auto\"\n")
+        sh.type("ls tier/mm")
+        rows = self.menu_rows(sh)
+        text = " ".join(rows)
+        self.assertScreen(sh, all(n in text for n in ("mm1", "mm2", "mm3")), "the candidates are listed")
+        self.assertScreen(sh, 1 <= len(rows) <= 4, "in at most four rows")
+
+    def test_auto_low_confidence_waits_for_tab(self):
+        sh = self.start(config="let autocomplete = \"auto\"\n")
+        sh.type("ls tier/q")
+        self.assertScreen(sh, self.menu_rows(sh) == [], "a crowd is not listed while typing")
+        sh.send(TAB)
+        text = " ".join(self.menu_rows(sh))
+        self.assertScreen(sh, "q01" in text and "q12" in text or "more" in text, "Tab opens the full menu")
+        sh.send(ESC)
+        sh.send(CTRL_C)
+        sh.type("cat a")
+        self.assertScreen(sh, self.menu_rows(sh) == [], "a one character word is not listed")
+
+    def test_auto_is_the_default(self):
+        sh = self.start(autocomplete_default=True)
+        sh.type("ls tier/q")
+        self.assertScreen(sh, self.menu_rows(sh) == [], "a crowd is silent")
+        sh.send(CTRL_C)
+        # Medium confidence lists under auto but not under tab, so this
+        # tells the default apart from both other modes.
+        sh.type("ls tier/mm")
+        text = " ".join(self.menu_rows(sh))
+        self.assertScreen(sh, all(n in text for n in ("mm1", "mm2", "mm3")), "a few candidates are listed")
+
+    def test_always_keeps_listing_a_crowd(self):
+        sh = self.start(config="let autocomplete = \"always\"\n")
+        sh.type("ls tier/q")
+        rows = self.menu_rows(sh)
+        self.assertScreen(sh, len(rows) >= 2 and "q01" in " ".join(rows), "the crowd is listed as typed")
+        self.assertScreen(sh, len(rows) <= 4, "within autocomplete_rows")
+
+    def test_rows_setting_caps_the_list(self):
+        sh = self.start(cols=20, config="let autocomplete = \"always\"\nlet autocomplete_rows = 2\n")
+        sh.type("ls tier/q")
+        self.assertScreen(sh, 1 <= len(self.menu_rows(sh)) <= 2, "two rows at most")
+
+    def test_tab_mode_lists_only_on_tab(self):
+        sh = self.start(config="let autocomplete = \"tab\"\n")
+        sh.type("ls tier/mm")
+        self.assertScreen(sh, self.menu_rows(sh) == [], "nothing while typing")
+        sh.send(TAB)
+        self.assertScreen(sh, "mm1" in " ".join(self.menu_rows(sh)), "Tab lists")
 
     def test_narrow_terminal_drops_descriptions(self):
         sh = self.start(cols=16, rows=16)

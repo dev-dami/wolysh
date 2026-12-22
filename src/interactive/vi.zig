@@ -100,6 +100,7 @@ pub fn handleNormal(ed: *Editor, key: Key) Outcome {
         .delete => 'x',
         .word_left => 'b',
         .word_right => 'w',
+        .redo => 18,
         .escape => {
             st.clearPending();
             return .handled;
@@ -123,7 +124,7 @@ fn command(ed: *Editor, c: u8) Outcome {
     switch (c) {
         '\r', '\n' => {
             st.clearPending();
-            return .accept;
+            return ed.acceptLine();
         },
         3 => {
             st.clearPending();
@@ -187,6 +188,8 @@ fn command(ed: *Editor, c: u8) Outcome {
         'p' => put(ed, n, true),
         'P' => put(ed, n, false),
         'u' => ed.undo(),
+        // Ctrl-R, as in vim.
+        18 => ed.redo(),
         // j and k move by screen row in a multi-line or wrapped command and
         // browse history from its first or last row, as zsh's vi mode does.
         'k', 'j' => for (0..n) |_| {

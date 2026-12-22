@@ -73,7 +73,7 @@ pub fn versionFile(arena: Allocator, cwd: []const u8) Allocator.Error!?VersionFi
     while (true) {
         for ([_][]const u8{ ".nvmrc", ".node-version" }) |name| {
             const path = try std.fmt.allocPrint(arena, "{s}/{s}", .{ if (std.mem.eql(u8, dir, "/")) "" else dir, name });
-            const text = (fs.readFileAlloc(arena, try arena.dupeZ(u8, path), 4096) catch null) orelse continue;
+            const text = (fs.readRegularAlloc(arena, try arena.dupeZ(u8, path), 4096) catch null) orelse continue;
             var lines = std.mem.splitScalar(u8, text, '\n');
             while (lines.next()) |line| {
                 const spec = std.mem.trim(u8, line, " \t\r");
@@ -127,7 +127,7 @@ pub fn pick(sh: *Shell, arena: Allocator, available: []const Install, spec_in: [
         const home = sh.getEnv("HOME") orelse "";
         const nvm_dir = sh.getEnv("NVM_DIR") orelse try std.fmt.allocPrint(arena, "{s}/.nvm", .{home});
         const path = try std.fmt.allocPrint(arena, "{s}/alias/{s}", .{ nvm_dir, spec });
-        const text = (fs.readFileAlloc(arena, try arena.dupeZ(u8, path), 256) catch null) orelse return null;
+        const text = (fs.readRegularAlloc(arena, try arena.dupeZ(u8, path), 256) catch null) orelse return null;
         spec = std.mem.trim(u8, text, " \t\r\n");
     }
     const wanted = std.mem.trimStart(u8, spec, "v");

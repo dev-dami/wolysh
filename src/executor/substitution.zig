@@ -23,6 +23,7 @@ fn child(ctx_ptr: *anyopaque) noreturn {
     sh.job_control = false;
     sh.tty_fd = -1;
     sh.should_exit = false;
+    sh.quiet_notices = true;
     strict.enterSubstitution(sh);
     strict.exitChild(sh, payload.run_source(sh, payload.src));
 }
@@ -45,6 +46,7 @@ pub fn run(
         .stdio = .{ .in = sh.default_in, .out = fds[1], .err = sh.default_err },
     };
 
+    sh.collectExits();
     const launched = proc.launch(arena, &.{stage}, .{ .new_group = false }) catch |err| {
         _ = linux.close(fds[0]);
         _ = linux.close(fds[1]);
@@ -62,6 +64,9 @@ pub fn run(
     _ = linux.close(fds[0]);
 
     if (proc.waitPid(launched.pids[0], 0)) |st| sh.last_status = st.exitCode();
+    // Bash cleans up the jobs it has reported after waiting for a child, so
+    // a script's `wait %1; x=$(...); wait %1` no longer finds the job.
+    if (!sh.interactive) sh.jobs.sweep(sh.gpa);
     sh.substitutions +%= 1;
     return try out.toOwnedSlice(arena);
 }

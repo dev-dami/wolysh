@@ -1,8 +1,9 @@
-//! Terminal raw mode, bracketed paste and resize notification.
+//! Terminal raw mode, bracketed paste, and resize and child notification.
 
 const std = @import("std");
 const linux = std.os.linux;
 const posix = std.posix;
+const sys = @import("../sys.zig");
 const proc = @import("../proc.zig");
 
 /// Bracketed paste: the terminal wraps pasted text in `ESC[200~ ... ESC[201~`.
@@ -43,6 +44,62 @@ pub fn takeResize() bool {
     return resized.swap(false, .monotonic);
 }
 
+var child_changed = std.atomic.Value(bool).init(false);
+/// A `trap ... CHLD` handler that was installed before the editor's, and the
+/// disposition it had, so it can be put back.
+var chained_child: ?linux.Sigaction = null;
+
+fn onChild(sig: linux.SIG) callconv(.c) void {
+    child_changed.store(true, .monotonic);
+    // The user's trap still records its signal for the shell to run later.
+    if (chained_child) |previous| previous.handler.handler.?(sig);
+}
+
+fn childHandler() ?linux.Sigaction.handler_fn {
+    var current: linux.Sigaction = undefined;
+    if (linux.errno(linux.sigaction(.CHLD, null, &current)) != .SUCCESS) return onChild;
+    return current.handler.handler;
+}
+
+/// `set -b`: catches SIGCHLD while the editor waits for a key, so a job that
+/// ends interrupts the wait and is reported at once, as Bash does. A
+/// `trap ... CHLD` handler stays installed behind the editor's, which calls
+/// it, so a signal that lands while the prompt is drawn still sets the wake
+/// flag. Disabling puts the previous disposition back, only if this handler
+/// is still the one installed.
+pub fn watchChildren(enable: bool) void {
+    const handler = childHandler();
+    if (enable) {
+        if (handler == onChild or handler == linux.SIG.IGN) return;
+        var act = std.mem.zeroes(linux.Sigaction);
+        if (handler != linux.SIG.DFL) {
+            var previous: linux.Sigaction = undefined;
+            if (linux.errno(linux.sigaction(.CHLD, null, &previous)) != .SUCCESS) return;
+            chained_child = previous;
+            act.flags = previous.flags;
+        }
+        act.handler = .{ .handler = onChild };
+        act.flags |= linux.SA.RESTART;
+        _ = linux.sigaction(.CHLD, &act, null);
+        return;
+    }
+    child_changed.store(false, .monotonic);
+    defer chained_child = null;
+    if (handler != onChild) return;
+    if (chained_child) |previous| {
+        _ = linux.sigaction(.CHLD, &previous, null);
+        return;
+    }
+    var act = std.mem.zeroes(linux.Sigaction);
+    act.handler = .{ .handler = linux.SIG.DFL };
+    _ = linux.sigaction(.CHLD, &act, null);
+}
+
+/// True once after a SIGCHLD the `watchChildren` handler caught.
+pub fn takeChild() bool {
+    return child_changed.swap(false, .monotonic);
+}
+
 pub const ReadResult = union(enum) { byte: u8, eof, interrupted };
 
 /// A descriptor whose readability also ends a key wait, or -1. A session
@@ -57,17 +114,19 @@ pub fn wakePending() bool {
     return linux.poll(&fds, 1, 0) == 1;
 }
 
-/// Reads one byte, reporting EINTR instead of retrying it. SIGHUP and SIGWINCH
-/// stay blocked until `ppoll` unblocks them atomically, so one that arrived
-/// while the prompt was drawn interrupts the wait instead of being missed.
+/// Reads one byte, reporting EINTR instead of retrying it. SIGHUP, SIGWINCH
+/// and SIGCHLD stay blocked until `ppoll` unblocks them atomically, so one
+/// that arrived while the prompt was drawn interrupts the wait instead of
+/// being missed.
 pub fn readByteInterruptible(fd: i32) ReadResult {
     var watched = linux.sigemptyset();
     linux.sigaddset(&watched, .HUP);
     linux.sigaddset(&watched, .WINCH);
+    linux.sigaddset(&watched, .CHLD);
     var previous: linux.sigset_t = undefined;
     _ = linux.sigprocmask(linux.SIG.BLOCK, &watched, &previous);
     defer _ = linux.sigprocmask(linux.SIG.SETMASK, &previous, null);
-    if (proc.hangupPending() or resized.load(.monotonic)) return .interrupted;
+    if (proc.hangupPending() or resized.load(.monotonic) or child_changed.load(.monotonic)) return .interrupted;
     var fds = [_]linux.pollfd{
         .{ .fd = fd, .events = linux.POLL.IN, .revents = 0 },
         .{ .fd = wake_fd, .events = linux.POLL.IN, .revents = 0 },
@@ -92,7 +151,7 @@ pub const RawMode = struct {
     /// Switches the terminal into raw mode. Returns null when `fd` is not a
     /// terminal, so callers can fall back to a plain line reader.
     pub fn enable(fd: i32) ?RawMode {
-        const saved = posix.tcgetattr(fd) catch return null;
+        const saved = sys.tcgetattr(fd) orelse return null;
 
         var raw = saved;
         // Input: no line editing, no echo, no signal generation, no flow control.
@@ -109,13 +168,13 @@ pub const RawMode = struct {
         raw.cc[@intFromEnum(posix.V.MIN)] = 1;
         raw.cc[@intFromEnum(posix.V.TIME)] = 0;
 
-        posix.tcsetattr(fd, .NOW, raw) catch return null;
+        if (!sys.tcsetattrNow(fd, .NOW, raw)) return null;
         return .{ .fd = fd, .saved = saved, .active = true };
     }
 
     pub fn disable(self: *RawMode) void {
         if (!self.active) return;
-        posix.tcsetattr(self.fd, .NOW, self.saved) catch {};
+        _ = sys.tcsetattrNow(self.fd, .NOW, self.saved);
         self.active = false;
     }
 };

@@ -142,6 +142,7 @@ const Save = struct {
     heredoc_len: usize,
     heredoc_next: usize,
     heredoc_failed: bool,
+    prev_line: u32,
     err_msg: []const u8,
     err_tok: lexer.Token,
 };
@@ -153,6 +154,8 @@ pub const Parser = struct {
     lex: lexer.Lexer,
     arena: std.mem.Allocator,
     tok: lexer.Token,
+    /// Line on which the last token `advance` moved past ends.
+    prev_line: u32 = 0,
     err_msg: []const u8 = "",
     err_tok: lexer.Token = .{ .tag = .eof, .text = "", .start = 0, .line = 0, .depth_before = 0, .group_depth_before = 0 },
     /// Here-document redirects in source order; bodies are read when the
@@ -179,17 +182,19 @@ pub const Parser = struct {
     }
 
     pub fn parseProgram(self: *Parser) Error!ast.Program {
-        return .{ .stmts = try self.parseAll() };
+        var tail: ast.Tail = .{};
+        const stmts = try self.parseAll(&tail);
+        return .{ .stmts = stmts, .tail = tail };
     }
 
     /// Parses the statements of `src` only; used by `eval` and the REPL.
     pub fn parseBlockSource(self: *Parser) Error!ast.Block {
-        return .{ .stmts = try self.parseAll() };
+        return .{ .stmts = try self.parseAll(null) };
     }
 
-    fn parseAll(self: *Parser) Error![]ast.Stmt {
+    fn parseAll(self: *Parser, tail: ?*ast.Tail) Error![]ast.Stmt {
         var stmts: std.ArrayList(ast.Stmt) = .empty;
-        try self.parseStmtList(&stmts);
+        if (tail) |t| try self.parseTopList(&stmts, t) else try self.parseStmtList(&stmts);
         if (self.heredoc_failed) return error.SyntaxError;
         if (self.tok.tag != .eof) {
             if (self.tok.tag == .word) return self.fail("unexpected keyword");
@@ -233,6 +238,7 @@ pub const Parser = struct {
             .heredoc_len = self.pending_heredocs.items.len,
             .heredoc_next = self.heredoc_next,
             .heredoc_failed = self.heredoc_failed,
+            .prev_line = self.prev_line,
             .err_msg = self.err_msg,
             .err_tok = self.err_tok,
         };
@@ -244,6 +250,7 @@ pub const Parser = struct {
         self.pending_heredocs.items.len = s.heredoc_len;
         self.heredoc_next = s.heredoc_next;
         self.heredoc_failed = s.heredoc_failed;
+        self.prev_line = s.prev_line;
         self.err_msg = s.err_msg;
         self.err_tok = s.err_tok;
     }
@@ -251,6 +258,10 @@ pub const Parser = struct {
     fn advance(self: *Parser) void {
         // Here-document bodies start on the line after their operator.
         if (self.tok.tag == .newline) self.readHereDocBodies();
+        // A word's token already carries the line it ends on, even when it spans
+        // lines (`a\<newline>b`, a quoted string); a newline token carries its
+        // own line, and the reader is on the next one after it.
+        self.prev_line = lineOf(self.tok) +| @as(u32, if (self.tok.tag == .newline) 1 else 0);
         self.tok = self.lex.next();
     }
 
@@ -314,6 +325,41 @@ pub const Parser = struct {
         }
     }
 
+    /// `parseStmtList` for a whole text, also noting how its last statement
+    /// sits in it (`ast.Tail`).
+    fn parseTopList(self: *Parser, out: *std.ArrayList(ast.Stmt), tail: *ast.Tail) Error!void {
+        var line_start = true;
+        var after_amp = false;
+        while (true) {
+            self.setMode(.word);
+            var newlines: usize = 0;
+            var last_newline: usize = 0;
+            while (self.tok.tag == .newline or self.tok.tag == .semi) {
+                if (self.tok.tag == .newline) {
+                    newlines += 1;
+                    last_newline = self.tok.start;
+                }
+                self.advance();
+            }
+            if (newlines != 0) {
+                line_start = true;
+                after_amp = false;
+            }
+            if (self.atListEnd()) {
+                // Bash reads the newline that ends the last line with it;
+                // anything after that is more text, even a comment.
+                tail.at_end = self.tok.tag == .eof and
+                    (newlines == 0 or (newlines == 1 and last_newline + 1 == self.lex.src.len));
+                break;
+            }
+            const stmt = try self.parseStmt();
+            try out.append(self.arena, stmt);
+            tail.* = .{ .starts_line = line_start, .after_amp = after_amp };
+            line_start = false;
+            after_amp = endsWithAmp(stmt);
+        }
+    }
+
     fn parseStmt(self: *Parser) Error!ast.Stmt {
         if (self.tok.tag == .invalid) return self.fail("unexpected character");
         for (keywords) |kw| {
@@ -348,6 +394,15 @@ pub const Parser = struct {
             return .{ .pipeline = try self.parseLinks(.{ .commands = commands, .line = stmt.fn_decl.line }) };
         }
         return .{ .pipeline = try self.parseCommandChain() };
+    }
+
+    fn endsWithAmp(stmt: ast.Stmt) bool {
+        const chain = switch (stmt) {
+            .pipeline => |chain| chain,
+            else => return false,
+        };
+        if (chain.links.len != 0) return chain.links[chain.links.len - 1].pipeline.background;
+        return chain.background;
     }
 
     fn parseCommandChain(self: *Parser) Error!ast.Pipeline {
@@ -1109,6 +1164,7 @@ pub const Parser = struct {
             try links.append(self.arena, .{ .op = op, .pipeline = p });
         }
         first.links = try links.toOwnedSlice(self.arena);
+        first.end_line = self.prev_line;
         return first;
     }
 
@@ -1133,23 +1189,27 @@ pub const Parser = struct {
         self.setMode(.word);
         const line = lineOf(self.tok);
         var time: ast.TimeMode = .none;
-        if (isKeyword(self.tok, "time")) {
-            self.advance();
-            time = .default;
-            if (isKeyword(self.tok, "-p")) {
-                time = .posix;
-                self.advance();
-            }
-            if (isKeyword(self.tok, "--")) self.advance();
-            // A bare `time` reports on nothing, like bash.
-            if (self.atPipelineEnd()) return .{ .commands = &.{}, .line = line, .time = time };
-        }
-        // A leading standalone `!` negates the whole pipeline; `! !` cancels.
         var negate = false;
-        while (isKeyword(self.tok, "!")) {
-            negate = !negate;
-            self.advance();
+        // `time` and `!` may come in either order, as in Bash (`! time cmd`,
+        // `time ! cmd`). A leading standalone `!` negates the whole pipeline
+        // and `! !` cancels; a repeated `time` still reports once.
+        while (true) {
+            if (isKeyword(self.tok, "time")) {
+                self.advance();
+                if (time == .none) time = .default;
+                if (isKeyword(self.tok, "-p")) {
+                    time = .posix;
+                    self.advance();
+                }
+                if (isKeyword(self.tok, "--")) self.advance();
+            } else if (isKeyword(self.tok, "!")) {
+                negate = !negate;
+                self.advance();
+            } else break;
         }
+        // A timed pipeline with no command reports on nothing, like bash,
+        // whatever prefixes came last (`time`, `! time !`).
+        if (time != .none and self.atPipelineEnd()) return .{ .commands = &.{}, .line = line, .time = time, .negate = negate };
         var cmds: std.ArrayList(ast.Command) = .empty;
         try cmds.append(self.arena, try self.parseCommand());
         while (self.tok.tag == .pipe or self.tok.tag == .pipe_amp) {
@@ -1347,9 +1407,10 @@ pub const Parser = struct {
                     try redirects.append(self.arena, .{
                         .kind = if (append) .out_append else .out,
                         .target = self.tok.text,
+                        .both = true,
                     });
                     // `&>file` is exactly `>file 2>&1`.
-                    try redirects.append(self.arena, .{ .kind = .err_dup, .target = "1" });
+                    try redirects.append(self.arena, .{ .kind = .err_dup, .target = "1", .implied = true });
                     self.advance();
                     last_word = null;
                 },
@@ -2478,6 +2539,35 @@ test "time prefixes a pipeline" {
     try std.testing.expectEqual(@as(usize, 0), prog.stmts[2].pipeline.commands.len);
 }
 
+test "a timed pipeline may end after a trailing bang" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    var p = Parser.init(arena_state.allocator(), "! time !; echo after\n");
+    const prog = try p.parseProgram();
+    try std.testing.expectEqual(@as(usize, 2), prog.stmts.len);
+    try std.testing.expectEqual(@as(usize, 0), prog.stmts[0].pipeline.commands.len);
+    try std.testing.expectEqual(ast.TimeMode.default, prog.stmts[0].pipeline.time);
+}
+
+test "a snapshot restores the line the parser had reached" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    var p = Parser.init(arena_state.allocator(), "a\n\n\nb\n");
+    const snap = p.save();
+    while (p.tok.tag != .eof) p.advance();
+    try std.testing.expect(p.prev_line > 1);
+    p.restore(snap);
+    try std.testing.expectEqual(@as(u32, 0), p.prev_line);
+}
+
+test "a word continued over a line ends on its own line" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    var p = Parser.init(arena_state.allocator(), "ec\\\nho hi && true\n");
+    const prog = try p.parseProgram();
+    try std.testing.expectEqual(@as(u32, 2), prog.stmts[0].pipeline.end_line);
+}
+
 test "here-documents inside compound commands and their conditions" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
@@ -2498,4 +2588,25 @@ test "here-documents inside compound commands and their conditions" {
     try std.testing.expectEqualStrings("in condition\n", branch.cond.list.?[0].pipeline.commands[0].redirects[0].body);
     try std.testing.expectEqualStrings("in body\n", branch.then.stmts[0].pipeline.commands[0].redirects[0].body);
     try std.testing.expectEqualStrings("loop input\n", prog.stmts[1].pipeline.commands[0].redirects[0].body);
+}
+
+test "a text records how its last statement ends, for -c" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const Case = struct { src: []const u8, tail: ast.Tail };
+    const cases = [_]Case{
+        .{ .src = "a", .tail = .{ .at_end = true, .starts_line = true } },
+        .{ .src = "a\n", .tail = .{ .at_end = true, .starts_line = true } },
+        .{ .src = "a\n\n", .tail = .{ .starts_line = true } },
+        .{ .src = "a\n# c", .tail = .{ .starts_line = true } },
+        .{ .src = "x; a ; # c", .tail = .{ .at_end = true } },
+        .{ .src = "x & a", .tail = .{ .at_end = true, .after_amp = true } },
+        .{ .src = "x &\na && b", .tail = .{ .at_end = true, .starts_line = true } },
+    };
+    for (cases) |c| {
+        var p = Parser.init(arena, c.src);
+        const prog = try p.parseProgram();
+        try std.testing.expectEqual(c.tail, prog.tail);
+    }
 }

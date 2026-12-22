@@ -67,7 +67,7 @@ fn runSourceAt(sh: *Shell, src: []const u8, line: u32) u8 {
         sh.last_status = 2;
         return 2;
     };
-    const status = runStmts(sh, program.stmts);
+    const status = runList(sh, program.stmts, program.tail);
     sh.last_status = status;
     // A `break`/`continue` with no enclosing loop must not leak into the next
     // command line.
@@ -110,13 +110,52 @@ pub const isComplete = completeness.isComplete;
 // --- statements -------------------------------------------------------------
 
 pub fn runStmts(sh: *Shell, stmts: []const ast.Stmt) u8 {
+    return runList(sh, stmts, null);
+}
+
+/// Runs `stmts`; `top` is given for the statements of a parsed source text
+/// (`-c`, a script, a sourced file, `eval`, a trap, an interactive line).
+fn runList(sh: *Shell, stmts: []const ast.Stmt, top: ?ast.Tail) u8 {
     var status: u8 = 0;
-    for (stmts) |stmt| {
+    var previous_line: u32 = 0;
+    const top_level = top != null;
+    // Only the text of `-c` itself, not an `eval`, `.` or function body in it.
+    const exec_last = if (top) |tail| sh.exec_last and tail.at_end and !tail.after_amp else sh.subshell_exec;
+    sh.exec_last = false;
+    sh.subshell_exec = false;
+    // A list run while the last command of `-c` is being prepared (a command
+    // substitution in its words, a DEBUG trap) leaves it a candidate.
+    const outer_candidate = sh.exec_candidate;
+    sh.exec_candidate = false;
+    defer sh.exec_candidate = outer_candidate;
+    for (stmts, 0..) |stmt, stmt_index| {
         if (sh.interrupted) return 130;
         sh.runPendingTraps();
-        if (sh.coproc_list.items.len != 0) {
-            sh.reapJobs();
-            sh.forgetFinishedCoprocs();
+        if (exec_last and stmt_index + 1 == stmts.len) sh.exec_candidate = forkFree(stmt, if (top) |tail| tail.starts_line else true, sh.subshell_process);
+        // A coprocess that has exited loses its variables only where Bash
+        // reaps jobs: before each top-level command of a parsed text, in
+        // loops (`runFor`, `runWhile`, ...) and after waiting for a foreground
+        // child (`Shell.waitJob`). Bash parses a `;` list as one command, so
+        // in `coproc FOO { echo hi; }; read -u ${FOO[0]} l` the `read` still
+        // sees `FOO` however quickly the coprocess exits; and it never reaps
+        // between the commands of a function body, brace group or `if` body.
+        // Each `runSource` call is a fresh text, as each top-level command of
+        // a piped script is, so its first command reaps too, as `eval` and
+        // `.` do in Bash.
+        if (top_level) {
+            const line = stmtLine(stmt);
+            const end_line = stmtEndLine(stmt);
+            if (end_line != 0) sh.notice_line = end_line;
+            // This is also where a script drops the jobs `wait %N` reported,
+            // so `wait %1; wait %1` on one line reports the status twice.
+            if (stmt_index == 0 or (line != 0 and previous_line != 0 and line != previous_line)) {
+                // Bash's `shell_getc` tells about jobs a signal killed each
+                // time it reads a new line, before the line runs.
+                if (line != 0) sh.current_line = line;
+                sh.notifyKilledJobs();
+                sh.reapCoprocs();
+            }
+            if (line != 0) previous_line = line;
         }
         // `set -n`: commands are read but not run (an interactive shell ignores it).
         if (sh.options.noexec and !sh.interactive) return status;
@@ -131,6 +170,49 @@ pub fn runStmts(sh: *Shell, stmts: []const ast.Stmt) u8 {
 /// `exit`, `return` or Ctrl-C: the enclosing lists and loops unwind.
 fn stopRequested(sh: *const Shell) bool {
     return sh.should_exit or sh.return_pending or sh.interrupted;
+}
+
+/// True when Bash would run `stmt`, the last command of `bash -c`, with
+/// `exec` instead of a fork (`should_suppress_fork`): a single simple
+/// command without redirects, `!` or `time`. When the statement starts its
+/// line, the last command of an `&&`/`||` list counts too, as Bash execs the
+/// second command of the last connection it parsed. The traps are checked
+/// when the command runs (`pipeline.execAllowed`), as `trap ... && cmd` may
+/// set one. `redirects_ok` is for a forked subshell, which may exec a command
+/// that has redirections or run a nested `( ... )` in place.
+fn forkFree(stmt: ast.Stmt, starts_line: bool, redirects_ok: bool) bool {
+    const chain = switch (stmt) {
+        .pipeline => |p| p,
+        else => return false,
+    };
+    if (chain.links.len != 0 and !starts_line) return false;
+    const line = if (chain.links.len != 0) chain.links[chain.links.len - 1].pipeline else chain;
+    if (line.background or line.negate or line.time != .none) return false;
+    if (line.commands.len != 1) return false;
+    const cmd = line.commands[0];
+    if (redirects_ok and cmd.subshell != null) return cmd.redirects.len == 0;
+    return cmd.subshell == null and cmd.group == null and cmd.compound == null and cmd.coproc == null and (redirects_ok or cmd.redirects.len == 0);
+}
+
+/// The line of a statement's last token, 0 when the parser did not record
+/// one.
+fn stmtEndLine(stmt: ast.Stmt) u32 {
+    return switch (stmt) {
+        .pipeline => |chain| @max(chain.end_line, chain.line),
+        else => stmtLine(stmt),
+    };
+}
+
+/// The source line a statement starts on, or 0 when the parser did not
+/// record one.
+fn stmtLine(stmt: ast.Stmt) u32 {
+    return switch (stmt) {
+        .pipeline => |chain| chain.line,
+        .var_decl => |decl| decl.line,
+        .env_assign => |assign| assign.line,
+        .fn_decl => |decl| decl.line,
+        else => 0,
+    };
 }
 
 fn setLine(sh: *Shell, line: u32) void {
@@ -396,6 +478,12 @@ fn expandItems(sh: *Shell, words: []const ast.Word) Error![]const []const u8 {
 }
 
 fn runFor(sh: *Shell, loop: ast.For) u8 {
+    // Bash's reader line becomes the `for` line while the loop runs.
+    // The header's line only stands while the construct runs; what follows
+    // reports its own.
+    const saved_notice = sh.notice_line;
+    defer sh.notice_line = saved_notice;
+    if (sh.current_line != 0) sh.notice_line = sh.current_line;
     // `for f in <(ls)` keeps the substitution open for the whole loop.
     const substitutions = procsub.mark();
     defer procsub.release(substitutions);
@@ -421,6 +509,9 @@ fn runFor(sh: *Shell, loop: ast.For) u8 {
         sh.setVar(loop.name, .{ .string = item }) catch return 1;
         status = runStmts(sh, loop.body.stmts);
         sh.last_status = status;
+        // Bash reaps finished jobs after each pass through a `for` or
+        // `select` body, so an exited coprocess's variables go here.
+        sh.reapCoprocs();
         switch (afterBody(sh)) {
             .next => {},
             .stop, .leave => break,
@@ -441,6 +532,9 @@ fn runWhile(sh: *Shell, loop: ast.While) u8 {
             .failed => |code| return code,
             .passed => |passed| passed,
         };
+        // Bash reaps finished jobs after testing a `while` or `until`
+        // condition, so an exited coprocess's variables go before the body.
+        sh.reapCoprocs();
         if (afterBody(sh) != .next or passed == loop.until) break;
         status = runStmts(sh, loop.body.stmts);
         sh.last_status = status;
@@ -494,6 +588,11 @@ fn namesBound(sh: *Shell, expr: *const ast.Expr) bool {
 }
 
 fn runCase(sh: *Shell, case: ast.Case) u8 {
+    // The header's line only stands while the construct runs; what follows
+    // reports its own.
+    const saved_notice = sh.notice_line;
+    defer sh.notice_line = saved_notice;
+    if (sh.current_line != 0) sh.notice_line = sh.current_line;
     const substitutions = procsub.mark();
     defer procsub.release(substitutions);
     const arena = sh.scratch();
@@ -530,9 +629,17 @@ fn caseMatches(sh: *Shell, arena: std.mem.Allocator, patterns: []const ast.Word,
 /// a choice from standard input into `REPLY` and runs the body with NAME set
 /// to the chosen word (empty for an invalid choice) until `break` or EOF.
 fn runSelect(sh: *Shell, loop: ast.For) u8 {
+    // The header's line only stands while the construct runs; what follows
+    // reports its own.
+    const saved_notice = sh.notice_line;
+    defer sh.notice_line = saved_notice;
+    if (sh.current_line != 0) sh.notice_line = sh.current_line;
     const substitutions = procsub.mark();
     defer procsub.release(substitutions);
     const items = expandItems(sh, loop.items) catch |err| return exprError(sh, err);
+    // An empty list means no menu and no prompt: the loop does not run, as
+    // in Bash (`select x; do ...; done` with no positional parameters).
+    if (items.len == 0) return 0;
     var scope = LoopScope.enter(sh);
     defer scope.leave(sh);
     scope.install(sh);
@@ -564,6 +671,9 @@ fn runSelect(sh: *Shell, loop: ast.For) u8 {
         sh.setVar(loop.name, .{ .string = picked }) catch return 1;
         status = runStmts(sh, loop.body.stmts);
         sh.last_status = status;
+        // Bash reaps finished jobs after each pass through a `for` or
+        // `select` body, so an exited coprocess's variables go here.
+        sh.reapCoprocs();
         switch (afterBody(sh)) {
             .next => {},
             .stop, .leave => break,
@@ -591,16 +701,15 @@ fn digitCount(n: usize) usize {
 }
 
 /// One line from the shell's standard input without its newline, or null at
-/// end of input.
+/// end of input. Like Bash's `select`, a last line with no newline is end of
+/// input, not a choice.
 fn readLine(sh: *Shell, arena: std.mem.Allocator) ?[]const u8 {
     var line: std.ArrayList(u8) = .empty;
-    var got_any = false;
     while (sys.readByte(sh.default_in)) |c| {
-        got_any = true;
         if (c == '\n') return line.items;
         line.append(arena, c) catch return null;
     }
-    return if (got_any) line.items else null;
+    return null;
 }
 
 fn runCompound(sh: *Shell, compound: *const ast.Compound) u8 {
@@ -647,6 +756,8 @@ fn runArithFor(sh: *Shell, loop: ast.ArithFor) u8 {
             const n = arithmetic(sh, loop.cond) catch |err| return arithFailed(sh, "((", err);
             if (n == 0) break;
         }
+        // As in Bash, an arithmetic `for` reaps finished jobs after its test.
+        sh.reapCoprocs();
         status = runStmts(sh, loop.body.stmts);
         sh.last_status = status;
         switch (afterBody(sh)) {
@@ -703,6 +814,10 @@ fn executeExpressionCall(sh: *Shell, arena: std.mem.Allocator, callee: []const u
     sh.condition_depth += 1;
     defer sh.condition_depth -= 1;
 
+    command.autoloadFunction(sh, callee, runSource);
+    // A file that ran `exit N` ends the shell with N; nothing else runs, as
+    // in a pipeline stage.
+    if (sh.should_exit) return error.ExecutionFailed;
     if (command.isInternal(sh, callee)) {
         return Value{ .boolean = command.dispatch(sh, argv, commandRuntime()) == 0 };
     }
@@ -1123,6 +1238,9 @@ test "isComplete distinguishes open constructs from real errors" {
     try testing.expect(isComplete("cat <<EOF\n}\"\nEOF\n"));
     try testing.expect(isComplete("# a comment <<NOT_A_HEREDOC\n"));
     try testing.expect(isComplete("cat <<EOF |\ncat\nbody\nEOF\n"));
+    // Nothing is special in single quotes, so `$(` there opens nothing.
+    try testing.expect(isComplete("echo '$(' '${'"));
+    try testing.expect(isComplete("let x = 'a$(b'"));
     try testing.expect(!isComplete("(echo hi"));
     try testing.expect(isComplete("(echo hi)"));
     try testing.expect(!isComplete("echo hi |"));

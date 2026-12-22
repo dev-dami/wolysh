@@ -236,8 +236,12 @@ user:
 
 `meta.json` is replaced atomically. While a run is active, its supervisor
 holds an exclusive `flock` on the run directory. If the supervisor dies, the
-run shows as `lost`, and the daemon writes `"state":"lost"` on its next pass.
-Finished runs are deleted after `WSH_RUN_TTL` seconds (default 24 hours).
+run shows as `lost`. The run sweep writes `"state":"lost"` and the time it
+noticed as `ended_ms` into `meta.json`; it runs on `run -d`, on `run status`
+with no name, and on the daemon's housekeeping pass. `run status NAME`,
+`run wait NAME` and the other commands that name one run report it as
+`lost` without writing `state` or `ended_ms`. Finished runs are deleted by
+the sweep `WSH_RUN_TTL` seconds (default 24 hours) after their `ended_ms`.
 Idle sessions end after `WSH_SESSION_TTL` seconds (default 12 hours). The
 daemon stops after `WSH_DAEMON_IDLE` seconds (default 10 minutes) with no
 session, no active run and no client. The client protocol is one request per
@@ -245,6 +249,9 @@ connection: a 4-byte little-endian length and a JSON object, answered in the
 same way.
 
 To run a script file named `run` or `session`, give a path: `wsh ./run`.
+A script named `config` runs by `wsh config ARG...` when ARG is not a config
+word and `./config` is a regular file; a bare `wsh config` always lists
+settings, so use `wsh ./config` to be certain.
 
 ## Asking questions about output
 

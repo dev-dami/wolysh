@@ -34,6 +34,9 @@ const Event = union(enum) {
 const Input = struct {
     sh: *Shell,
     fd: i32,
+    /// The descriptor number an error names: what the script asked for (0, or
+    /// the `-u` number), not the shell's stand-in when that one is closed.
+    shown: i32 = 0,
     /// Monotonic deadline in nanoseconds for `-t`.
     deadline: ?i128 = null,
     /// Seekable descriptors may be over-read because the excess is given
@@ -176,7 +179,7 @@ const TerminalMode = struct {
     fn enter(fd: i32, silent: bool, char_mode: bool) TerminalMode {
         var mode = TerminalMode{ .fd = fd };
         if (!silent and !char_mode) return mode;
-        const original = posix.tcgetattr(fd) catch return mode;
+        const original = sys.tcgetattr(fd) orelse return mode;
         var changed = original;
         if (silent) {
             changed.lflag.ECHO = false;
@@ -188,13 +191,13 @@ const TerminalMode = struct {
             changed.cc[@intFromEnum(posix.V.MIN)] = 1;
             changed.cc[@intFromEnum(posix.V.TIME)] = 0;
         }
-        posix.tcsetattr(fd, .NOW, changed) catch return mode;
+        if (!sys.tcsetattrNow(fd, .NOW, changed)) return mode;
         mode.saved = original;
         return mode;
     }
 
     fn leave(self: TerminalMode) void {
-        if (self.saved) |original| posix.tcsetattr(self.fd, .NOW, original) catch {};
+        if (self.saved) |original| _ = sys.tcsetattrNow(self.fd, .NOW, original);
     }
 };
 
@@ -224,6 +227,7 @@ pub fn read(ctx: Ctx) u8 {
     var prompt: ?[]const u8 = null;
     var timeout: ?i128 = null;
     var fd = ctx.stdin;
+    var shown: i32 = 0;
     var editing = false;
     var initial: ?[]const u8 = null;
 
@@ -258,7 +262,10 @@ pub fn read(ctx: Ctx) u8 {
                     ctx.errFmt("wsh: read: {s}: invalid timeout specification\n", .{parser.optarg});
                     return 1;
                 },
-                'u' => fd = parseFd(ctx, "read", parser.optarg) orelse return 1,
+                'u' => {
+                    fd = parseFd(ctx, "read", parser.optarg) orelse return 1;
+                    shown = fd;
+                },
                 // Line editing is the terminal driver's (erase, kill-word,
                 // kill-line); `-i` queues its text as if it had been typed.
                 'e', 'E' => editing = true,
@@ -292,6 +299,11 @@ pub fn read(ctx: Ctx) u8 {
     }
 
     const is_tty = sys.isTty(fd);
+    // Clear ECHO before the prompt appears, as Bash does: anyone who types as
+    // soon as they see the prompt (a script on a pty, a fast typist) must not
+    // have the first bytes echoed because the mode change came a moment late.
+    const terminal = if (is_tty) TerminalMode.enter(fd, silent, nchars != null or delim != '\n') else TerminalMode{ .fd = fd };
+    defer terminal.leave();
     if (prompt) |text| {
         if (is_tty) ctx.err(text);
     }
@@ -303,10 +315,8 @@ pub fn read(ctx: Ctx) u8 {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    const terminal = if (is_tty) TerminalMode.enter(fd, silent, nchars != null or delim != '\n') else TerminalMode{ .fd = fd };
-    defer terminal.leave();
-
     var input = Input.init(ctx.sh, fd);
+    input.shown = shown;
     if (timeout) |t| input.deadline = now() + t;
     var line = Line{};
     const status = readRecord(ctx, &input, arena, &line, .{
@@ -353,6 +363,16 @@ const RecordOptions = struct {
     exact: bool,
 };
 
+/// The text Bash prints after `read error: N:` (its strerror).
+fn readErrorText(e: linux.E) []const u8 {
+    return switch (e) {
+        .BADF => "Bad file descriptor",
+        .ISDIR => "Is a directory",
+        .IO => "Input/output error",
+        else => @tagName(e),
+    };
+}
+
 /// Reads one record into `line`. Returns 0 when the delimiter (or the
 /// character count) ended it, 1 at end of input, `timeout_status` or
 /// `interrupt_status`, and 2 after reporting a read error.
@@ -373,7 +393,7 @@ fn readRecord(ctx: Ctx, input: *Input, arena: Allocator, line: *Line, opts: Reco
             .timeout => return timeout_status,
             .interrupted => return interrupt_status,
             .failed => |e| {
-                ctx.errFmt("wsh: read: read error: {d}: {s}\n", .{ input.fd, @tagName(e) });
+                ctx.errFmt("wsh: read: read error: {d}: {s}\n", .{ input.shown, readErrorText(e) });
                 return 2;
             },
         };
@@ -532,6 +552,7 @@ pub fn mapfile(ctx: Ctx) u8 {
     var skip: usize = 0;
     var trim = false;
     var fd = ctx.stdin;
+    var shown: i32 = 0;
     var callback: ?[]const u8 = null;
     var quantum: usize = 5000;
 
@@ -555,7 +576,10 @@ pub fn mapfile(ctx: Ctx) u8 {
                 'O' => origin = parseCount(ctx, parser.optarg, "invalid array origin") orelse return 1,
                 's' => skip = parseCount(ctx, parser.optarg, "invalid line count") orelse return 1,
                 't' => trim = true,
-                'u' => fd = parseFd(ctx, ctx.argv[0], parser.optarg) orelse return 1,
+                'u' => {
+                    fd = parseFd(ctx, ctx.argv[0], parser.optarg) orelse return 1;
+                    shown = fd;
+                },
                 'C' => callback = parser.optarg,
                 'c' => {
                     quantum = parseCount(ctx, parser.optarg, "invalid callback quantum") orelse return 1;
@@ -604,6 +628,7 @@ pub fn mapfile(ctx: Ctx) u8 {
     const first = origin orelse 0;
 
     var input = Input.init(ctx.sh, fd);
+    input.shown = shown;
     // Without a line limit everything is consumed, so a pipe can be drained
     // in chunks.
     input.greedy = limit == 0;
@@ -630,7 +655,7 @@ pub fn mapfile(ctx: Ctx) u8 {
                     break :read_loop;
                 },
                 .failed => |e| {
-                    ctx.errFmt("wsh: {s}: read error: {d}: {s}\n", .{ ctx.argv[0], fd, @tagName(e) });
+                    ctx.errFmt("wsh: {s}: read error: {d}: {s}\n", .{ ctx.argv[0], input.shown, readErrorText(e) });
                     status = 1;
                     break :read_loop;
                 },

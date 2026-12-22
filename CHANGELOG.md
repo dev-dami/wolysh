@@ -7,6 +7,506 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-22
+
+### Added
+
+- History records the git branch (read from `HEAD`, no git process, none
+  outside a repository or when detached) in a side line `=@TAG<TAB>BRANCH`
+  after the entry, and suggestions entered on the branch now checked out
+  outrank those from another branch of the same project. The file stays
+  format v3, so an older wsh reads it and appends to it as before; it skips
+  the branch lines and loses them only when it trims, forgets entries or runs
+  `history -w` (each rewrites the file from the entries it holds). The
+  branch is looked up again at each prompt, so a `git init` shows at once.
+- Confidence-aware completion while typing. `let autocomplete = "auto"` (the
+  new default) shows only the inline suggestion when one candidate
+  dominates, a compact list of up to `autocomplete_rows` rows (new, default
+  4, replacing the fixed 8) when a few candidates are plausible, and nothing
+  until Tab when there are many or the word is one character. `"always"`
+  lists whenever there are candidates, `"tab"` only on Tab; `true` and
+  `false` map to those two. Low confidence shows no inline extension, and one
+  edit ranks history and builds candidates once for both the suggestion and
+  the list.
+- Line editor: redo (`redo`, Alt-/ and Ctrl-Shift-Z; Ctrl-R in vi normal mode),
+  recalling a line `Ctrl-C` cancelled (`recall-cancelled`, Alt-R, or Up on an
+  empty line) and a dim glob preview (`→ 12 files`) after an argument with
+  `*`, `?` or `[...]`. The preview is bounded in the entries it reads and the
+  directories it opens, skips network file systems at every level, and shows
+  `→ many` when the walk is cut off. Enter on an incomplete command already continued on the
+  next line; that is now covered by a terminal test.
+- Fish-style highlighting feedback: an argument that names an existing file
+  or directory is underlined (at most 16 checks per frame, shared by all
+  lines of a multi-line command), and an
+  unterminated quote or an unmatched `)` or `}` shows in the error colour.
+- Themable editor colours: `color_command`, `color_error`, `color_param`,
+  `color_quote`, `color_operator`, `color_comment`, `color_suggestion` and
+  `color_path` take colour names, `bold`, `dim`, `underline` or `#rrggbb`.
+- Alt-Right (also `ESC ESC [ C`) accepts one word of the suggestion at the
+  end of the line, and Alt-Left moves a word left.
+- `wsh config` lists every interactive setting with its value, source, default
+  and meaning, and `get`, `set`, `unset`, `path` and `edit` manage them without
+  starting a shell. `set` and `unset` never edit your config: they write
+  `settings.wsh` next to it (sorted `let NAME = '...'` lines, regenerated
+  atomically), which loads after the config and so wins. `get` prints the
+  value and, on stderr, whether it is set by `wsh config`, on a config line,
+  computed in the config or the default; `unset` notes when your config also
+  sets the name. `set` checks the value's type and a mistyped name suggests
+  the closest setting. Text values are written single-quoted, so one such as
+  `$(cmd)` is stored literally and never runs; a `prompt` still expands its
+  variables when drawn. A file that cannot be read in full (a permission
+  error, or over 16 MiB) is left untouched and the command exits 1. An
+  unknown name in `settings.wsh` (from a newer wsh) skips only its own line
+  at startup and survives a rewrite; any other malformed line skips the file.
+- Autoloading runs only in interactive shells (opt in for scripts with
+  `wsh_autoload=1`), and a pipeline stage sources its file in its own process.
+  `funcsave` replaces a symlinked `NAME.wsh` rather than writing through it.
+- Autoloaded functions: a command that is not a function, builtin or alias
+  is looked up as `NAME.wsh` in each directory of `$wsh_function_path`
+  (default `$XDG_CONFIG_HOME/wsh/functions`) before `PATH`. `funcsave` saves
+  a function there. `type` and `which` report autoloadable names, and
+  highlighting and completion know them.
+- `abbr` defines fish-style abbreviations. The editor expands one in command
+  position when you press Space or Enter, so you see the full text first and
+  history records it. `abbr -l`, `-e` and `-q` list, erase and query them. A word after a
+  redirection operator (`> gs` names a file) is never expanded, and a command
+  after leading redirections (`2>/dev/null gs`) still is.
+- Universal variables, like fish's `set -U`: `universal NAME=VALUE` sets a
+  variable and stores it in `~/.config/wsh/universal` (mode 0600), `-x`
+  exports it, `-e` erases it and `universal` alone lists the store. Interactive
+  shells load it before the configuration file and reload it before a prompt
+  when another terminal changed it; scripts and `-c` commands never import the
+  store. A store that cannot be read in full (a permission error, or over
+  8 MiB) is left untouched and the command exits 1.
+- `path add [-a] [--session] DIR...`, `path remove DIR...` and `path list`,
+  like fish's `fish_add_path`. `path add` skips directories already on PATH
+  and, without `--session`, keeps them in the universal variable
+  `wsh_user_paths`, which every interactive shell puts on PATH at startup.
+  In a script or `-c` command it does not import the rest of the store.
+- Failure hints: after an interactive command fails, up to two dim lines name
+  the next step before the prompt. A missing command gets the package the
+  distribution's `command-not-found` handler names, or the closest known
+  command when the shell has not corrected it inline; a file without an
+  executable bit gets the `chmod +x` it needs; a failed `cd` gets the closest
+  sibling directory; a failure while a port in the arguments or in `$PORT` is
+  listening gets the process holding it (up to two owners when several
+  listen); `git` outside a repository gets `git init`. A port hint needs the
+  failed line to name the port, so an exported `PORT` alone is not evidence.
+  The command-not-found helper gets 300 ms, so a stalled handler cannot block
+  the next prompt. Nothing is ever run for a hint, and
+  `let recovery_hints = false` turns them off.
+- `ports [PORT...]` lists the TCP sockets in LISTEN state with their port, pid
+  and command, read from `/proc`. With operands it shows only those ports and
+  exits 1 when none of them is listening.
+- `benchmarks/ux_bench.py` measures the latency a person feels rather than
+  script speed: keystroke echo, the inline suggestion, and cold and warm Tab
+  completion in a directory of 2,000 files, as median, p95 and max against
+  targets, with a JSON report and `--compare fish,zsh,bash`.
+  `tests/ux_bench_smoke_test.py` checks that it reports every metric.
+- Workspace awareness: the shell reads the project around the current
+  directory and remembers it, and completion offers what that project holds:
+  `zig build <Tab>` lists the steps declared with `b.step(...)` in
+  `build.zig`, read as text and never run (`let workspace_exec = true`, new,
+  default `false`, runs `zig build -l` instead), `docker compose up|run|logs|exec|restart|stop <Tab>` (and
+  `docker-compose`) the services of the compose file, and `cargo run -p
+  <Tab>` / `cargo build --bin <Tab>` the workspace members and binaries.
+  Detection walks up to the nearest root holding `package.json`,
+  `Cargo.toml`, `build.zig`, a compose file, a Makefile, `pyproject.toml`,
+  `requirements.txt`, a virtualenv or `.git`, and re-reads a marker only
+  when its mtime changes, so the prompt path stays cheap.
+- `workspace` prints that project as one block: the root, the git branch,
+  and the scripts, build steps, make targets, compose services, Python
+  files and virtualenv it holds.
+- `let python_venv = true` makes an interactive shell enter a project's
+  `.venv` or `venv` on arrival — its `bin` first on `PATH` and
+  `VIRTUAL_ENV` set — and leave it on the way out, as `node_switch` does for
+  `.nvmrc`. It is off by default, and scripts never see it. Leaving undoes
+  only what the activation added, so an inherited `.venv/bin` on `PATH` stays,
+  and turning `python_venv` off inside a project undoes it.
+- Suggestion feedback: taking a suggestion (Right, End, Alt-F at the end) or
+  typing past one and running something else moves that command up or down for
+  the prefix it was shown for. It is kept per session and in
+  `$XDG_DATA_HOME/wsh/history.feedback`, an append-only sidecar compacted when
+  the shell starts or when it grows past a few hundred lines, under the
+  history lock so concurrent notes are kept. Only its last megabyte is read.
+
+### Changed
+
+- Behaviour change: a background command (`cmd &`) in a shell without job
+  control (a script, `-c`, anything but an interactive shell or `set -m`)
+  now reads `/dev/null` as standard input, as POSIX asks and Bash does, so
+  `true && read x &` no longer competes with the script for its input. A
+  command whose input is redirected (`cmd < file &`, `{ cmd & } < file`),
+  that sits in a pipeline after the first stage or that runs in a coprocess
+  keeps it, and with job control nothing changes. As in Bash, a simple
+  command's redirection does not count for the commands it runs: inside
+  `f < file` a `cmd &` reads `/dev/null` and leaves the file to `f`. A script that relied on the old behaviour must
+  redirect the input explicitly.
+- History suggestions are ranked by frecency and context instead of a fixed
+  order of tiers. Among prefix matches wsh scores recency (halving every week),
+  frequency, the current directory, the same project, the command entered just
+  before, and success, and takes the highest score, the newest entry on a tie,
+  so a workflow repeated in a repository outranks a one-off. The newest 10000
+  entries are looked at at most, and the history file format is unchanged.
+- The line editor redraws only the cells that changed while you type: a
+  printable character at the end of the line writes itself (and its colour)
+  with no erase sequence, instead of clearing and repainting the whole line,
+  so typing no longer flickers. A partial redraw keeps the colour that was
+  active at the cut. Wrapped, multi-line, menu and resized frames still
+  repaint in full.
+- `universal`, `path add` and `wsh config set` wait up to 8 seconds (was 2)
+  for another shell's store lock, and the wait sleeps until the lock is
+  released instead of polling, so a shell writing in a burst cannot starve
+  the others. The wait leaves the shell's signals alone: a `trap ... ALRM`,
+  a timer inherited across `exec` and Ctrl-C behave as with no other shell
+  holding the lock, and Ctrl-C ends the wait at once (status 130, nothing
+  changed). Accepting a suggestion waits at most a few milliseconds for the
+  history directory lock, so it never slows typing.
+
+### Fixed
+
+- `run kill` stops a run whose group leader has exited (a zombie, or reaped)
+  while its supervisor still relays output for other processes in the
+  group, and falls back to the held run lock where pidfds are not
+  available, instead of saying the supervisor is gone.
+- The interactive shell stops a background workspace helper (`zig build -l`
+  for Tab) by signalling its supervisor through a pidfd, which then kills
+  its own group, instead of signalling the group id, which may belong to an
+  unrelated group once the supervisor has exited. A helper that stopped its
+  own group is resumed so it can end, and `trap '' TERM` reaches the helper.
+- Leaving a project keeps its virtualenv's `bin` on `PATH` when `path add`
+  added it meanwhile, here or in another terminal. `path add` inside the
+  project no longer ignores that directory as already present.
+- The session daemon writes session records without `fsync`, so waiting for
+  one no longer stalls its other sessions. Run records are still synced,
+  falling back to an unsynced write when `fsync` fails.
+- The session daemon no longer waits for the runs directory lock during
+  housekeeping, so a paused `run rm` or `run status` cannot stall its
+  sessions; the daemon retries the busy runs on its next pass.
+- Abbreviation expansion keeps an extended glob group (`@(a|b)`, `!(x)`,
+  `*.@(c|h)`) inside its word, so its parentheses no longer look like
+  separators and an argument such as `gco` is no longer expanded:
+  `echo @(a|b) gco` stays put while `echo @(a|b); gco` still expands.
+- A sweep or `run rm` acting on a run no longer holds the run's lock, so a
+  run whose supervisor died never looks running to another `run` command
+  meanwhile. `run kill` also checks that the run's supervisor is still the
+  process that started it, and that the group leader is still its child,
+  before it signals the group, so it never signals a reused process group.
+- Abbreviation expansion treats a `#` right after a `$(...)` as part of
+  the word, not a comment, so `echo $(pwd)#x; gco` still expands `gco`.
+- The highlighter reads `$'...'` strings with `\'` escapes, so a `$(` inside
+  one no longer opens a substitution and hides a stray `)`.
+
+- A detached run's command now waits until its meta data is published. When
+  publishing fails and `wsh run -d` reports that the run did not start, the
+  command has not run, so a retry does not repeat its work.
+- Two sweeps that both find a run with no recorded end (for example two
+  `run status` calls) no longer overwrite each other: the end is set only if
+  the meta data reread under the run's lock still has none, so the first
+  stamp is kept.
+- A run sweep or `run rm` no longer deletes or rewrites a different run
+  that took over a run's name after it was loaded: the act now locks the
+  run directory and rechecks its start time and supervisor first.
+- Abbreviation expansion no longer treats `# <<EOF` as a here-document,
+  compares here-document delimiters in full (they were cut at 64 bytes) and
+  removes only syntactic quotes from them (`<<'a"b'` is `a"b`).
+- The highlighter ignores a `$(` in single quotes or after a backslash, so a
+  later stray `)` is flagged again.
+- `wsh config get` and `wsh config list` no longer report a universal variable
+  the shell's reader ignores, such as `universal history_limit=0`: they now
+  apply the reader's own rule for each setting, so the value and its source
+  fall through to the next one (`history_limit` 5000, default) instead of
+  showing `0 (universal variable)`. A value the reader takes is shown as the
+  shell holds it (`yes` as `true`, 500 `autocomplete_rows` as 100), and those
+  it takes that `settings.validate` would refuse, such as a `prompt` with a
+  newline, still apply.
+- The highlighter no longer paints a `case` pattern (`x)`, `(x)`, `a|b)`) as an
+  unknown command, on one line or across lines; the word after `)` is a command
+  again.
+- In a pipeline stage, a copy of a `{v}` descriptor made by the same command
+  (`echo hi | { cat <&3; } {v}<&0 3<&$v`) and `/dev/fd/$v` now read the
+  stage's pipe, as in Bash, instead of the shell's own input.
+- `wsh run wait --timeout` could return up to 1 ms before the full duration had
+  passed, because the deadline came from a millisecond reading that rounds
+  down. The deadline now rounds up.
+- `abbr` lists `abbr -a -- NAME 'EXPANSION'` with a quoted name, so a listing
+  with a name such as `-g` or `a*b` replays. The editor no longer expands an
+  abbreviation at the start of a here-document body line, or after a `)` that
+  closes `$(...)`. Text after `$(...)`, an extended glob group or an array
+  literal keeps the role of the word it belongs to (`X=$(pwd)@(x) gco` expands,
+  `diff <(ls) gco` does not), and a `$(...)` inside one still takes commands.
+- The highlighter no longer paints a valid closing `}`, `)`, `done` or `esac`
+  on a continuation line as an error: the open-delimiter depth now carries
+  from the earlier lines of a multi-line buffer. Lines inside a string that
+  spans lines are coloured as text, so their brackets no longer count.
+- An `exit` in an autoloaded file called from an expression stops the rest of
+  that expression and the calls around it.
+- `benchmarks/ux_bench.py` no longer reports its own latency as the shell's:
+  a startup sample starts before the fork and ends at the last byte of the
+  first prompt, a keystroke sample counts the whole render rather than the
+  first pty read, and a shell that finishes no run is left out instead of
+  reported with every metric empty.
+- Autoloaded functions: a relative `wsh_function_path` such as `functions`
+  follows `cd` even when two directories share a modification time, and what
+  a function file prints while loading goes through the command's own
+  redirections (`f >out`).
+- `/dev/fd/N` after `{v}>&-` closed N fails as a closed descriptor, as in
+  Bash, even when a shell temporary of the same command holds N
+  (`v=64; cmd >f {v}>&- >/dev/fd/64` no longer writes to `f`).
+- A running `wsh run wait NAME` stops with "removed while waiting" when its
+  run is replaced by a new run of the same name, instead of reporting the
+  new run's status. `wsh run wait --match` also checks this right after it
+  opens the log, so it never prints a line from the new run's output.
+- A finished run whose final record never landed (its supervisor died, or the
+  write failed) is no longer deleted as soon as a `run` command sweeps it when
+  it was quiet: the sweep records the time it noticed the end and keeps the
+  run for the full `WSH_RUN_TTL` from then.
+- `wsh config get` and `wsh config list` report a setting stored as a
+  universal variable (`universal workspace_exec=true`) with its value and
+  `universal` as the source, instead of the default.
+- An interactive shell whose universal store could not be read at startup
+  tries again before each prompt, instead of never syncing with it.
+- The glob preview no longer freezes while typing: `*` matching backtracks
+  over the name instead of retrying every suffix of every star, so a pattern
+  like `*a*a*a…b` against a long `aaa…` name costs polynomial work rather than
+  exponential, and the preview's new matching-step budget stops a pattern that
+  still nests badly (shown as `→ many`, or no preview). Expansion for a command
+  the user runs is exact and unchanged.
+- The glob preview keeps a backslash inside double quotes unless it escapes
+  `$`, a backtick, `"`, `\` or a newline, as the shell does, so `"a\q"*`
+  previews `a\q.txt` instead of `aq.txt` (and no longer says `no match`).
+- The glob preview stops the word at an unquoted `;`, `&`, `|`, `(`, `)`,
+  `<` or `>`, so `ls *.txt;` previews `*.txt` instead of the word `*.txt;` and
+  reporting `no match`. Quoted or escaped operators, and the parentheses of an
+  extended pattern such as `@(a|b)*`, stay in the word.
+- `read x <&-` no longer panics (or misbehaves in release builds): it prints
+  `read error: 0: Bad file descriptor` and returns 1, as Bash does. Terminal
+  mode checks treat any error as "not a terminal".
+- One Tab no longer runs the same timing-out `tool --help` twice (option
+  discovery and the subcommand fallback share one failure record).
+- A `{varname}` redirection on an external command no longer leaks a
+  descriptor in the shell.
+- A redirection that fails (`cmd {v}>file <missing`) now closes the
+  `{varname}` descriptors and any other descriptors the command had already
+  opened, and leaves `v` as it was, instead of leaking them in the shell.
+
+- `/dev/stdin`, `/dev/stdout`, `/dev/stderr` and `/dev/fd/N` in a redirection
+  follow the shell's own descriptors, as in Bash: `f(){ cat </dev/stdin; }; f
+  <file` and `read x </dev/stdin` inside a function or group now read the
+  redirected input instead of failing with "No such device or address".
+  In a pipeline stage they name the stage's own pipe, so `echo a >/dev/fd/1
+  | cat` inside `{ ...; } >file` no longer empties `file`, and a stage that
+  cannot open such a path reports why and fails with status 1.
+- `{v}>&N-` and `{v}<&N-` move descriptor N as in Bash: the command runs
+  without N (`exec {v}>&N-` closes it for good) instead of keeping a copy.
+- Redirections apply left to right when `{v}` ones follow: in `cmd
+  >/dev/fd/$w {w}>&- {v}>file`, cmd writes to what `$w` held, not to `file`
+  that took its number.
+- A command's `{v}>&-` works as in Bash: a later `{w}>file` of the same
+  command gets the number it closed, closing a descriptor nobody opened no
+  longer swallows the command's own output file (`v=64; cmd {v}>&- >f`), and
+  a closed 0, 1 or 2 is really closed in the program, also for `<&-`.
+- `wait N` always takes a process id, never a job id, as in Bash: `wait 1`
+  waits for the process with pid 1 (a job's process or any child of the
+  shell) and reports 127 when it is no child. Use `wait %1` for a job.
+- A disowned job's processes are still reaped when they exit, as Bash does,
+  so `disown` no longer leaves zombies. They stay out of `jobs` and a bare
+  `wait`.
+- `wsh -c` keeps the fork for its last external command while a background
+  process is still running, so the shell can reap it. Bash execs there too
+  and leaves the process a zombie once it exits.
+- The `chmod +x` hint still shows for a non-executable file when
+  `shopt -u expand_aliases` makes a same-named alias inert.
+- Highlighting treats a backslash-escaped quote inside `$'...'` as part of
+  the string.
+- `path add` and `path remove` print their diagnostics after the store lock
+  is released, so a stalled stderr reader cannot make other shells fail with
+  a busy store. An interrupted `universal -e` stops at once instead of
+  erasing the remaining names.
+- A core dump is shown for the second of two processes killed by the same
+  signal in one job notice.
+- Under `set -b`, a session request and a `trap ... CHLD` handler wake the
+  editor, and a finished job is reported during reverse search.
+- A foreground launch that fails after forking kills and reaps the children
+  and takes the terminal back.
+- A job resets its signals before it takes the terminal, and they stay
+  blocked from fork until then, so an early Ctrl-Z always stops it.
+- `wait` and `jobs` inside a trap action drop finished jobs where Bash does,
+  and a trap action no longer drops a job the script already waited for.
+- The job text keeps `return` statements in a function body, and `! time !`
+  parses; the kill-notice line stays right after loops, lookahead and
+  continued words.
+- The supervisor fallback closes descriptors above 4095, and the store-lock
+  helper also closes inherited descriptors on kernels before 5.9 (the wait
+  then polls).
+- Cached zig step names are copied, and Cargo workspace member directories
+  are watched before their manifests are read.
+
+- `trap '' CHLD` no longer hangs the next foreground command. The shell
+  keeps SIGCHLD at its default, so it still reads every child's status, and
+  starts programs with it ignored, as Bash does. The same holds when wsh
+  inherits SIGCHLD ignored, in a script without `#!` run after
+  `trap '' CHLD`, and in an interactive shell after a failed `exec`, which
+  used to lose every later status.
+- A run's supervisor that could not get its own process group kills only
+  the program it started, never the shell's group, and signals it through a
+  pidfd, so a pid reused after the program was reaped is never killed.
+- A background job, coprocess or `lastpipe` writer whose job record cannot
+  be allocated is killed and reaped instead of left untracked.
+- `kill PID` collects the exit of a finished background child first (the job
+  and its status stay), so a builtin-only loop such as
+  `sleep 1 & until ! kill -0 $!; do :; done` ends as in Bash instead of
+  spinning on the unreaped zombie forever.
+- `select` with an empty list (`select x; do ...; done` with no positional
+  parameters) no longer prints the prompt: the loop does not run and exits 0,
+  as in Bash.
+- A last input line with no newline is end of input for `select` (prompt,
+  then a newline), not a choice, as in Bash.
+- `! time cmd` now times the pipeline and negates its status, as Bash does,
+  instead of running an external `time` command; `time` and `!` can come in
+  either order and a repeated `time` reports once.
+- A backgrounded timed job (`time sleep 1 &`) prints its `time` report from
+  the background child when the job ends, not immediately.
+- `! time cmd` now times the pipeline and negates its status, as Bash does,
+  instead of running an external `time` command; `time` and `!` can come in
+  either order and a repeated `time` reports once.
+- `select` with an empty list (`select x; do ...; done` with no positional
+  parameters) no longer prints the prompt: the loop does not run and exits 0,
+  as in Bash.
+- A last input line with no newline is end of input for `select` (prompt,
+  then a newline), not a choice, as in Bash.
+- `select` with an empty list (`select x; do ...; done` with no positional
+  parameters) no longer prints the prompt: the loop does not run and exits 0,
+  as in Bash.
+- A background command (`cmd &`) in a shell without job control (a script
+  or `-c`, not `set -m`) now starts with SIGINT and SIGQUIT ignored, as
+  POSIX requires and Bash does. What it forks itself, a coprocess, and a
+  `trap` in a background subshell are unaffected.
+- A kill notice for a job that ended inside a multi-line `( )`, `{ }`, `if`
+  or `while` names the line of its closing token, and one inside a `for`,
+  `case` or function the header line, as Bash's reader does, not the line of
+  the inner command.
+- A killed `( ... )` subshell or coproc now shows in the kill notice as Bash
+  prints it: a forked subshell execs its last external command, so the
+  parent's notice carries the `( ... )` text, a nested `( ( K ) )` runs in
+  place, a coproc reads `coproc NAME cmd`, and command and process
+  substitutions print no notice.
+- `wsh -c` (and `-i -c`) now execs its last simple external command, as
+  Bash does when nothing is left to do after it: the parent sees the
+  program's own exit or signal (not `128+n`), and the program's `$PPID` is
+  the shell's parent. The shell keeps the fork when an `EXIT`, `ERR` or
+  signal trap is set, the command has a redirection, or it is not the last
+  top-level command (a pipeline, `&&` chain after a list, or a script file).
+- `set -b` (`set -o notify`) reports a finished background job at once, as
+  Bash does: at an idle prompt (the prompt and the typed line are redrawn
+  under the notice) and while a foreground command waits. A `trap ... CHLD`
+  still runs once per child, and children reaped before the trap was set no
+  longer count toward its first runs.
+- The terminal's modes are restored after a foreground job stops or is
+  killed by a signal, as Bash does, so an editor suspended with Ctrl-Z or a
+  `stty raw` program killed with `kill -9` no longer leaves the next command
+  in raw mode. Modes a job sets before it exits normally (`stty -echo`) are
+  kept, and `fg` does not give a job back its own modes, as in Bash.
+- `fg` gives the job the terminal before it sends SIGCONT, as Bash does, so
+  a job that reads as soon as it resumes no longer stops again on SIGTTIN.
+- A background job killed by a signal is reported as Bash reports it. A
+  shell without a terminal prints `NAME: line N: 4242 Killed  cmd` at the
+  next line it reads (or at the end of the text), for `jobs`, `wait` and
+  `wait %N`, and nothing for SIGINT, SIGPIPE, SIGTERM or a trapped signal. A
+  foreground job killed by a signal prints a bare `Killed` interactively, and
+  nothing follows a last `-c` command that Bash would exec. Inside a function
+  a `-c` text defines, the notice is named `environment`, as Bash names it.
+- A subshell (`( jobs )`, `{ jobs; } | cat`, `$( (jobs) )`) starts without
+  the parent's jobs, as in Bash, while `jobs | cat` and `$(jobs)` still list
+  them.
+- A foreground job under job control now takes the terminal in the child
+  itself (`tcsetpgrp` after `setpgid`, with SIGTTOU ignored first), as Bash
+  does, as well as from the shell. Before, the shell handed the terminal over
+  after `fork`, so a Ctrl-Z typed right after the job's first output could
+  reach the shell's own group and be lost instead of stopping the job. This
+  covers pipelines and single commands, `command NAME`, `parallel` and the
+  login helper shell.
+- A script no longer leaves its finished background jobs as zombies until
+  it next runs `wait` or `jobs` (2000 after a loop of 2000 `cmd &`, which
+  could exhaust the process limit). Like Bash's SIGCHLD handler, wsh now
+  reaps them before it forks again and keeps each status in the job table,
+  so `wait`, `jobs` and coprocess variables change exactly where they did.
+- `jobs`, `jobs -l` and the notices for stopped and finished jobs now print
+  Bash's layout (`[1]+  Stopped                 sleep 10`, pids on pipeline
+  continuation lines), and the current (`+`) and previous (`-`) job move as
+  in Bash: a stopped job keeps the mark, a finished job is reaped before the
+  next background job is added, and `fg`, `bg` and `%+`/`%-` use them.
+  Without job control `fg` and `bg` report `no job control`.
+- Job lines name a background subshell, group or compound command the way
+  Bash prints it (`( sleep 1; echo x )`, `{ sleep 1; }`, `if` and loops over
+  several lines, redirections such as `1>&2`) instead of `(subshell)` and
+  `{group}`. The text keeps `!` and `time` before a subshell or group, and
+  `a && b &` now runs the whole list as one background job and shows it
+  whole (before, `a` ran in the foreground). `&>file`, `>&file`, `<&-`,
+  here-documents (body after the whole command, quoted delimiters), function
+  definitions inside a group (`function f () { ... }` over several lines) and
+  spaced-out `[[ ]]` tests print as Bash prints them.
+- `jobs %N`, `kill` and `disown` no longer drop finished jobs before they
+  look one up, so a job reaped during `wait -n %1` is still there for
+  `kill %2`. A script's `jobs; wait %1` gets the job's status, `kill` on a
+  finished job succeeds and lists it again, and `wait %1` drops a job it
+  reports a second time, as in Bash.
+- With `workspace_exec` on, Tab after `zig build ` or `zig build -` no longer
+  blocks while `zig build -l` or `zig build --help` compiles `build.zig`
+  (5 to 45 s on a cold cache). The run goes to the background, Tab waits at
+  most 150 ms and falls back to the steps read from `build.zig`, and a later
+  Tab shows the real list. The run is invisible to `wait`, `jobs` and `$!`,
+  is stopped by `exec` and `exit`, and is killed after 120 s even when the
+  shell itself was killed.
+- A background `zig build -l` or `--help` runs under a small supervisor, so
+  at the 120 s limit, or as soon as the shell is gone (even by SIGKILL), its
+  supervised process group ends. A process that `build.zig` started in a new
+  session or process group is outside it and can outlive the shell. Only a
+  listing that exits with status 0 is kept; one that fails or is killed
+  part-way is not taken for a partial step list, and is retried after 30 s.
+
+- `read -s` clears the terminal's echo before it prints the `-p` prompt, as
+  Bash does, so input typed the moment the prompt appears is never echoed.
+- With `-c`, `jobs` no longer lists a finished background job, as Bash drops
+  it once reaped (a script file still lists it once); `wait $pid` still
+  reports its status. A `CHLD` trap runs once per reaped child, not once per
+  burst of signals.
+- `wait` forgets jobs and statuses where Bash does: a bare `wait` discards
+  the remembered statuses of finished jobs except the `$!` job, so
+  `wait $pid` afterwards reports 127 (`wait: pid N is not a child of this
+  shell`). With `-c`, a job reaped before `wait %N`, `wait -n`, `kill %N` or
+  `disown %N` ran is gone. In a script, a job `wait %N` reported stays until
+  the line ends, a loop pass or a foreground command, so
+  `wait %1; wait %1` on one line reports its status twice.
+- A script named `config` in the current directory runs as a script again:
+  `wsh config ARG...` runs `./config` when ARG is not a word the command
+  takes, while a bare `wsh config` and `wsh config list`, `get`, `set`,
+  `unset`, `path`, `edit`, `help` and `-h`/`--help` still reach the command,
+  even beside a file named `config`. `wsh ./config` always runs the script.
+- With `extglob` off the glob preview counted `+(a)`, `@(a|b)` and `!(a)` as
+  globs and showed `→ no match` for them, though the expander leaves such a
+  word as typed and there is nothing to expand. Those words now get no
+  preview, and every extglob operator is highlighted the way the shell runs
+  it: the group stays part of its word, so neither paren is an operator. `?(a)`
+  and `*(a)` keep a live `?`/`*` and still preview as the glob they are.
+- `fg` on a stopped `parallel` job often returned 147 at once and left the
+  job stopped. Each worker, which has no job control, treated the Ctrl-Z of
+  its own child as a job stop and sent `SIGSTOP` to the whole group, so the
+  scheduler was stopped again after `SIGCONT`. Without job control a stopped
+  child is now just waited on, as Bash does.
+- Atomic writes of `wsh run` records and the agent daemon's pid and metadata
+  files use a random temporary name created exclusively and without
+  following symlinks, and replace a symlinked target instead of writing
+  through it.
+- A coprocess that exited quickly could lose `NAME` and `NAME_PID` before
+  the next command on the same line ran, so
+  `coproc FOO { echo hi; }; read -u ${FOO[0]} l` sometimes failed with an
+  invalid descriptor. The variables now go only where Bash reaps jobs:
+  before the next top-level command (on a new line of a `-c` string, script,
+  piped script, sourced file or `eval` text, but not inside a function body,
+  brace group or `if` body), after a `for` body or a `while` test, and after
+  waiting for a foreground child or `wait`.
+
 ## [0.7.0] - 2026-12-01
 
 ### Added
@@ -420,7 +920,8 @@ POSIX drop-in; [docs/language.md](docs/language.md) lists what remains missing.
   the `zig build test` aggregator and now run.
 - `CHANGELOG.md` and `.editorconfig` added.
 
-[Unreleased]: https://github.com/dev-dami/wolysh/compare/v0.7.0...HEAD
+[Unreleased]: https://github.com/dev-dami/wolysh/compare/v0.8.0...HEAD
+[0.8.0]: https://github.com/dev-dami/wolysh/compare/fc9d203...v0.8.0
 [0.7.0]: https://github.com/dev-dami/wolysh/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/dev-dami/wolysh/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/dev-dami/wolysh/compare/v0.4.1...v0.5.0
