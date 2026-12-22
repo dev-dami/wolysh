@@ -4,16 +4,36 @@ on:
   push:
     tags:
       - 'v*'
+  # A rehearsal: builds, tests and keeps the archives, but publishes nothing.
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Version to rehearse, such as v1.2.3
+        required: true
 
 permissions:
   contents: read
 
+env:
+  RELEASE_TAG: ${{ github.ref_type == 'tag' && github.ref_name || inputs.tag }}
+
 jobs:
-  release:
-    name: Build and publish Linux x86_64 release
-    runs-on: ubuntu-24.04
-    permissions:
-      contents: write
+  build:
+    name: Build ${{ matrix.platform }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux-x86_64
+            runner: ubuntu-24.04
+            target: x86_64-linux
+          - platform: macos-arm64
+            runner: macos-15
+            target: aarch64-macos
+          - platform: macos-x86_64
+            runner: macos-15-intel
+            target: x86_64-macos
     steps:
       - name: Check out source
         uses: actions/checkout@v7
@@ -23,6 +43,10 @@ jobs:
         with:
           version: 0.16.0
 
+      - name: Install the Bash the tests compare with
+        if: runner.os == 'macOS'
+        run: brew install bash
+
       - name: Require a project license
         run: test -s LICENSE
 
@@ -30,14 +54,12 @@ jobs:
         run: zig build fmt
 
       - name: Run unit tests
-        run: zig build test -Dtarget=x86_64-linux -Dcpu=baseline
+        run: zig build test -Dtarget=${{ matrix.target }} -Dcpu=baseline
 
       - name: Build release binary
-        run: zig build -Doptimize=ReleaseFast -Dtarget=x86_64-linux -Dcpu=baseline
+        run: zig build -Doptimize=ReleaseFast -Dtarget=${{ matrix.target }} -Dcpu=baseline
 
       - name: Require the tag to match the binary version
-        env:
-          RELEASE_TAG: ${{ github.ref_name }}
         run: |
           expected_version="${RELEASE_TAG#v}"
           actual_version="$(zig-out/bin/wsh --version)"
@@ -45,41 +67,43 @@ jobs:
 
       - name: Run interactive and compatibility tests
         run: |
+          failed=
           for test_file in tests/*_test.py; do
             echo "== ${test_file}"
-            python3 "${test_file}"
+            python3 "${test_file}" || failed="${failed} ${test_file}"
           done
+          test -z "${failed}" || { echo "failed:${failed}"; exit 1; }
 
       - name: Package release archive
-        env:
-          RELEASE_TAG: ${{ github.ref_name }}
-        run: |
-          set -euo pipefail
-          archive_name="wolysh-${RELEASE_TAG}-linux-x86_64"
-          stage="dist/${archive_name}"
-          mkdir -p "${stage}/examples" "${stage}/assets" "${stage}/docs/releases" "${stage}/benchmarks"
-          install -m 0755 zig-out/bin/wsh "${stage}/wsh"
-          install -m 0644 README.md CHANGELOG.md CONTRIBUTING.md LICENSE "${stage}/"
-          install -m 0644 examples/config examples/demo.wsh "${stage}/examples/"
-          install -m 0644 assets/benchmarks-light.svg assets/benchmarks-dark.svg assets/sheep.png "${stage}/assets/"
-          # The recordings outweigh the shell, so the archived README links to them.
-          sed -i \
-            -e "s#(assets/gifs/#(https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/${RELEASE_TAG}/assets/gifs/#" \
-            -e "s#(docs/gifs)#(https://github.com/${GITHUB_REPOSITORY}/tree/${RELEASE_TAG}/docs/gifs)#" \
-            "${stage}/README.md"
-          install -m 0644 docs/language.md docs/agent-workflows.md "${stage}/docs/"
-          notes_file="docs/releases/${RELEASE_TAG}.md"
-          if test -f "${notes_file}"; then
-            install -m 0644 "${notes_file}" "${stage}/docs/releases/"
-          fi
-          install -m 0644 benchmarks/README.md benchmarks/shell_bench.py benchmarks/chart.py benchmarks/results-linux-x86_64.json "${stage}/benchmarks/"
-          tar -C dist -czf "dist/${archive_name}.tar.gz" "${archive_name}"
-          (cd dist && sha256sum "${archive_name}.tar.gz" > "${archive_name}.tar.gz.sha256")
+        run: .github/scripts/package.sh ${{ matrix.platform }}
 
-      - name: Publish GitHub release
+      - name: Keep the archive for the release
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.platform }}
+          path: dist/wolysh-*.tar.gz*
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub release
+    needs: build
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v7
+
+      - name: Fetch the archives
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Publish
         env:
           GH_TOKEN: ${{ github.token }}
-          RELEASE_TAG: ${{ github.ref_name }}
         run: |
           notes_file="docs/releases/${RELEASE_TAG}.md"
           if test -f "${notes_file}"; then
@@ -87,9 +111,7 @@ jobs:
           else
             set -- --generate-notes
           fi
-          gh release create "${RELEASE_TAG}" \
-            "dist/wolysh-${RELEASE_TAG}-linux-x86_64.tar.gz" \
-            "dist/wolysh-${RELEASE_TAG}-linux-x86_64.tar.gz.sha256" \
+          gh release create "${RELEASE_TAG}" dist/wolysh-*.tar.gz dist/wolysh-*.tar.gz.sha256 \
             --title "wolysh ${RELEASE_TAG}" \
             --latest \
             --verify-tag \

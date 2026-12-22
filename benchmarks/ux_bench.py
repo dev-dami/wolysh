@@ -253,7 +253,7 @@ class Session:
                 return None, seen
 
     def close(self):
-        for step in (lambda: os.kill(self.pid, signal.SIGKILL), lambda: os.waitpid(self.pid, 0), lambda: os.close(self.fd)):
+        for step in (lambda: os.kill(self.pid, signal.SIGKILL), lambda: os.close(self.fd), lambda: os.waitpid(self.pid, 0)):
             try:
                 step()
             except OSError:
