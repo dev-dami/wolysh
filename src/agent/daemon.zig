@@ -12,7 +12,7 @@
 //! relay wait in a queue, and the poll loop sends them as the socket drains.
 
 const std = @import("std");
-const linux = std.os.linux;
+const linux = @import("../os.zig").linux;
 const sys = @import("../sys.zig");
 const fs = @import("../fs.zig");
 const proc = @import("../proc.zig");

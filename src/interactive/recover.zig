@@ -7,7 +7,7 @@
 //! reads a package index and prints what it found.
 
 const std = @import("std");
-const linux = std.os.linux;
+const linux = @import("../os.zig").linux;
 const shellmod = @import("../shell.zig");
 const builtins = @import("../builtins.zig");
 const ports = @import("../builtins/ports.zig");
@@ -436,8 +436,13 @@ fn closestDirectory(arena: std.mem.Allocator, cwd: []const u8, parent: []const u
     var best: ?[]const u8 = null;
     var best_score: u8 = std.math.maxInt(u8);
     while (handle.next()) |entry| {
-        if (entry.kind != .dir and entry.kind != .unknown) continue;
+        if (entry.kind != .dir and entry.kind != .unknown and entry.kind != .symlink) continue;
         const score = fuzzy.distance(base, entry.name) orelse continue;
+        // `/etc` is a link to a directory on macOS.
+        if (entry.kind == .symlink) {
+            const full = std.fs.path.joinZ(arena, &.{ dir_path, entry.name }) catch continue;
+            if (fs.kind(full) != .dir) continue;
+        }
         if (score > best_score) continue;
         if (score == best_score) {
             if (best) |current| {

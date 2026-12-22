@@ -491,7 +491,7 @@ fn writeQuoted(w: *std.Io.Writer, text: []const u8) !void {
 // --- tests --------------------------------------------------------------------------
 
 const testing = std.testing;
-const linux = std.os.linux;
+const linux = @import("../os.zig").linux;
 const sys = @import("../sys.zig");
 const Shell = @import("../shell.zig").Shell;
 

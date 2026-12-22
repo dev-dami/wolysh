@@ -11,7 +11,8 @@
 //! command keeps running, as in tmux.
 
 const std = @import("std");
-const linux = std.os.linux;
+const os = @import("../os.zig");
+const linux = os.linux;
 const sys = @import("../sys.zig");
 const fs = @import("../fs.zig");
 const proc = @import("../proc.zig");
@@ -125,7 +126,7 @@ fn spawnDaemon(ctx: Context) void {
             proc.resetSignals();
             runs.keepOnly(&.{});
             state.nullStdio();
-            _ = linux.execve("/proc/self/exe", argv, ctx.envp);
+            _ = os.execSelf(argv, ctx.envp);
             linux.exit(127);
         }
         linux.exit(0);

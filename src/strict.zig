@@ -3,7 +3,7 @@
 //! tracing and PIPESTATUS. The rules follow bash.
 
 const std = @import("std");
-const linux = std.os.linux;
+const linux = @import("os.zig").linux;
 const shellmod = @import("shell.zig");
 const sys = @import("sys.zig");
 const proc = @import("proc.zig");

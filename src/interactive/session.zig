@@ -4,7 +4,7 @@
 //! jobs on SIGHUP.
 
 const std = @import("std");
-const linux = std.os.linux;
+const linux = @import("../os.zig").linux;
 const shellmod = @import("../shell.zig");
 const exec = @import("../exec.zig");
 const sys = @import("../sys.zig");

@@ -15,7 +15,8 @@
 //! and `zig build --help` for Tab): see its comment.
 
 const std = @import("std");
-const linux = std.os.linux;
+const os = @import("os.zig");
+const linux = os.linux;
 const proc = @import("proc.zig");
 const sys = @import("sys.zig");
 
@@ -219,7 +220,7 @@ fn leaderState(pid: i32) LeaderState {
         const err = linux.errno(rc);
         if (err == .INTR) continue;
         if (err != .SUCCESS) return .lost;
-        return if (info.fields.common.first.piduid.pid != 0) .zombie else .running;
+        return if (os.waitedPid(&info) != 0) .zombie else .running;
     }
 }
 
@@ -409,7 +410,7 @@ pub const Background = struct {
                 self.finish(true);
             } else {
                 self.closeOutput();
-                sys.closeFd(self.pidfd);
+                if (os.pidfd_inherited) sys.closeFd(self.pidfd);
                 sys.closeFd(self.alive_fd);
                 self.pid = 0;
             }
@@ -768,14 +769,12 @@ test "a background run inherits an ignored SIGTERM" {
     const arena = arena_state.allocator();
     proc.installHandler(.TERM, linux.SIG.IGN);
     defer proc.installHandler(.TERM, linux.SIG.DFL);
-    const script = try scriptPath(arena, "ignterm", "grep SigIgn /proc/self/status\n");
+    const script = try scriptPath(arena, "ignterm", "kill -TERM $$\necho ignored\n");
     defer _ = linux.unlink(script.ptr);
     var bg = Background.start(arena, "/bin/sh", &.{ "sh", script }, try testEnvp(arena), 3000, 4096) orelse return error.NoStart;
     defer bg.stop(testing.allocator);
     try testing.expectEqual(Background.State.done, bg.poll(testing.allocator, 3000));
-    const text = std.mem.trim(u8, bg.output.items["SigIgn:".len..], " \t\n");
-    const mask = try std.fmt.parseInt(u64, text, 16);
-    try testing.expect(mask & (1 << (@intFromEnum(linux.SIG.TERM) - 1)) != 0);
+    try testing.expectEqualStrings("ignored\n", bg.output.items);
 }
 
 test "a supervisor trailer is split from the output" {

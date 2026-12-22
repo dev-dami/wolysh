@@ -3,7 +3,7 @@
 //! (see `autoload.zig`). The text is what `declare -f NAME` prints.
 
 const std = @import("std");
-const linux = std.os.linux;
+const linux = @import("../os.zig").linux;
 const builtins = @import("../builtins.zig");
 const options = @import("options.zig");
 const autoload = @import("../autoload.zig");

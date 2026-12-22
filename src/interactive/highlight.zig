@@ -477,7 +477,7 @@ fn isExecBuiltin(name: []const u8) bool {
 fn resolves(sh: *Shell, name: []const u8) bool {
     if (std.mem.indexOfScalar(u8, name, '/') != null) {
         // An explicit path: no need to allocate, just test it.
-        var buf: [std.os.linux.PATH_MAX]u8 = undefined;
+        var buf: [@import("../os.zig").linux.PATH_MAX]u8 = undefined;
         if (name.len + 1 > buf.len) return false;
         @memcpy(buf[0..name.len], name);
         buf[name.len] = 0;
@@ -513,7 +513,7 @@ fn namesExistingPath(ctx: *Ctx, word: []const u8) bool {
             else => {},
         }
     }
-    var buf: [std.os.linux.PATH_MAX]u8 = undefined;
+    var buf: [@import("../os.zig").linux.PATH_MAX]u8 = undefined;
     var n: usize = 0;
     if (word[0] == '~') {
         if (word.len > 1 and word[1] != '/') return false;

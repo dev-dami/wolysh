@@ -11,7 +11,7 @@
 //! adds `**` (globstar), dotglob and case-insensitive matching on top.
 
 const std = @import("std");
-const linux = std.os.linux;
+const linux = @import("os.zig").linux;
 const fs = @import("fs.zig");
 
 const max_segments = 64;
@@ -809,7 +809,10 @@ test "glob against the source directory" {
     for (out.items) |p| try std.testing.expect(std.mem.endsWith(u8, p, "/"));
 
     out.clearRetainingCapacity();
-    try std.testing.expect(try globWith(arena, "SRC/LEXER.ZI?", &out, .{ .nocase = true }) == false);
+    // The macOS file system ignores case by itself, so `SRC` is found there.
+    if (!@import("os.zig").is_darwin) {
+        try std.testing.expect(try globWith(arena, "SRC/LEXER.ZI?", &out, .{ .nocase = true }) == false);
+    }
     try std.testing.expect(try globWith(arena, "src/LEXER.ZI?", &out, .{ .nocase = true }));
     try std.testing.expectEqualStrings("src/lexer.zig", out.items[0]);
 }

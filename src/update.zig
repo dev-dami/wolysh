@@ -10,7 +10,8 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const build_options = @import("build_options");
-const linux = std.os.linux;
+const os = @import("os.zig");
+const linux = os.linux;
 const fs = @import("fs.zig");
 const sys = @import("sys.zig");
 const proc = @import("proc.zig");
@@ -21,6 +22,17 @@ const Envp = [*:null]const ?[*:0]const u8;
 
 const default_url = "https://api.github.com/repos/dev-dami/wolysh/releases/latest";
 const output_max = 64 << 20;
+
+/// The end of this platform's archive name, null when none is published.
+const release_platform: ?[]const u8 = switch (builtin.os.tag) {
+    .linux => if (builtin.cpu.arch == .x86_64) "linux-x86_64" else null,
+    .macos => switch (builtin.cpu.arch) {
+        .aarch64 => "macos-arm64",
+        .x86_64 => "macos-x86_64",
+        else => null,
+    },
+    else => null,
+};
 
 const usage =
     \\usage: wsh update [--check] [--force]
@@ -69,9 +81,9 @@ fn say(arena: Allocator, comptime format: []const u8, args: anytype) void {
 }
 
 fn run(arena: Allocator, envp: Envp, check: bool, force: bool) Allocator.Error!u8 {
-    if (builtin.os.tag != .linux or builtin.cpu.arch != .x86_64) {
-        return fail("releases are built for Linux x86_64 only; build this platform from source");
-    }
+    const platform = release_platform orelse {
+        return fail("no release is built for this platform; build it from source");
+    };
     const path_env = state.envLookup(envp, "PATH") orelse "/usr/local/bin:/usr/bin:/bin";
     const fetcher = try Fetcher.find(arena, path_env) orelse return fail("needs curl or wget on PATH");
 
@@ -92,15 +104,16 @@ fn run(arena: Allocator, envp: Envp, check: bool, force: bool) Allocator.Error!u
         return 0;
     }
 
-    const archive_name = try std.fmt.allocPrint(arena, "wolysh-{s}-linux-x86_64", .{release.tag});
+    const archive_name = try std.fmt.allocPrint(arena, "wolysh-{s}-{s}", .{ release.tag, platform });
     const archive_file = try std.mem.concat(arena, u8, &.{ archive_name, ".tar.gz" });
     const sum_file = try std.mem.concat(arena, u8, &.{ archive_file, ".sha256" });
-    const archive_url = release.asset(archive_file) orelse return fail("the release has no Linux x86_64 archive");
+    const archive_url = release.asset(archive_file) orelse return fail("the release has no " ++ (release_platform orelse "") ++ " archive");
     const sum_url = release.asset(sum_file) orelse return fail("the release has no checksum file");
 
     // The new binary is staged next to the installed one, so the final
     // rename stays on one file system and is atomic.
-    const exe = (fs.readLink(arena, "/proc/self/exe") catch null) orelse return fail("cannot find this binary");
+    var exe_buf: [linux.PATH_MAX]u8 = undefined;
+    const exe = os.selfExe(&exe_buf) orelse return fail("cannot find this binary");
     const dir = std.fs.path.dirname(exe) orelse "/";
     const dir_z = try arena.dupeZ(u8, dir);
     if (linux.errno(linux.access(dir_z.ptr, linux.W_OK)) != .SUCCESS) {

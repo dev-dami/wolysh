@@ -11,6 +11,10 @@ const strftime = @import("strftime.zig");
 
 const Ctx = builtins.Ctx;
 const Allocator = std.mem.Allocator;
+
+/// What C's `long double` holds, and so what Bash reads a number into: 80 bits
+/// on x86-64, no more than a `double` on Apple silicon.
+const LongDouble = if (@bitSizeOf(c_longdouble) == 64) f64 else f80;
 const Managed = std.math.big.int.Managed;
 
 const usage = "wsh: printf: usage: printf [-v var] format [arguments]\n";
@@ -275,8 +279,8 @@ const Printer = struct {
         var seconds: i64 = -1;
         if (self.next < self.args.len) seconds = self.signedArg();
         if (seconds == -1) {
-            var ts: std.os.linux.timespec = undefined;
-            _ = std.os.linux.clock_gettime(.REALTIME, &ts);
+            var ts: @import("../os.zig").linux.timespec = undefined;
+            _ = @import("../os.zig").linux.clock_gettime(.REALTIME, &ts);
             seconds = ts.sec;
         } else if (seconds == -2) {
             self.ctx.err("wsh: printf: -2: the shell start time is not recorded\n");
@@ -345,7 +349,7 @@ const Printer = struct {
         if (scanned.end != text.len) self.reportInvalid(text);
         const body = std.mem.trimStart(u8, text[0..scanned.end], " \t\n\r\x0b\x0c");
         const unsigned = if (body[0] == '-' or body[0] == '+') body[1..] else body;
-        const magnitude = std.fmt.parseFloat(f80, unsigned) catch {
+        const magnitude = std.fmt.parseFloat(LongDouble, unsigned) catch {
             self.reportInvalid(text);
             return 0;
         };
@@ -963,7 +967,7 @@ fn expectPrintf(expected: []const u8, expected_status: u8, argv: []const []const
     var sh = try shellmod.Shell.initBare(testing.allocator);
     defer sh.deinit();
     var fds: [2]i32 = undefined;
-    const linux = std.os.linux;
+    const linux = @import("../os.zig").linux;
     try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.pipe2(&fds, .{ .CLOEXEC = true })));
     const status = run(.{ .sh = &sh, .argv = argv, .stdout = fds[1], .stderr = -1 });
     _ = linux.close(fds[1]);
@@ -1016,10 +1020,12 @@ test "printf floating point matches long double output" {
     try expectPrintf("abc|      3.14|1.234e+03 |\n", 0, &.{ "printf", "%.3s|%10.2f|%-10.3e|\\n", "abcdef", "3.14159", "1234.5" });
     try expectPrintf("0.0001 1e+10 100000 1.23457e+06 1E-05\n", 0, &.{ "printf", "%g %g %g %g %G\\n", "0.0001", "1e10", "100000", "1234567", "0.00001" });
     try expectPrintf("0 2 2 2.67\n", 0, &.{ "printf", "%.0f %.0f %.0f %.2f\\n", "0.5", "1.5", "2.5", "2.675" });
-    try expectPrintf("0x8p-3 0XC.CCCCCCCCCCCCCCDP-7\n", 0, &.{ "printf", "%a %A\\n", "1", "0.1" });
+    const tenth = if (LongDouble == f80) "0XC.CCCCCCCCCCCCCCDP-7" else "0XC.CCCCCCCCCCCDP-7";
+    try expectPrintf("0x8p-3 " ++ tenth ++ "\n", 0, &.{ "printf", "%a %A\\n", "1", "0.1" });
     try expectPrintf("0x1.000p+1 0x0p+0 -0x8p-2 0x0000008p-3\n", 0, &.{ "printf", "%.3a %a %a %012a\\n", "1.999999", "0", "-2", "1" });
     try expectPrintf("1.00000 1.00 1e-05 1.23457e+08\n", 0, &.{ "printf", "%#g %#.3g %g %g\\n", "1", "1", "1e-5", "123456789" });
     try expectPrintf("-inf nan -nan   inf\n", 0, &.{ "printf", "%f %e %g %05f\\n", "-inf", "nan", "-nan", "inf" });
-    try expectPrintf("0.1 0.1 1.000e+01 -001.500\n", 0, &.{ "printf", "%.17g %.20g %.3e %08.3f\\n", "0.1", "0.1", "9.9996", "-1.5" });
+    const digits = if (LongDouble == f80) "0.1 0.1" else "0.10000000000000001 0.10000000000000000555";
+    try expectPrintf(digits ++ " 1.000e+01 -001.500\n", 0, &.{ "printf", "%.17g %.20g %.3e %08.3f\\n", "0.1", "0.1", "9.9996", "-1.5" });
     try expectPrintf("3.500000\n", 1, &.{ "printf", "%f\\n", "3.5abc" });
 }

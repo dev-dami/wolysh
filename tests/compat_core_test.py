@@ -98,9 +98,9 @@ class CoreCompatTests(unittest.TestCase):
         result = run_shell("big=$(head -c 300000 /dev/zero | tr '\\0' a); /bin/echo ok; echo ${#big}")
         self.assert_success(result)
         self.assertEqual(result.stdout, b"ok\n300000\n")
-        result = run_shell("export big=$(head -c 300000 /dev/zero | tr '\\0' a); /bin/true")
+        result = run_shell("export big=$(head -c 2000000 /dev/zero | tr '\\0' a); /usr/bin/true")
         self.assertEqual(result.returncode, 126)
-        self.assertIn(b"wsh: /bin/true: Argument list too long", result.stderr)
+        self.assertIn(b"wsh: /usr/bin/true: Argument list too long", result.stderr)
 
     # --- 3. assignment status -----------------------------------------------
 
@@ -311,7 +311,7 @@ class CoreCompatTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="wsh-core-") as temp_dir:
             out = pathlib.Path(temp_dir) / "out"
             self.assert_output(f"shopt -s expand_aliases\nalias two = echo one; echo two\ntwo > {out}; /bin/cat {out}", "one\ntwo\n")
-            self.assert_output("shopt -s expand_aliases\nalias two = echo one; echo two\ntwo | /usr/bin/wc -l", "2\n")
+            self.assert_output("shopt -s expand_aliases\nalias two = echo one; echo two\ntwo | /usr/bin/wc -l | tr -d ' '", "2\n")
             self.assert_output("shopt -s expand_aliases\nalias two = echo one; echo two\nWSH_CORE_X=1 two && echo ok", "one\ntwo\nok\n")
 
     def test_alias_arguments_are_passed_literally(self):
@@ -481,10 +481,10 @@ class Session:
         except ProcessLookupError:
             pass
         try:
+            os.close(self.fd)
             os.waitpid(self.pid, 0)
         except ChildProcessError:
             pass
-        os.close(self.fd)
         self.data_home.cleanup()
 
 

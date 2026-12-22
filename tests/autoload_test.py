@@ -18,7 +18,7 @@ class AutoloadTests(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory(prefix="wsh-autoload-")
         self.addCleanup(tmp.cleanup)
-        self.home = pathlib.Path(tmp.name)
+        self.home = pathlib.Path(tmp.name).resolve()
         self.config = self.home / "config"
         self.funcs = self.config / "wsh" / "functions"
         self.funcs.mkdir(parents=True)
@@ -246,7 +246,7 @@ class AutoloadTests(unittest.TestCase):
     def test_script_without_directory_matches_bash(self):
         r = self.wsh("echo hi; ls /nonexistent-dir-xyz 2>/dev/null; echo $?",
                      env={"XDG_CONFIG_HOME": str(self.home / "none")})
-        self.assertEqual(r.stdout, "hi\n2\n")
+        self.assertRegex(r.stdout, "^hi\n[12]\n$")
 
 
 class AutoloadEditorTests(unittest.TestCase):

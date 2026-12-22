@@ -16,7 +16,7 @@
 //! correctly. Control characters are drawn in caret notation (`^I`).
 
 const std = @import("std");
-const linux = std.os.linux;
+const linux = @import("../os.zig").linux;
 const sys = @import("../sys.zig");
 const fs = @import("../fs.zig");
 const shellmod = @import("../shell.zig");

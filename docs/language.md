@@ -406,9 +406,11 @@ The not-installed lookup asks the `command-not-found` handler for at most
 300 ms, so a stalled handler cannot hold up the next prompt. `ports` shows
 the full table. `let recovery_hints = false` turns hints off.
 
-`ports [PORT...]` lists the TCP sockets in LISTEN state, from `/proc`, as
+`ports [PORT...]` lists the TCP sockets in LISTEN state, from `/proc` (on
+macOS, from the kernel's process information), as
 port, pid and command, in port order; with operands it shows only those
-ports and exits 1 when nothing listens on them:
+ports and exits 1 when nothing listens on them. macOS shows only your own
+processes' sockets unless you are root:
 
 ```sh
 ports 3000
@@ -573,7 +575,8 @@ version, and only then renames it over the old one, so a failed update
 changes nothing. `wsh update --check` only reports the installed and the
 latest version, and `--force` installs the latest release even when it is
 not newer. A binary in a directory you cannot write needs
-`sudo wsh update`. Releases are built for Linux x86_64 only. Because
+`sudo wsh update`. Releases are built for Linux x86_64 and for
+macOS on Apple silicon and Intel. Because
 `update` is a command, run a script named `update` as `wsh ./update`.
 
 ## Parallel tasks and syntax checks

@@ -17,7 +17,7 @@
 //! stored one changes.
 
 const std = @import("std");
-const linux = std.os.linux;
+const linux = @import("os.zig").linux;
 const posix = std.posix;
 const sys = @import("sys.zig");
 const Shell = @import("shell.zig").Shell;

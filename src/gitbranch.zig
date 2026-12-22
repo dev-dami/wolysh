@@ -12,7 +12,7 @@
 //! a switch is seen even within one mtime tick.
 
 const std = @import("std");
-const linux = std.os.linux;
+const linux = @import("os.zig").linux;
 const fs = @import("fs.zig");
 
 /// Longest directory and `HEAD` path the cache holds; a deeper directory has no

@@ -187,10 +187,10 @@ class InteractiveDetectionTests(unittest.TestCase):
             except ProcessLookupError:
                 pass
             try:
+                os.close(master)
                 os.waitpid(pid, 0)
             except ChildProcessError:
                 pass
-            os.close(master)
             os.close(read_end)
 
         self.addCleanup(cleanup)

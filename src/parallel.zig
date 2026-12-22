@@ -1,7 +1,7 @@
 //! Native bounded command scheduling with optional machine-readable results.
 
 const std = @import("std");
-const linux = std.os.linux;
+const linux = @import("os.zig").linux;
 const parser = @import("parser.zig");
 const proc = @import("proc.zig");
 const Shell = @import("shell.zig").Shell;

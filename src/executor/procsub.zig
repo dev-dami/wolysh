@@ -7,7 +7,7 @@
 //! (`exec 3< <(producer)`), exactly as in bash.
 
 const std = @import("std");
-const linux = std.os.linux;
+const linux = @import("../os.zig").linux;
 const proc = @import("../proc.zig");
 const shellmod = @import("../shell.zig");
 

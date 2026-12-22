@@ -1,5 +1,6 @@
 const std = @import("std");
-const linux = std.os.linux;
+const os = @import("../os.zig");
+const linux = os.linux;
 const ast = @import("../ast.zig");
 const expand_mod = @import("../expand.zig");
 const proc = @import("../proc.zig");
@@ -347,7 +348,7 @@ fn closeLogical(arena: std.mem.Allocator, fd: i32, map: *Map, actions: *std.Arra
 }
 
 /// The descriptors an in-process command uses for 0-2. One this command
-/// closed is an `O_PATH` descriptor there: reading or writing it fails with
+/// closed is an inert descriptor there: reading or writing it fails with
 /// EBADF, just as a closed descriptor would. The child closes the real one.
 fn current(sh: *Shell, map: *const Map, floor: i32, opened: *std.ArrayList(i32), arena: std.mem.Allocator) Error!Fds {
     var fds: [3]i32 = undefined;
@@ -355,7 +356,7 @@ fn current(sh: *Shell, map: *const Map, floor: i32, opened: *std.ArrayList(i32),
         const fd: i32 = @intCast(index);
         slot.* = map.get(fd).?;
         if (slot.* >= 0) continue;
-        const rc = linux.openat(linux.AT.FDCWD, "/", .{ .PATH = true, .CLOEXEC = true }, 0);
+        const rc = os.openInert();
         const err = linux.errno(rc);
         if (err != .SUCCESS) return reportFd(sh, fd, errnoText(err));
         slot.* = try moveAbove(sh, @intCast(rc), floor);
@@ -502,7 +503,7 @@ fn specialFdPath(sh: *Shell, arena: std.mem.Allocator, map: ?*const Map, path: [
         else => return null,
     };
     return .{
-        .path = try std.fmt.allocPrintSentinel(arena, "/proc/self/fd/{d}", .{actual}, 0),
+        .path = try std.fmt.allocPrintSentinel(arena, os.fd_dir ++ "/{d}", .{actual}, 0),
         .logical = logical,
         // A script descriptor the command has not redirected is the shell's
         // own in the child too. Later `{v}` redirections, which the parent

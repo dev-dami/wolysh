@@ -4,7 +4,7 @@
 //! commands are measured as well as external programs.
 
 const std = @import("std");
-const linux = std.os.linux;
+const linux = @import("../os.zig").linux;
 const shellmod = @import("../shell.zig");
 const sys = @import("../sys.zig");
 

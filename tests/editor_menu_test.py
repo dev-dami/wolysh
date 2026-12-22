@@ -276,10 +276,10 @@ class Wsh:
     def close(self):
         try:
             os.kill(self.pid, signal.SIGKILL)
+            os.close(self.fd)
             os.waitpid(self.pid, 0)
         except OSError:
             pass
-        os.close(self.fd)
         self.tmp.cleanup()
 
 

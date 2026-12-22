@@ -5,7 +5,8 @@
 //! `recvmsg` of the header collects them.
 
 const std = @import("std");
-const linux = std.os.linux;
+const os = @import("../os.zig");
+const linux = os.linux;
 const sys = @import("../sys.zig");
 
 /// Requests carry command text; 16 MiB is far beyond any real script.
@@ -29,7 +30,9 @@ fn frameLength(bytes: [4]u8) error{FrameTooLarge}!u32 {
 }
 
 const cmsg_header_len = @sizeOf(linux.cmsghdr);
-const control_len = cmsg_header_len + std.mem.alignForward(usize, max_fds * @sizeOf(i32), @sizeOf(usize));
+/// Control messages are padded to a word on Linux and to 4 bytes on macOS.
+const cmsg_align = if (os.is_darwin) 4 else @sizeOf(usize);
+const control_len = cmsg_header_len + std.mem.alignForward(usize, max_fds * @sizeOf(i32), cmsg_align);
 
 /// Sends one frame, passing `fds` along with it. False when the peer is gone.
 pub fn send(fd: i32, body: []const u8, fds: []const i32) bool {
@@ -77,10 +80,10 @@ fn attachRights(msg: *linux.msghdr_const, control: *align(@alignOf(linux.cmsghdr
     if (fds.len == 0) return;
     const data_len = fds.len * @sizeOf(i32);
     const cmsg: *linux.cmsghdr = @ptrCast(control);
-    cmsg.* = .{ .len = cmsg_header_len + data_len, .level = linux.SOL.SOCKET, .type = linux.SCM.RIGHTS };
+    cmsg.* = .{ .len = @intCast(cmsg_header_len + data_len), .level = linux.SOL.SOCKET, .type = linux.SCM.RIGHTS };
     @memcpy(control[cmsg_header_len..][0..data_len], std.mem.sliceAsBytes(fds));
     msg.control = control;
-    msg.controllen = cmsg_header_len + std.mem.alignForward(usize, data_len, @sizeOf(usize));
+    msg.controllen = @intCast(cmsg_header_len + std.mem.alignForward(usize, data_len, cmsg_align));
 }
 
 /// A whole frame, header and body, for callers that send it in pieces.
@@ -195,7 +198,7 @@ fn collectFds(msg: *const linux.msghdr, frame: *Frame) void {
                 } else _ = linux.close(fd);
             }
         }
-        offset += std.mem.alignForward(usize, cmsg.len, @sizeOf(usize));
+        offset += std.mem.alignForward(usize, cmsg.len, cmsg_align);
     }
 }
 
@@ -210,16 +213,20 @@ pub fn parseJson(comptime T: type, arena: std.mem.Allocator, body: []const u8) ?
     return std.json.parseFromSliceLeaky(T, arena, body, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch null;
 }
 
-/// A socket address for `path`. `sun_path` holds only 107 bytes, so a longer
-/// path (a deep `XDG_RUNTIME_DIR`) is reached through an open descriptor of
-/// its directory as `/proc/self/fd/N/NAME`; the caller closes `dir_fd` once
-/// the socket is bound or connected.
+/// A socket address for `path`. `sun_path` holds only 107 bytes (103 on
+/// macOS), so a longer path (a deep `XDG_RUNTIME_DIR`) is reached through an
+/// open descriptor of its directory as `/proc/self/fd/N/NAME`; the caller
+/// closes `dir_fd` once the socket is bound or connected. macOS cannot walk
+/// through a descriptor, so there the shell stands in the directory until
+/// `release`, and `dir_fd` is the way back.
 const UnixAddress = struct {
     addr: linux.sockaddr.un,
     dir_fd: ?i32 = null,
 
     fn release(self: UnixAddress) void {
-        if (self.dir_fd) |fd| _ = linux.close(fd);
+        const fd = self.dir_fd orelse return;
+        if (os.is_darwin) _ = linux.fchdir(fd);
+        _ = linux.close(fd);
     }
 };
 
@@ -235,6 +242,18 @@ fn unixAddress(path: []const u8) ?UnixAddress {
     if (slash >= dir_buf.len) return null;
     @memcpy(dir_buf[0..slash], path[0..slash]);
     dir_buf[slash] = 0;
+    if (os.is_darwin) {
+        const name = path[slash + 1 ..];
+        if (name.len >= addr.path.len) return null;
+        const back = linux.openat(linux.AT.FDCWD, ".", .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .CLOEXEC = true }, 0);
+        if (linux.errno(back) != .SUCCESS) return null;
+        if (linux.errno(linux.chdir(@ptrCast(&dir_buf))) != .SUCCESS) {
+            _ = linux.close(@intCast(back));
+            return null;
+        }
+        @memcpy(addr.path[0..name.len], name);
+        return .{ .addr = addr, .dir_fd = @intCast(back) };
+    }
     const rc = linux.openat(linux.AT.FDCWD, @ptrCast(&dir_buf), .{ .PATH = true, .DIRECTORY = true, .CLOEXEC = true }, 0);
     if (linux.errno(rc) != .SUCCESS) return null;
     const dir_fd: i32 = @intCast(rc);
@@ -294,6 +313,7 @@ const Ucred = extern struct { pid: i32, uid: u32, gid: u32 };
 
 /// The uid of the process at the other end of a Unix socket.
 pub fn peerUid(fd: i32) ?u32 {
+    if (os.is_darwin) return linux.peerUid(fd);
     var cred: Ucred = undefined;
     var len: linux.socklen_t = @sizeOf(Ucred);
     const rc = linux.getsockopt(fd, linux.SOL.SOCKET, linux.SO.PEERCRED, std.mem.asBytes(&cred), &len);

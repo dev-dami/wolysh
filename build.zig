@@ -2,7 +2,7 @@ const std = @import("std");
 
 /// Single source of truth for the version string; keep in step with
 /// `build.zig.zon`.
-const version = "0.8.0";
+const version = "0.9.0";
 
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
@@ -65,6 +65,9 @@ pub fn build(b: *std.Build) void {
 
     const test_step = b.step("test", "Run unit tests");
     test_step.dependOn(&run_unit_tests.step);
+
+    // The test binary on its own, to run on another machine.
+    b.step("test-exe", "Build the unit tests without running them").dependOn(&b.addInstallArtifact(unit_tests, .{ .dest_sub_path = "wsh-tests" }).step);
 
     // ReleaseSmall "tiny" build target, for the size budget.
     const small = b.addExecutable(.{

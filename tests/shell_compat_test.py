@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """End-to-end checks for shell-script compatibility features."""
 import json
+import os
 import pathlib
 import shlex
 import subprocess
@@ -161,6 +162,7 @@ class ShellCompatibilityTests(unittest.TestCase):
             rows = list(map(json.loads, report.read_text().splitlines()))
             self.assertEqual([row["status"] for row in rows], [127, 143])
 
+    @unittest.skipUnless(os.path.exists("/dev/full"), "needs /dev/full")
     def test_parallel_report_failure_is_visible_and_stops_queueing(self):
         result = run_shell("parallel -j 1 --report /dev/full 'echo first' 'echo wrong'")
         self.assertEqual(result.returncode, 1)
@@ -206,7 +208,7 @@ class ShellCompatibilityTests(unittest.TestCase):
         self.assertEqual(result.stdout, b"7\n5\n")
 
     def test_wait_preserves_status_of_partially_reaped_pipeline(self):
-        result = run_shell("/bin/sleep 0.08 | /bin/sh -c 'exit 7' & /bin/sleep 0.02; wait %1")
+        result = run_shell("/bin/sleep 1 | /bin/sh -c 'exit 7' & /bin/sleep 0.02; wait %1")
         self.assertEqual(result.returncode, 7)
 
     def test_wait_next_rejects_invalid_selected_jobs(self):

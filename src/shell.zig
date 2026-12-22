@@ -8,7 +8,8 @@
 //! released wholesale.
 
 const std = @import("std");
-const linux = std.os.linux;
+const os = @import("os.zig");
+const linux = os.linux;
 const sys = @import("sys.zig");
 const value = @import("value.zig");
 const jobs = @import("jobs.zig");
@@ -369,7 +370,7 @@ pub const Shell = struct {
     subst_runner: ?SubstFn = null,
 
     pub const max_call_depth = 256;
-    pub const max_signal = 64;
+    pub const max_signal = os.max_signal;
     pub const exit_trap: u32 = 0;
     pub const debug_trap: u32 = max_signal + 1;
     pub const err_trap: u32 = max_signal + 2;
@@ -469,10 +470,8 @@ pub const Shell = struct {
         }
         try sh.setEnv("PWD", sh.cwd);
         if (sh.env.get("SHELL") == null) {
-            if (try fs.readLink(gpa, "/proc/self/exe")) |exe| {
-                defer gpa.free(exe);
-                try sh.setEnv("SHELL", exe);
-            }
+            var exe_buf: [linux.PATH_MAX]u8 = undefined;
+            if (os.selfExe(&exe_buf)) |exe| try sh.setEnv("SHELL", exe);
         }
 
         var host_buf: [linux.HOST_NAME_MAX]u8 = undefined;
@@ -1543,6 +1542,7 @@ pub const Shell = struct {
         // With `set -b` the wait also wakes for the other jobs, so one that
         // finishes meanwhile is reported at once, as Bash does.
         var watching = self.notifiesAtOnce();
+        if (watching) self.reportCollected(job);
 
         while (true) {
             var reaped_any = false;
@@ -2143,6 +2143,22 @@ pub const Shell = struct {
         return false;
     }
 
+    /// Reports the jobs that ended before the foreground command was started:
+    /// `collectExits` has their status, so no wait will see them end.
+    fn reportCollected(self: *Shell, waited: *jobs.Job) void {
+        var any = false;
+        for (self.jobs.jobs.items) |*other| {
+            if (other == waited or other.exits.len == 0) continue;
+            const collected = for (other.exits) |slot| {
+                if (slot != null) break true;
+            } else false;
+            if (!collected) continue;
+            self.reapJobState(other);
+            any = true;
+        }
+        if (any) self.printFinishedJobs(2, waited);
+    }
+
     /// Blocks until any child changes state, leaving it unreaped (`WNOWAIT`)
     /// unless it belongs to another job: then that job is reaped and, when
     /// it is done, reported. False when the wait cannot tell (no children
@@ -2157,7 +2173,7 @@ pub const Shell = struct {
             .INTR => return true,
             else => return false,
         }
-        const pid = info.fields.common.first.piduid.pid;
+        const pid = os.waitedPid(&info);
         if (std.mem.indexOfScalar(i32, waited.pids, pid) != null) return true;
         for (self.jobs.jobs.items) |*other| {
             if (other == waited or std.mem.indexOfScalar(i32, other.pids, pid) == null) continue;

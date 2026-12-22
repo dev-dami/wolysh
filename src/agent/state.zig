@@ -8,7 +8,8 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
-const linux = std.os.linux;
+const os = @import("../os.zig");
+const linux = os.linux;
 const posix = std.posix;
 const sys = @import("../sys.zig");
 const fs = @import("../fs.zig");
@@ -182,7 +183,7 @@ fn injected(step: Fault) bool {
 
 /// `umask(2)`: sets the mask and returns the previous one.
 pub fn setUmask(mask: linux.mode_t) linux.mode_t {
-    return @intCast(linux.syscall1(.umask, mask));
+    return @intCast(os.umask(mask));
 }
 
 /// The permission bits `writeAtomicMode` gives the file at `path`: those of an
@@ -329,7 +330,7 @@ pub fn nullStdio() void {
 
 /// The session id of the calling process.
 pub fn getsid() i32 {
-    return @intCast(linux.syscall1(.getsid, 0));
+    return @intCast(os.getsid(0));
 }
 
 /// Sends `sig` to every live process in session `sid` except `skip` and
@@ -337,6 +338,7 @@ pub fn getsid() i32 {
 /// Background jobs get process groups of their own, so the session, which a
 /// run or a session host starts with `setsid`, is what holds all of them.
 pub fn signalSession(sid: i32, skip: i32, skip_group: ?i32, sig: u32) void {
+    if (os.is_darwin) return signalSessionDarwin(sid, skip, skip_group, sig);
     var dir = fs.openDir("/proc") orelse return;
     defer dir.close();
     while (dir.next()) |entry| {
@@ -344,7 +346,20 @@ pub fn signalSession(sid: i32, skip: i32, skip_group: ?i32, sig: u32) void {
         if (pid == skip) continue;
         const ids = processIds(pid) orelse continue;
         if (ids.session != sid or (skip_group != null and ids.group == skip_group.?)) continue;
-        _ = linux.syscall2(.kill, @bitCast(@as(isize, pid)), sig);
+        _ = os.kill(pid, sig);
+    }
+}
+
+fn signalSessionDarwin(sid: i32, skip: i32, skip_group: ?i32, sig: u32) void {
+    var arena_state = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer arena_state.deinit();
+    const list = linux.processes(arena_state.allocator()) catch return;
+    for (list) |process| {
+        if (process.pid <= 0 or process.pid == skip or process.zombie) continue;
+        if (skip_group != null and process.group == skip_group.?) continue;
+        const session = linux.getsid(process.pid);
+        if (linux.errno(session) != .SUCCESS or session != @as(usize, @intCast(sid))) continue;
+        _ = os.kill(process.pid, sig);
     }
 }
 
@@ -352,14 +367,15 @@ pub const ProcessIds = struct {
     parent: i32,
     group: i32,
     session: i32,
-    /// Field 22, clock ticks after boot: with the pid it names one process,
+    /// When it started (field 22, clock ticks after boot; on macOS
+    /// microseconds since the epoch): with the pid it names one process,
     /// since a pid reused later has a later start. Null if not readable.
     start: ?u64 = null,
     zombie: bool = false,
 };
 
 /// The parent, group, session and start time of `pid` from
-/// `/proc/<pid>/stat`, or null for a zombie or a process that is gone.
+/// `/proc/<pid>/stat` (on macOS, `sysctl`), or null for a zombie or a process that is gone.
 pub fn processIds(pid: i32) ?ProcessIds {
     const ids = processStat(pid) orelse return null;
     return if (ids.zombie) null else ids;
@@ -368,6 +384,18 @@ pub fn processIds(pid: i32) ?ProcessIds {
 /// Like `processIds`, but a zombie is returned too, with `zombie` set: its
 /// parent and group still say whose child it was until it is reaped.
 pub fn processStat(pid: i32) ?ProcessIds {
+    if (os.is_darwin) {
+        const process = linux.process(pid) orelse return null;
+        // A zombie has left its session already.
+        const session = linux.getsid(pid);
+        return .{
+            .parent = process.parent,
+            .group = process.group,
+            .session = if (linux.errno(session) == .SUCCESS) @intCast(session) else 0,
+            .start = process.start,
+            .zombie = process.zombie,
+        };
+    }
     var path_buf: [32]u8 = undefined;
     const path = std.fmt.bufPrintSentinel(&path_buf, "/proc/{d}/stat", .{pid}, 0) catch return null;
     const fd = sys.openRead(path) orelse return null;

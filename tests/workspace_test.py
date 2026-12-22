@@ -10,6 +10,8 @@ import tempfile
 import time
 import unittest
 
+from osinfo import process_state, process_table
+
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 SHELL = ROOT / "zig-out" / "bin" / "wsh"
@@ -74,7 +76,7 @@ def run_shell(args, cwd, env=None, timeout=30):
 class WorkspaceTests(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory(prefix="wsh-workspace-")
-        self.root = pathlib.Path(self._tmp.name)
+        self.root = pathlib.Path(self._tmp.name).resolve()
 
     def tearDown(self):
         self._tmp.cleanup()
@@ -280,8 +282,8 @@ class WorkspaceTests(unittest.TestCase):
                 os.killpg(pid, 9)
             except OSError:
                 pass
-            os.waitpid(pid, 0)
             os.close(fd)
+            os.waitpid(pid, 0)
         return out.decode("utf-8", "replace")
 
     def test_tab_after_zig_build_does_not_evaluate_build_zig(self):
@@ -406,7 +408,7 @@ class WorkspaceTests(unittest.TestCase):
             "fi\n"
             # A `build` call's process group is its supervisor's: tests wait
             # for it to empty.
-            f'if [ "$1" = "build" ]; then\nawk \'{{print $5}}\' /proc/$$/stat >> "{log}.pgid"\n{body}\nfi\n'
+            f'if [ "$1" = "build" ]; then\nps -o pgid= -p $$ >> "{log}.pgid"\n{body}\nfi\n'
             'if [ "$1 $2" = "build -l" ]; then\n'
             "  printf '  sparkle   Make it shine\\n  shine   Polish\\n  glowstep   Glow\\n'\n"
             "fi\n"
@@ -620,25 +622,12 @@ class WorkspaceTests(unittest.TestCase):
 
 def pid_alive(pid):
     """Running, not a zombie: init reaps the listing, never the shell."""
-    try:
-        state = pathlib.Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0]
-    except OSError:
-        return False
-    return state != "Z"
+    return process_state(pid) not in (None, "Z")
 
 
 def group_alive(pgid):
     """Whether any live (not zombie) process is in process group `pgid`."""
-    for entry in pathlib.Path("/proc").iterdir():
-        if not entry.name.isdigit():
-            continue
-        try:
-            fields = (entry / "stat").read_text().rsplit(")", 1)[1].split()
-        except OSError:
-            continue
-        if fields[0] != "Z" and int(fields[2]) == pgid:
-            return True
-    return False
+    return any(group == pgid and state != "Z" for _, _, group, state in process_table())
 
 
 def wait_gone(pid, seconds):
@@ -700,17 +689,7 @@ class PtySession:
 
     def children(self):
         """The shell's children, zombies included."""
-        found = []
-        for entry in pathlib.Path("/proc").iterdir():
-            if not entry.name.isdigit():
-                continue
-            try:
-                fields = (entry / "stat").read_text().rsplit(")", 1)[1].split()
-            except OSError:
-                continue
-            if int(fields[1]) == self.pid:
-                found.append((int(entry.name), fields[0]))
-        return found
+        return [(pid, state) for pid, parent, _, state in process_table() if parent == self.pid]
 
     def close(self):
         if self.closed:
@@ -720,8 +699,8 @@ class PtySession:
             os.kill(self.pid, 9)
         except OSError:
             pass
-        os.waitpid(self.pid, 0)
         os.close(self.fd)
+        os.waitpid(self.pid, 0)
 
 
 if __name__ == "__main__":

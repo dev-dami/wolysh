@@ -12,7 +12,7 @@
 //! on every call.
 
 const std = @import("std");
-const linux = std.os.linux;
+const linux = @import("os.zig").linux;
 const fs = @import("fs.zig");
 
 const Shell = @import("shell.zig").Shell;

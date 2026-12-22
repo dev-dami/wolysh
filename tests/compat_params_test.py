@@ -16,6 +16,8 @@ import tempfile
 import time
 import unittest
 
+from osinfo import MACOS
+
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 SHELL = ROOT / "zig-out" / "bin" / "wsh"
@@ -176,7 +178,7 @@ DECLARE_CASES = [
 ]
 
 SPECIAL_CASES = [
-    "echo $OSTYPE $HOSTTYPE",
+    "echo ${OSTYPE%%.*} $HOSTTYPE",
     '[ "$HOSTNAME" = "$(uname -n)" ] && echo host-ok',
     "HOSTNAME=elsewhere; echo $HOSTNAME",
     "r=$RANDOM; [ \"$r\" -ge 0 ] && [ \"$r\" -le 32767 ] && echo random-ok",
@@ -294,7 +296,8 @@ class WshBehaviourTests(unittest.TestCase):
         self.assertEqual(result.stderr, b"")
         fields = result.stdout.decode().split()
         self.assertEqual(fields[:6], [str(os.getuid()), str(os.geteuid()), str(os.getpid()),
-                                      socket.gethostname(), platform.machine(), "linux-gnu"])
+                                      socket.gethostname(), platform.machine().replace("arm64", "aarch64"),
+                                      f"darwin{platform.release().split('.')[0]}" if MACOS else "linux-gnu"])
         version = subprocess.run([str(SHELL), "--version"], capture_output=True, check=False).stdout.decode().split()[-1]
         self.assertEqual(fields[6], version)
         self.assertLess(abs(int(fields[7]) - time.time()), 30)
@@ -345,8 +348,8 @@ class InteractiveTests(unittest.TestCase):
                 os.kill(pid, signal.SIGKILL)
             except ProcessLookupError:
                 pass
-            os.waitpid(pid, 0)
             os.close(fd)
+            os.waitpid(pid, 0)
             data_home.cleanup()
 
 

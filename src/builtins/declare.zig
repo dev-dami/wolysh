@@ -421,7 +421,7 @@ const testing = std.testing;
 
 fn capture(sh: *Shell, argv: []const []const u8, is_local: bool) ![]u8 {
     var fds: [2]i32 = undefined;
-    const linux = std.os.linux;
+    const linux = @import("../os.zig").linux;
     if (linux.errno(linux.pipe2(&fds, .{ .CLOEXEC = true })) != .SUCCESS) return error.PipeFailed;
     _ = run(.{ .sh = sh, .argv = argv, .stdout = fds[1], .stderr = -1 }, is_local);
     _ = linux.close(fds[1]);

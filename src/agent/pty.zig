@@ -1,7 +1,8 @@
 //! Pseudo-terminal pairs for `run --tty` and `session attach`.
 
 const std = @import("std");
-const linux = std.os.linux;
+const os = @import("../os.zig");
+const linux = os.linux;
 const posix = std.posix;
 const sys = @import("../sys.zig");
 
@@ -10,6 +11,11 @@ pub const Pair = struct { master: i32, slave: i32 };
 /// Opens a new pseudo-terminal of `rows` x `cols`. Both ends are
 /// close-on-exec and neither becomes a controlling terminal yet.
 pub fn open(rows: u16, cols: u16) ?Pair {
+    if (os.is_darwin) {
+        const pair = linux.openPty() orelse return null;
+        setSize(pair.slave, rows, cols);
+        return .{ .master = pair.master, .slave = pair.slave };
+    }
     const rc = linux.openat(linux.AT.FDCWD, "/dev/ptmx", .{ .ACCMODE = .RDWR, .NOCTTY = true, .CLOEXEC = true }, 0);
     if (linux.errno(rc) != .SUCCESS) return null;
     const master: i32 = @intCast(rc);

@@ -14,7 +14,8 @@
 //! Every other subcommand reads or signals through the files directly.
 
 const std = @import("std");
-const linux = std.os.linux;
+const os = @import("../os.zig");
+const linux = os.linux;
 const sys = @import("../sys.zig");
 const fs = @import("../fs.zig");
 const proc = @import("../proc.zig");
@@ -145,6 +146,16 @@ fn readMetaFile(arena: std.mem.Allocator, path: [:0]const u8) ?Meta {
     return decodeMeta(arena, bytes);
 }
 
+/// The same through an open descriptor of the run's directory.
+fn readMetaAt(arena: std.mem.Allocator, dir_fd: i32, name: [:0]const u8) ?Meta {
+    const rc = linux.openat(dir_fd, name.ptr, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
+    if (linux.errno(rc) != .SUCCESS) return null;
+    const fd: i32 = @intCast(rc);
+    defer _ = linux.close(fd);
+    const bytes = fs.readFdAlloc(arena, fd, 1 << 20) catch return null;
+    return decodeMeta(arena, bytes);
+}
+
 /// Every run with meta data, oldest first.
 pub fn loadAll(arena: std.mem.Allocator, runs: [:0]const u8) []Run {
     var list: std.ArrayList(Run) = .empty;
@@ -191,13 +202,10 @@ fn lockLoaded(arena: std.mem.Allocator, run: Run, block: bool) ?Locked {
     if (if (block) state.lockWait(lock_fd) else state.tryLock(lock_fd)) {
         if (state.openDirFd(run.dir)) |fd| {
             defer _ = linux.close(fd);
-            const path = std.fmt.allocPrintSentinel(arena, "/proc/self/fd/{d}/meta.json", .{fd}, 0) catch null;
-            if (path) |p| {
-                if (readMetaFile(arena, p)) |first| {
-                    if (sameRun(run.meta, first) and !state.lockHeld(fd)) {
-                        if (readMetaFile(arena, p)) |now_meta| {
-                            if (sameRun(run.meta, now_meta)) return .{ .fd = lock_fd, .meta = now_meta };
-                        }
+            if (readMetaAt(arena, fd, "meta.json")) |first| {
+                if (sameRun(run.meta, first) and !state.lockHeld(fd)) {
+                    if (readMetaAt(arena, fd, "meta.json")) |now_meta| {
+                        if (sameRun(run.meta, now_meta)) return .{ .fd = lock_fd, .meta = now_meta };
                     }
                 }
             }
@@ -646,7 +654,7 @@ fn work(launch: *const Launch, log_fd: i32, pair: ?pty.Pair, sync_fd: i32, go_fd
     const arena = arena_state.allocator();
     const argv = proc.buildArgv(arena, &.{ "wsh", "-c", launch.command }) catch linux.exit(126);
     const envp = withEnv(arena, ctx.envp, "WSH_RUN", launch.name) catch linux.exit(126);
-    const err = linux.errno(linux.execve("/proc/self/exe", argv, envp));
+    const err = linux.errno(os.execSelf(argv, envp));
     var buf: [256]u8 = undefined;
     sys.writeStr(2, std.fmt.bufPrint(&buf, "wsh: run: cannot execute the shell: {s}\n", .{proc.errorText(err)}) catch "wsh: run: cannot execute the shell\n");
     linux.exit(126);
@@ -875,6 +883,8 @@ fn wait(ctx: Context, args: []const []const u8) u8 {
             // Look again before the first sleep: anything written before the
             // watch existed raises no event.
             watch_tried = true;
+            // Without inotify (macOS) the wait below polls.
+            if (os.is_darwin) continue;
             const rc = linux.inotify_init1(linux.IN.CLOEXEC | linux.IN.NONBLOCK);
             if (linux.errno(rc) == .SUCCESS) {
                 notify = @intCast(rc);
@@ -883,7 +893,7 @@ fn wait(ctx: Context, args: []const []const u8) u8 {
         } else if (notify >= 0) {
             var fds = [_]linux.pollfd{.{ .fd = notify, .events = linux.POLL.IN, .revents = 0 }};
             _ = linux.poll(&fds, 1, @intCast(wait_ms));
-            var events: [4096]u8 align(@alignOf(linux.inotify_event)) = undefined;
+            var events: [4096]u8 align(8) = undefined;
             while (sys.readSome(notify, &events)) |n| {
                 if (n == 0) break;
             }
@@ -1272,7 +1282,7 @@ fn liveGroup(meta: Meta) ?i32 {
     }
     if (pidfd) |fd| {
         // Signal 0 checks that the pinned supervisor has not exited meanwhile.
-        const alive = linux.syscall4(.pidfd_send_signal, @as(usize, @bitCast(@as(isize, fd))), 0, 0, 0);
+        const alive = os.pidfdProbe(fd);
         switch (linux.errno(alive)) {
             .SUCCESS, .NOSYS, .PERM => {},
             else => return null,

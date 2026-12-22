@@ -285,8 +285,8 @@ class TrapTests(BashComparison):
     def test_an_ignored_chld_still_lets_the_shell_wait(self):
         # Bash keeps reaping its own children after `trap '' CHLD` and starts
         # programs with SIGCHLD ignored.
-        self.assert_like_bash("trap '' CHLD; /bin/true; echo done $?")
-        self.assert_like_bash("trap '' CHLD; /bin/false; echo $?; sh -c 'exit 3'; echo $?")
+        self.assert_like_bash("trap '' CHLD; /usr/bin/true; echo done $?")
+        self.assert_like_bash("trap '' CHLD; /usr/bin/false; echo $?; sh -c 'exit 3'; echo $?")
         self.assert_like_bash("trap '' CHLD; (exit 4); echo $?; x=$(exit 5); echo $?")
         self.assert_like_bash("trap '' CHLD; sleep 0.05 & wait $!; echo $?")
         self.assert_like_bash("trap '' CHLD; grep SigIgn /proc/self/status")
@@ -567,10 +567,12 @@ class Session:
             except ProcessLookupError:
                 pass
             try:
+                os.close(self.fd)
                 os.waitpid(self.pid, 0)
             except ChildProcessError:
                 pass
-        os.close(self.fd)
+        else:
+            os.close(self.fd)
         self.data_home.cleanup()
 
 

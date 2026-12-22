@@ -1,7 +1,7 @@
 //! Execution: statements, pipelines, functions and expression evaluation.
 
 const std = @import("std");
-const linux = std.os.linux;
+const linux = @import("os.zig").linux;
 const sys = @import("sys.zig");
 const ast = @import("ast.zig");
 const parser_mod = @import("parser.zig");

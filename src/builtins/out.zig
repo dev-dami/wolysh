@@ -6,7 +6,8 @@
 
 const std = @import("std");
 const agent_state = @import("../agent/state.zig");
-const linux = std.os.linux;
+const os = @import("../os.zig");
+const linux = os.linux;
 const builtins = @import("../builtins.zig");
 const sys = @import("../sys.zig");
 const fs = @import("../fs.zig");
@@ -324,7 +325,7 @@ noinline fn loadFd(ctx: Ctx, fd: i32, label: []const u8) ?Input {
             const offset_rc = linux.lseek(fd, 0, linux.SEEK.CUR);
             const offset: u64 = if (linux.errno(offset_rc) == .SUCCESS) @intCast(offset_rc) else 0;
             const size: usize = @intCast(st.size);
-            const addr = linux.mmap(null, size, .{ .READ = true }, .{ .TYPE = .PRIVATE, .POPULATE = true }, fd, 0);
+            const addr = if (os.is_darwin) linux.mapFile(fd, size) else linux.mmap(null, size, .{ .READ = true }, .{ .TYPE = .PRIVATE, .POPULATE = true }, fd, 0);
             if (linux.errno(addr) == .SUCCESS) {
                 const ptr: [*]const u8 = @ptrFromInt(addr);
                 const mapped = ptr[0..size];
@@ -336,7 +337,7 @@ noinline fn loadFd(ctx: Ctx, fd: i32, label: []const u8) ?Input {
     }
     // A bigger pipe buffer means fewer wakeups while a writer streams a
     // large log in; it is only a hint, so failure does not matter.
-    _ = linux.fcntl(fd, linux.F.SETPIPE_SZ, 1 << 20);
+    if (!os.is_darwin) _ = linux.fcntl(fd, linux.F.SETPIPE_SZ, 1 << 20);
     var data: std.ArrayList(u8) = .empty;
     while (true) {
         data.ensureUnusedCapacity(ctx.sh.gpa, 1 << 20) catch {
