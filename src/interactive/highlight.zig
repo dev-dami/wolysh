@@ -203,9 +203,10 @@ pub fn renderCarry(out: *std.Io.Writer, sh: *Shell, src: []const u8, checks_left
     var in_countdown: u8 = 0;
     // The pending countdown belongs to a `case`, so its `in` opens patterns.
     var countdown_is_case = false;
-    // The words belong to a wsh expression (`let`, `if`), where a lone `/`
-    // divides and does not name the root directory.
-    var expression = false;
+    // What a lone `/` means here: the root directory, or a division in a wsh
+    // expression. `if` and `while` take either an expression or a command, so
+    // there it divides only when an operand follows: not in `if test -d /;`.
+    var slash: enum { path, divides, divides_before_operand } = .path;
 
     if (open.inText()) {
         // The line starts inside a string: that part is text, so its brackets
@@ -255,7 +256,12 @@ pub fn renderCarry(out: *std.Io.Writer, sh: *Shell, src: []const u8, checks_left
                         try out.writeAll(tok.text);
                         try out.writeAll(reset);
                         expect_command = kind == .command;
-                        expression = kind == .argument;
+                        slash = if (std.mem.eql(u8, tok.text, "let") or std.mem.eql(u8, tok.text, "return"))
+                            .divides
+                        else if (kind == .argument)
+                            .divides_before_operand
+                        else
+                            .path;
                         in_countdown = if (kind == .name_then_in) 2 else 0;
                         continue;
                     }
@@ -265,7 +271,7 @@ pub fn renderCarry(out: *std.Io.Writer, sh: *Shell, src: []const u8, checks_left
                     }
                     try writeCommandWord(out, &ctx, tok.text);
                     expect_command = false;
-                    expression = false;
+                    slash = .path;
                 } else if (in_countdown == 1 and std.mem.eql(u8, tok.text, "in")) {
                     try out.writeAll(keyword);
                     try out.writeAll(tok.text);
@@ -273,7 +279,11 @@ pub fn renderCarry(out: *std.Io.Writer, sh: *Shell, src: []const u8, checks_left
                     in_countdown = 0;
                     if (countdown_is_case) pattern_pos = true;
                 } else {
-                    const divides = expression and std.mem.eql(u8, tok.text, "/");
+                    const divides = std.mem.eql(u8, tok.text, "/") and switch (slash) {
+                        .path => false,
+                        .divides => true,
+                        .divides_before_operand => operandFollows(src[prev_end..]),
+                    };
                     try writeArgument(out, &ctx, tok.text, !divides);
                     if (in_countdown > 0) in_countdown -= 1;
                 }
@@ -523,6 +533,12 @@ fn namesExistingPath(ctx: *Ctx, word: []const u8) bool {
     return @import("../fs.zig").exists(buf[0..n :0]);
 }
 
+/// Whether an operand comes next, and not the end of the condition.
+fn operandFollows(rest: []const u8) bool {
+    const next = std.mem.trimStart(u8, rest, " \t");
+    return next.len > 0 and std.mem.indexOfScalar(u8, ";{}&|)<>\n", next[0]) == null;
+}
+
 /// Colours the quoted spans and variable references inside an argument.
 /// `check_path` underlines the word when it names an existing path.
 fn writeArgument(out: *std.Io.Writer, ctx: *Ctx, word: []const u8, check_path: bool) !void {
@@ -690,9 +706,9 @@ test "a lone slash divides in an expression and names the root elsewhere" {
     for ([_][]const u8{ "let half = 12 / 2", "if x / 2 > 1 { print x }" }) |src| {
         const divides = try renderToString(&sh, src);
         defer std.testing.allocator.free(divides);
-        try std.testing.expect(std.mem.indexOf(u8, divides, "\x1b[4m") == null);
+        try std.testing.expect(std.mem.indexOf(u8, divides, "\x1b[4m/") == null);
     }
-    for ([_][]const u8{ "ls /", "let x = 1; ls /", "if true { ls / }" }) |src| {
+    for ([_][]const u8{ "ls /", "let x = 1; ls /", "if true { ls / }", "if test -d /; then", "while ls / { break }" }) |src| {
         const root = try renderToString(&sh, src);
         defer std.testing.allocator.free(root);
         try std.testing.expect(std.mem.indexOf(u8, root, "\x1b[4m/" ++ reset) != null);

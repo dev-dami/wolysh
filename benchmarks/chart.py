@@ -24,7 +24,7 @@ LEFT, RIGHT, TOP, BASE = 78, 980, 132, 440
 # Every shell workload in the suite, whatever the result.
 WORKLOADS = [
     ("parallel_arithmetic", "Parallel", "loops"),
-    ("arithmetic_loop", "Loop,", "20,000 steps"),
+    ("arithmetic_loop", "Loop,", "{iterations:,} steps"),
     ("parallel_external", "Parallel", "commands"),
     ("startup", "Startup", ""),
     ("wait_next", "Background", "jobs"),
@@ -87,7 +87,7 @@ def chart(data, theme, title, plain, serif):
     results = data["results"]
     shell = data["versions"]["wsh"]
     bash = "Bash " + data["versions"]["bash"].split("version ")[1].split("(")[0]
-    rows = [(results[key]["median_ms"], a, b) for key, a, b in WORKLOADS]
+    rows = [(results[key]["median_ms"], a, b.format(**data)) for key, a, b in WORKLOADS]
 
     def y(percent):
         return BASE - (BASE - TOP) * percent / 100

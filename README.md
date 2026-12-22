@@ -99,7 +99,8 @@ install -m 0755 "wolysh-$v-linux-x86_64/wsh" ~/.local/bin/wsh
 ~/.local/bin/wsh
 ```
 
-After that, `wsh update` installs new releases.
+With `~/.local/bin` on your `PATH`, start it with `wsh` and get new releases with
+`wsh update`.
 
 <details>
 <summary>Build from source</summary>

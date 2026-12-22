@@ -5,9 +5,9 @@
 # WSH picks the binary to film (default zig-out/bin/wsh). FONT_DIR names a
 # directory holding the font when it is not installed.
 #
-# Everything runs in private mount, process and network namespaces with /home
-# replaced by a tmpfs. The recordings show /home/dolly instead of your
-# own paths, ports are always free, and nothing outlives the script.
+# Everything runs in private mount, process and network namespaces, where a
+# tmpfs adds /home/dolly beside the real homes. The recordings show that instead
+# of your own paths, ports are always free, and nothing outlives the script.
 set -euo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)
@@ -34,29 +34,41 @@ fi
 ip link set lo up
 exec 3< "$root"
 
-# The checkout may live under /home, so work from a copy on a tmpfs. It is
-# assembled on /mnt and moved over /home once nothing there is needed.
-mount -t tmpfs none /mnt
-mkdir -p /mnt/stage/docs /mnt/stage/assets/gifs
-cp -r "$here" /mnt/stage/docs/gifs
-cp "$WSH" /mnt/stage/wsh
-[ -z "${FONT_DIR:-}" ] || cp -r "$FONT_DIR" /mnt/stage/fonts
-mount --move /mnt /home 2> /dev/null || mount --bind /mnt /home
+if [ -e /home/dolly ]; then
+  echo "record.sh: /home/dolly already exists" >&2
+  exit 1
+fi
 
-cd /home/stage
+# Assemble the new /home on /mnt. The real homes stay in it, because the tools
+# and the checkout may live there.
+mount -t tmpfs none /mnt
+for dir in /home/*/; do
+  [ -d "$dir" ] || continue
+  mkdir "/mnt/$(basename "$dir")"
+  mount --rbind "$dir" "/mnt/$(basename "$dir")"
+done
+work=/home/.wolysh-gifs
+stage=/mnt/.wolysh-gifs
+mkdir -p "$stage/docs" "$stage/assets/gifs"
+cp -r "$here" "$stage/docs/gifs"
+cp "$WSH" "$stage/wsh"
+[ -z "${FONT_DIR:-}" ] || cp -r "$FONT_DIR" "$stage/fonts"
+mount --rbind /mnt /home
+
+cd "$work"
 demo=/home/dolly
 docs/gifs/setup.sh "$demo" > /dev/null
 install -m 0755 wsh "$demo/.local/bin/wsh"
 [ ! -d fonts ] || cp -r fonts "$demo/.fonts"
-mv "$demo" /home/clean
+mv "$demo" "$work/clean"
 
 for name in "${names[@]}"; do
   # A fresh copy of the home each time, so no recording depends on another.
-  cp -a /home/clean "$demo"
+  cp -a "$work/clean" "$demo"
   env -i HOME="$demo" PATH="$demo/.local/bin:$PATH" TERM=xterm-256color \
     LANG=C.UTF-8 XDG_RUNTIME_DIR="$demo/run" TMUX_TMPDIR="$demo/run" \
     SHELL="$demo/.local/bin/wsh" ZIG_GLOBAL_CACHE_DIR="$demo/.cache/zig" \
     VHS_NO_SANDBOX=true vhs "docs/gifs/$name.tape"
   cp "assets/gifs/$name.gif" "/proc/self/fd/3/assets/gifs/$name.gif"
-  mv "$demo" "/home/used-$name"
+  mv "$demo" "$work/used-$name"
 done
