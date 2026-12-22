@@ -390,7 +390,7 @@ fn endSession(self: *Daemon, index: usize) void {
 /// False when its processes could not be listed: the session then stays, so
 /// that it can be stopped by name later.
 fn stopSession(self: *Daemon, arena: std.mem.Allocator, session: *Session) bool {
-    if (!state.signalSession(session.pid, session.pid, null, @intFromEnum(linux.SIG.HUP))) return false;
+    if (!state.signalSession(session.pid, session.pid, null, @intFromEnum(linux.SIG.HUP), null)) return false;
     _ = linux.kill(session.pid, .KILL);
     session.dying = true;
     if (self.sessionDir(arena, session.name)) |dir| _ = state.removeTree(arena, dir);

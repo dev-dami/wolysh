@@ -544,7 +544,7 @@ pub fn host(gpa: std.mem.Allocator, ctl: i32, name: []const u8, cwd: []const u8,
         } else reportDone(&sh, arena, ctl);
     }
     // Jobs left running belong to the session; hang them up with it.
-    _ = state.signalSession(linux.getpid(), linux.getpid(), null, @intFromEnum(linux.SIG.HUP));
+    _ = state.signalSession(linux.getpid(), linux.getpid(), null, @intFromEnum(linux.SIG.HUP), null);
     linux.exit(sh.exit_code);
 }
 

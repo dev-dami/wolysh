@@ -1239,24 +1239,22 @@ fn kill(ctx: Context, args: []const []const u8) u8 {
         ctx.errFmt("wsh: run: {s}: not running; its supervisor is gone\n", .{run_name});
         return 1;
     };
-    // Asked before anything is signalled: a run that ends half-stopped can no
+    // Listed before anything is signalled: a run that ends half-stopped can no
     // longer be named.
-    if (run.meta.sid != null and !state.canSignalSession()) {
+    var arena_state = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer arena_state.deinit();
+    const known = state.listProcesses(arena_state.allocator()) orelse {
         ctx.errFmt("wsh: run: {s}: not signalled; its background jobs could not be listed\n", .{run_name});
         return 1;
-    }
+    };
     const err = proc.sendSignal(-pgid, sig);
     if (err != .SUCCESS) {
         ctx.errFmt("wsh: run: {s}: {s}\n", .{ run_name, proc.errorText(err) });
         return 1;
     }
-    // Background jobs of the run sit in process groups of their own.
-    if (run.meta.sid) |sid| {
-        if (!state.signalSession(sid, run.meta.supervisor orelse 0, pgid, sig)) {
-            ctx.errFmt("wsh: run: {s}: signalled, but its background jobs could not be listed\n", .{run_name});
-            return 1;
-        }
-    }
+    // Background jobs of the run sit in process groups of their own. Listed
+    // again, for one started meanwhile; `known` keeps this from failing.
+    if (run.meta.sid) |sid| _ = state.signalSession(sid, run.meta.supervisor orelse 0, pgid, sig, known);
     return 0;
 }
 

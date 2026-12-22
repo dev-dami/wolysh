@@ -481,7 +481,9 @@ var sent_child_signal = false;
 const late_signal_ms = 50;
 
 /// Whether a SIGCHLD that left nothing to reap belongs to a child counted just
-/// before. Never on Linux, nor for one this shell's own `kill` sent.
+/// before. Never on Linux, nor for one this shell's own `kill` sent. Time has
+/// to decide: macOS names the child in `si_pid`, but leaves it blank, as for
+/// `kill`, for some of the children that exit together.
 pub fn lateChildSignal() bool {
     if (!os.is_darwin) return false;
     defer sent_child_signal = false;
@@ -1072,8 +1074,16 @@ pub fn signalProcess(pid: i32, sig: linux.SIG) void {
 /// `kill(2)` with any signal number, real-time ones included, returning the
 /// errno so the caller can say why it failed. A negative `pid` names a group.
 pub fn sendSignal(pid: i32, sig: u32) linux.E {
-    if (os.is_darwin and sig == @intFromEnum(linux.SIG.CHLD)) sent_child_signal = true;
-    return linux.errno(os.kill(pid, sig));
+    const err = linux.errno(os.kill(pid, sig));
+    if (os.is_darwin and err == .SUCCESS and sig == @intFromEnum(linux.SIG.CHLD) and reachesShell(pid)) sent_child_signal = true;
+    return err;
+}
+
+/// Whether a signal sent to `target`, as `kill(2)` reads it, comes back here.
+/// Not so for -1: macOS leaves the sender out.
+fn reachesShell(target: i32) bool {
+    if (target == 0 or target == linux.getpid()) return true;
+    return target < -1 and sys.getpgid(0) == -target;
 }
 
 pub fn signalGroup(pgid: i32, sig: linux.SIG) void {

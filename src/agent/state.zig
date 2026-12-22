@@ -337,9 +337,10 @@ pub fn getsid() i32 {
 /// the members of group `skip_group`, which the caller signals itself.
 /// Background jobs get process groups of their own, so the session, which a
 /// run or a session host starts with `setsid`, is what holds all of them.
-/// False when macOS would not list the processes, so none was signalled.
-pub fn signalSession(sid: i32, skip: i32, skip_group: ?i32, sig: u32) bool {
-    if (os.is_darwin) return signalSessionDarwin(sid, skip, skip_group, sig);
+/// False when macOS would not list the processes, so none was signalled;
+/// `known`, a list from `listProcesses`, then stands in if there is one.
+pub fn signalSession(sid: i32, skip: i32, skip_group: ?i32, sig: u32, known: ?[]const i32) bool {
+    if (os.is_darwin) return signalSessionDarwin(sid, skip, skip_group, sig, known);
     // A system without `/proc` never has one: refusing there would leave the
     // caller with a session it can never stop.
     var dir = fs.openDir("/proc") orelse return true;
@@ -354,19 +355,17 @@ pub fn signalSession(sid: i32, skip: i32, skip_group: ?i32, sig: u32) bool {
     return true;
 }
 
-/// Whether `signalSession` can find the processes now.
-pub fn canSignalSession() bool {
-    if (!os.is_darwin) return true;
-    var arena_state = std.heap.ArenaAllocator.init(std.heap.page_allocator);
-    defer arena_state.deinit();
-    _ = linux.processIds(arena_state.allocator()) catch return false;
-    return true;
+/// The processes there are now, for `signalSession` to fall back on; null
+/// when macOS would not list them. Linux needs no list, so it is empty there.
+pub fn listProcesses(arena: std.mem.Allocator) ?[]const i32 {
+    if (!os.is_darwin) return &.{};
+    return linux.processIds(arena) catch null;
 }
 
-fn signalSessionDarwin(sid: i32, skip: i32, skip_group: ?i32, sig: u32) bool {
+fn signalSessionDarwin(sid: i32, skip: i32, skip_group: ?i32, sig: u32, known: ?[]const i32) bool {
     var arena_state = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer arena_state.deinit();
-    const list = linux.processIds(arena_state.allocator()) catch return false;
+    const list = listProcesses(arena_state.allocator()) orelse known orelse return false;
     for (list) |pid| {
         if (pid <= 0 or pid == skip) continue;
         // Fails for a process that is gone, a zombie included.
