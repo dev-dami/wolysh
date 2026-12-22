@@ -16,6 +16,13 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
   `ports` and `workspace`. Releases now carry `macos-arm64` and `macos-x86_64`
   archives next to the Linux one, and `wsh update` fetches the right one.
   `src/os.zig` picks the system layer; `src/os/darwin.zig` is the macOS one.
+- `benchmarks/compare.py` times eight jobs in wolysh, fish, Bash and zsh, and
+  the Benchmarks workflow runs it on clean Linux and macOS machines.
+
+### Changed
+
+- The README's benchmark chart compares all four shells in milliseconds
+  instead of showing wolysh as a percentage of Bash.
 
 ### Fixed
 
