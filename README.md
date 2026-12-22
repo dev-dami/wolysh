@@ -1,152 +1,138 @@
-<p><img src="assets/sheep-logo.png" alt="wolysh sheep logo" width="64" /></p>
+<p align="center">
+  <img src="assets/sheep.png" alt="The wolysh sheep, unimpressed" width="140">
+</p>
 
-# wolysh (`wsh`)
+<h1 align="center">wolysh</h1>
 
-**A fast, readable Linux shell for developers and agent workflows.**
+<p align="center">
+  <b>A developer-first shell, written in Zig.</b><br>
+  Its own readable scripting language, Bash compatibility, and project tools built in.
+</p>
 
-wolysh combines everyday Linux commands with a readable scripting language.
-Commands stay commands; arithmetic, conditions, loops, and functions get their
-own syntax. It is written in Zig and uses native Linux process and job control.
+<p align="center">
+  <a href="#install">Install</a> ·
+  <a href="docs/language.md">Language guide</a> ·
+  <a href="docs/agent-workflows.md">Agent workflows</a> ·
+  <a href="CHANGELOG.md">Changelog</a>
+</p>
 
-## Download
+![A wolysh session: a suggested test command is accepted and run, Tab picks a git branch, a mistyped cd gets a hint, and a for loop runs over the source files](assets/gifs/hero.gif)
 
-**[Get the latest Linux x86_64 release](https://github.com/dev-dami/wolysh/releases/latest)**
+## It finishes your command
 
-The release archive includes the shell, examples, license, and checksum.
-Once installed, `wsh update` fetches and installs the next release.
+Grey text is a guess from your history, this project and what you just ran.
+<kbd>→</kbd> takes all of it, <kbd>Alt</kbd>+<kbd>F</kbd> takes one word.
 
-<p><img src="assets/terminal-script-example.png" alt="wolysh running a script and cargo build" width="100%" /></p>
+![Typing "zig b" suggests "zig build test --summary all"; after it runs, "gi" suggests "git log --oneline --graph", accepted word by word](assets/gifs/suggest.gif)
 
-<details>
-<summary>Interactive prompt</summary>
-<p><img src="assets/terminal-session.png" alt="wolysh interactive prompt" width="100%" /></p>
-</details>
+## Tab reads your project
 
-## Why wolysh
+<kbd>Tab</kbd> offers the steps in your `build.zig`, the services in your compose
+file, a command's options, and paths from their first letters.
 
-- Run familiar commands, pipes, redirects, and globs.
-- Merge stderr with stdout, feed commands with here-documents, and isolate work in subshells.
-- Write scripts with expressions, `if`, loops, and functions.
-- Use fish- and zsh-style completion: option descriptions from `--help`,
-  fuzzy and substring matching, abbreviated paths (`/u/lo/b`), git, process,
-  man page and package script completion, and inline hints.
-- Use syntax highlighting, history suggestions, and `Ctrl-R`.
-- Define fish-style abbreviations with `abbr`, and keep variables and `PATH`
-  entries across terminals with `universal` and `path add`.
-- Completion shows only as much as it is sure of: an inline suggestion when one
-  candidate dominates, a short list when a few are plausible, and nothing
-  until Tab otherwise. History suggestions are ranked by recency, frequency,
-  directory and project, and adapt to the ones you accept or pass over.
-- See the next step when a command fails: the package that provides a missing
-  command, a `chmod +x`, the closest directory for a failed `cd`, or the
-  process holding a port. Hints only print; they never run anything.
-- Complete what the project holds, not only what the shell knows: `zig build`
-  steps, compose services, Cargo workspace members, and `workspace` to see
-  them in one block.
-- Work in Node projects without `npx` or nvm plugins: `node_modules/.bin`
-  commands run directly, and `.nvmrc` switches Node as you `cd`. Bash setup
-  such as `npm completion`, `nvm.sh` and `venv/bin/activate` runs as it is.
-- Get typo suggestions with a Bloom-style prefilter; normal command lookup
-  skips fuzzy work.
-- Cache recent misses for fast inline corrections on the next attempt.
-- Use quick `la` and `lh` shortcuts for common `ls` options.
-- Manage foreground/background jobs with `Ctrl-Z`, `bg`, and `fg`.
-- Run independent tasks with native `parallel -j N`, fail-fast queueing,
-  and JSONL task reports.
-- Check generated scripts with `wsh --check` before executing them.
-- Keep background commands and all their output with `wsh run -d`, and keep
-  named shells between calls with `wsh session`.
-- Ask questions of long output with `out`: a summary within a byte budget,
-  the failed tests, or the lines matching a fuzzy query, with exact line
-  ranges to read next.
+![Tab lists zig build steps with descriptions, compose services with their images, the options of git commit, and expands /u/lo/b to /usr/local/bin](assets/gifs/complete.gif)
 
-```text
-let workers = 4 * 2
-if workers > 4 {
-    print "Building with $workers workers"
-    cargo build --jobs $workers
-}
-```
+## A failure tells you what to try
 
-## Performance snapshot
+It only prints the hint. It never runs it.
 
-![Dark dumbbell plot comparing startup, loop time, memory, and binary size as percentages of their reference measurements](assets/benchmarks.svg)
+![Four failures and their hints: gti suggests git, cd scirpts suggests scripts, a script without its executable bit gets the chmod command, and a taken port names the process holding it](assets/gifs/recover.gif)
 
-Measurements are from one development machine, not a standardized benchmark.
-The loop result covers this 20,000-iteration workload; results vary by machine
-and workload.
+## Short to type, clear to read
 
-The [repeatable benchmark suite](benchmarks/README.md) compares the current
-worktree, the previous release, and Bash with interleaved samples. It covers
-startup, arithmetic, external commands, pipelines, event-driven waits, and
-bounded parallel tasks.
+An abbreviation expands when you press <kbd>Space</kbd>, so you always see the
+real command before it runs.
 
-## Agent and developer workflows
+![gsw becomes git switch as Space is pressed, then Tab completes the branch name](assets/gifs/abbr.gif)
 
-Build once with `zig build -Doptimize=ReleaseFast`, then invoke the native
-binary directly. Non-interactive commands skip prompt, history, and config
-loading:
+## Set it once, in every terminal
+
+![EDITOR and a PATH entry set in the left terminal are there in the right one at its next prompt](assets/gifs/universal.gif)
+
+## It knows where it is
+
+Virtualenvs switch on as you enter a project and off as you leave, with
+`let python_venv = true` in your config. Node versions follow `.nvmrc` too.
+
+![Outside the project python3 is the system's; after cd flock it is the virtualenv's, and workspace lists the project's git branch, scripts, build steps and services](assets/gifs/project.gif)
+
+## Scripts you can read
+
+![A function with a default argument, arithmetic and an if, typed at the prompt with highlighting and called twice](assets/gifs/language.gif)
+
+## Your Bash still runs
+
+Same script, both shells, same bytes. [What still differs](docs/language.md#known-limitations).
+
+![A Bash script with associative arrays, mapfile, process substitution and a regex match prints identical output under bash and wsh](assets/gifs/bash.gif)
+
+## Built for agents and long jobs
+
+**Run things side by side**, and get a report a program can read.
+
+![Three one-second jobs finish in about a second, and the JSONL report gives each one's status and time](assets/gifs/parallel.gif)
+
+**Start it, walk away, ask later.** The run and its log outlive the shell.
+
+![A test suite runs in the background; wsh run status, wait and logs --failures follow it](assets/gifs/run.gif)
+
+**Read the one line that matters**, not the other 4,208.
+
+![out failures finds the single failed test in a 4,209-line log, and out budget 400 fits a summary into 400 bytes](assets/gifs/out.gif)
+
+**Keep a shell between calls**, with its directory and variables.
+
+![A named session remembers cd src and a variable from one wsh session exec call to the next](assets/gifs/session.gif)
+
+## Install
+
+Linux x86_64. One binary, no dependencies.
 
 ```sh
-./zig-out/bin/wsh --check script.wsh
-./zig-out/bin/wsh --no-config -c "parallel -j 2 --fail-fast --report checks.jsonl 'zig build check' 'zig build -Doptimize=ReleaseFast'"
+v=v0.8.0
+curl -fLO "https://github.com/dev-dami/wolysh/releases/download/$v/wolysh-$v-linux-x86_64.tar.gz"
+curl -fLO "https://github.com/dev-dami/wolysh/releases/download/$v/wolysh-$v-linux-x86_64.tar.gz.sha256"
+sha256sum -c "wolysh-$v-linux-x86_64.tar.gz.sha256"
+tar -xzf "wolysh-$v-linux-x86_64.tar.gz"
+mkdir -p ~/.local/bin
+install -m 0755 "wolysh-$v-linux-x86_64/wsh" ~/.local/bin/wsh
+~/.local/bin/wsh
 ```
 
-`parallel` runs Wolysh command strings in isolated child processes, inherits
-functions and variables, and refills a slot as soon as a task finishes. Reports
-record task indexes, exit statuses, and elapsed times separately from command
-output. See the [agent workflow guide](docs/agent-workflows.md) for the contract
-and examples.
-
-`wsh run -d --name test -- cargo test` starts a command that outlives the call
-and keeps its output in a log; `run wait`, `run logs --since OFFSET` and
-`run status --json` follow it. `wsh session exec work -- 'cd src'` runs in a
-named shell that keeps its directory, variables and functions. Because `run`,
-`session` and `update` are commands, run a script file with one of those
-names as `wsh ./run`. A bare `wsh config` always lists settings;
-`wsh config ARG...` runs a regular file `./config` when ARG is not a config
-word, and `wsh ./config` always runs it.
+After that, `wsh update` installs new releases.
 
 <details>
 <summary>Build from source</summary>
 
-Linux x86_64 is the currently tested target. Building requires Zig 0.16.0:
-
-```sh
-zig build -Doptimize=ReleaseFast
-./zig-out/bin/wsh
-```
-
-To install the source build, run `sudo install -m 0755 zig-out/bin/wsh /usr/local/bin/wsh`.
-
-For a user-local installation without sudo:
+Needs Zig 0.16.0.
 
 ```sh
 zig build -Doptimize=ReleaseFast --prefix "$HOME/.local"
-"$HOME/.local/bin/wsh" --version
+~/.local/bin/wsh --version
 ```
-
-Add `$HOME/.local/bin` to your existing shell's `PATH` if it is not already there.
 
 </details>
 
-## Project status
+## How fast
 
-Runs most Bash scripts unchanged. POSIX and Bash control flow (`case`,
-`until`, `[[ ]]`, `(( ))`, C-style `for`), functions, namerefs, indexed and
-associative arrays, Bash parameter expansion, process substitution, extended
-globbing, `set -euo pipefail`, traps, and the Bash variables, options and
-builtins scripts depend on are implemented and compared against Bash in the
-test suite; nvm's `nvm.sh` and its fast tests behave as under Bash. See the
-[language guide](docs/language.md) for features, configuration, key bindings,
-and the remaining differences.
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/benchmarks-dark.svg">
+  <img src="assets/benchmarks-light.svg" alt="Bar chart of wolysh's time as a percentage of Bash's, lower is better: parallel loops 13%, a 20,000-step loop 24%, parallel commands 34%, startup 62%, background jobs 77%, pipelines 77%, running 100 commands 98%">
+</picture>
 
-Recent changes are recorded in the [changelog](CHANGELOG.md).
+The three fastest use wolysh's own syntax and its `parallel` builtin, against the
+Bash you would write by hand. When other programs do most of the work, the shell
+hardly matters. Bash is quicker at starting a detached job: 5 ms, against 12 ms
+for `wsh run -d`, which also keeps the log and exit status.
+[The suite](benchmarks/README.md) has every result.
 
-- [Contributing](CONTRIBUTING.md)
-- [Security policy](SECURITY.md)
-- [Demo script](examples/demo.wsh)
+## More
 
-## License
+- [Language guide](docs/language.md): syntax, key bindings, every setting, and what differs from Bash
+- [Agent workflows](docs/agent-workflows.md): `parallel`, `wsh run`, `wsh session` and `out` in full
+- [Demo script](examples/demo.wsh) and [example config](examples/config)
+- [Contributing](CONTRIBUTING.md) and [security policy](SECURITY.md)
 
-MIT. See [LICENSE](LICENSE).
+Every GIF here is recorded from [a script](docs/gifs) against the real shell.
+
+[MIT](LICENSE)

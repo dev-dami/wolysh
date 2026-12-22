@@ -38,6 +38,12 @@ binary checksums. See [benchmark methodology](benchmarks/README.md) before
 making performance claims; CI checks correctness and does not gate on noisy
 wall-clock ratios.
 
+## Recordings
+
+The GIFs in the README come from the tapes in `docs/gifs`. When a change alters
+what they show, rebuild and run `docs/gifs/record.sh`, or `record.sh NAME` for
+one of them. The script lists the tools it needs.
+
 ## Pull requests
 
 - Explain the user-visible behavior or bug being addressed.

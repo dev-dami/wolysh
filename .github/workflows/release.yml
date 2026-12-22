@@ -61,13 +61,15 @@ jobs:
           install -m 0755 zig-out/bin/wsh "${stage}/wsh"
           install -m 0644 README.md CHANGELOG.md CONTRIBUTING.md LICENSE "${stage}/"
           install -m 0644 examples/config examples/demo.wsh "${stage}/examples/"
-          install -m 0644 assets/terminal-session.png assets/terminal-script-example.png assets/benchmarks.svg assets/sheep-logo.png "${stage}/assets/"
+          install -m 0644 assets/benchmarks-light.svg assets/benchmarks-dark.svg assets/sheep.png "${stage}/assets/"
+          # The recordings outweigh the shell, so the archived README links to them.
+          sed -i "s#(assets/gifs/#(https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/${RELEASE_TAG}/assets/gifs/#" "${stage}/README.md"
           install -m 0644 docs/language.md docs/agent-workflows.md "${stage}/docs/"
           notes_file="docs/releases/${RELEASE_TAG}.md"
           if test -f "${notes_file}"; then
             install -m 0644 "${notes_file}" "${stage}/docs/releases/"
           fi
-          install -m 0644 benchmarks/README.md benchmarks/shell_bench.py benchmarks/results-linux-x86_64.json "${stage}/benchmarks/"
+          install -m 0644 benchmarks/README.md benchmarks/shell_bench.py benchmarks/chart.py benchmarks/results-linux-x86_64.json "${stage}/benchmarks/"
           tar -C dist -czf "dist/${archive_name}.tar.gz" "${archive_name}"
           (cd dist && sha256sum "${archive_name}.tar.gz" > "${archive_name}.tar.gz.sha256")
 
