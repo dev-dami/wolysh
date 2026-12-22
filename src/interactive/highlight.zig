@@ -203,6 +203,9 @@ pub fn renderCarry(out: *std.Io.Writer, sh: *Shell, src: []const u8, checks_left
     var in_countdown: u8 = 0;
     // The pending countdown belongs to a `case`, so its `in` opens patterns.
     var countdown_is_case = false;
+    // The words belong to a wsh expression (`let`, `if`), where a lone `/`
+    // divides and does not name the root directory.
+    var expression = false;
 
     if (open.inText()) {
         // The line starts inside a string: that part is text, so its brackets
@@ -252,6 +255,7 @@ pub fn renderCarry(out: *std.Io.Writer, sh: *Shell, src: []const u8, checks_left
                         try out.writeAll(tok.text);
                         try out.writeAll(reset);
                         expect_command = kind == .command;
+                        expression = kind == .argument;
                         in_countdown = if (kind == .name_then_in) 2 else 0;
                         continue;
                     }
@@ -261,6 +265,7 @@ pub fn renderCarry(out: *std.Io.Writer, sh: *Shell, src: []const u8, checks_left
                     }
                     try writeCommandWord(out, &ctx, tok.text);
                     expect_command = false;
+                    expression = false;
                 } else if (in_countdown == 1 and std.mem.eql(u8, tok.text, "in")) {
                     try out.writeAll(keyword);
                     try out.writeAll(tok.text);
@@ -268,7 +273,8 @@ pub fn renderCarry(out: *std.Io.Writer, sh: *Shell, src: []const u8, checks_left
                     in_countdown = 0;
                     if (countdown_is_case) pattern_pos = true;
                 } else {
-                    try writeArgument(out, &ctx, tok.text, true);
+                    const divides = expression and std.mem.eql(u8, tok.text, "/");
+                    try writeArgument(out, &ctx, tok.text, !divides);
                     if (in_countdown > 0) in_countdown -= 1;
                 }
             },
@@ -675,6 +681,22 @@ test "existing paths are underlined and missing ones are not" {
     const glob = try renderToString(&sh, "echo /et* $HOME");
     defer std.testing.allocator.free(glob);
     try std.testing.expect(std.mem.indexOf(u8, glob, "\x1b[4m") == null);
+}
+
+test "a lone slash divides in an expression and names the root elsewhere" {
+    var sh = try Shell.initBare(std.testing.allocator);
+    defer sh.deinit();
+
+    for ([_][]const u8{ "let half = 12 / 2", "if x / 2 > 1 { print x }" }) |src| {
+        const divides = try renderToString(&sh, src);
+        defer std.testing.allocator.free(divides);
+        try std.testing.expect(std.mem.indexOf(u8, divides, "\x1b[4m") == null);
+    }
+    for ([_][]const u8{ "ls /", "let x = 1; ls /", "if true { ls / }" }) |src| {
+        const root = try renderToString(&sh, src);
+        defer std.testing.allocator.free(root);
+        try std.testing.expect(std.mem.indexOf(u8, root, "\x1b[4m/" ++ reset) != null);
+    }
 }
 
 test "unterminated quotes and stray brackets use the error colour" {
