@@ -128,14 +128,26 @@ pub const Carry = struct {
     pattern_pos: bool = false,
     /// `$(` groups the lexer scanned inside a word and left unclosed.
     sub_depth: u8 = 0,
+    /// The quote the last line left open: `'`, `"`, or `c` for `$'`.
+    quote: u8 = 0,
 };
 
 /// `renderBudget` for line N of a frame: `carry` holds the delimiters left
 /// open by lines 0..N-1 and is updated with this line's.
-pub fn renderCarry(out: *std.Io.Writer, sh: *Shell, src: []const u8, checks_left: *u8, carry: *Carry) !void {
-    if (!colorEnabled(sh)) return out.writeAll(src);
+pub fn renderCarry(out: *std.Io.Writer, sh: *Shell, line: []const u8, checks_left: *u8, carry: *Carry) !void {
+    if (!colorEnabled(sh)) return out.writeAll(line);
 
     var ctx: Ctx = .{ .sh = sh, .theme = &sh.config.theme, .checks_left = checks_left };
+    // The line starts inside a string: that part is text, so its brackets
+    // neither open nor close anything.
+    const inside_string = carry.quote != 0;
+    var src = line;
+    if (inside_string) {
+        const end = closingQuote(line, carry.quote);
+        try paint(out, ctx.theme.quote.orElse(yellow), line[0 .. end orelse line.len]);
+        src = line[end orelse return ..];
+        carry.quote = 0;
+    }
     // `case` blocks whose `)` pattern terminators are not unmatched.
     var case_depth: u8 = carry.case_depth;
     var sub_depth: u8 = carry.sub_depth;
@@ -153,7 +165,7 @@ pub fn renderCarry(out: *std.Io.Writer, sh: *Shell, src: []const u8, checks_left
         carry.pattern_pos = pattern_pos;
     }
     var prev_end: usize = 0;
-    var expect_command = true;
+    var expect_command = !inside_string;
     var expect_filename = false;
     // Counts down the words of `for NAME in`, `case WORD in`.
     var in_countdown: u8 = 0;
@@ -175,7 +187,10 @@ pub fn renderCarry(out: *std.Io.Writer, sh: *Shell, src: []const u8, checks_left
 
         switch (tok.tag) {
             .word => {
-                sub_depth = subOpen(tok.text, sub_depth);
+                const open = scanOpen(tok.text, sub_depth);
+                sub_depth = open.subs;
+                // Only the last word of a line can leave its quote open.
+                carry.quote = open.quote;
                 if (expect_filename) {
                     try out.writeAll(yellow);
                     try out.writeAll(tok.text);
@@ -270,9 +285,22 @@ pub fn renderCarry(out: *std.Io.Writer, sh: *Shell, src: []const u8, checks_left
     if (prev_end < src.len) try writeGap(out, &ctx, src[prev_end..]);
 }
 
-/// `open` adjusted for the `$(` and `)` inside one word: a `$(` the line ends
-/// before closing stays open for the lines after it.
-fn subOpen(word: []const u8, open: u8) u8 {
+/// Index just past the quote that ends a string of kind `quote` (see
+/// `Carry.quote`), or null when the string runs on past `line`.
+fn closingQuote(line: []const u8, quote: u8) ?usize {
+    const close: u8 = if (quote == '"') '"' else '\'';
+    var i: usize = 0;
+    while (i < line.len) : (i += 1) {
+        if (line[i] == '\\' and quote != '\'') {
+            i += 1;
+        } else if (line[i] == close) return i + 1;
+    }
+    return null;
+}
+
+/// What one word leaves open for the lines after it: `open` adjusted for its
+/// `$(` and `)`, and the quote it does not close.
+fn scanOpen(word: []const u8, open: u8) struct { subs: u8, quote: u8 } {
     var n: i32 = open;
     var quote: u8 = 0;
     var i: usize = 0;
@@ -302,7 +330,7 @@ fn subOpen(word: []const u8, open: u8) u8 {
             i += 1;
         } else if (c == ')' and n > 0) n -= 1;
     }
-    return @intCast(@min(n, 255));
+    return .{ .subs = @intCast(@min(n, 255)), .quote = quote };
 }
 
 /// Colours a word in command position by how it would actually resolve.
@@ -735,6 +763,27 @@ test "the path-check budget is shared by the lines of one frame" {
     try std.testing.expectEqual(@as(u8, 0), budget);
 }
 
+test "brackets inside a string that spans lines are text" {
+    var sh = try Shell.initBare(std.testing.allocator);
+    defer sh.deinit();
+    // The `(` is in the string, so the final `)` is stray.
+    for ([_][]const []const u8{
+        &.{ "echo '", "(", "'", ")" },
+        &.{ "echo \"", "( \\\" (", "\"", ")" },
+        &.{ "echo $'", "( \\' (", "'", ")" },
+    }) |lines| {
+        const out = try renderLines(&sh, lines);
+        defer std.testing.allocator.free(out);
+        try std.testing.expect(std.mem.indexOf(u8, out, red ++ ")") != null);
+        try std.testing.expect(std.mem.indexOf(u8, out, yellow ++ "(") != null);
+    }
+    // A `)` in the string is not stray, and code after the string is code.
+    const out = try renderLines(&sh, &.{ "(echo 'a", ") b' c)", "echo hi" });
+    defer std.testing.allocator.free(out);
+    try std.testing.expect(std.mem.indexOf(u8, out, yellow ++ ") b'" ++ reset) != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, red ++ ")") == null);
+}
+
 test "a $( in single quotes, escaped or literal does not open a group" {
     var sh = try Shell.initBare(std.testing.allocator);
     defer sh.deinit();
@@ -745,13 +794,13 @@ test "a $( in single quotes, escaped or literal does not open a group" {
         defer std.testing.allocator.free(out);
         try std.testing.expect(std.mem.indexOf(u8, out, red ++ ")") != null);
     }
-    try std.testing.expectEqual(@as(u8, 0), subOpen("'$('", 0));
-    try std.testing.expectEqual(@as(u8, 0), subOpen("\\$(", 0));
-    try std.testing.expectEqual(@as(u8, 1), subOpen("\"$(\"", 0));
-    try std.testing.expectEqual(@as(u8, 1), subOpen("x$(", 0));
+    try std.testing.expectEqual(@as(u8, 0), scanOpen("'$('", 0).subs);
+    try std.testing.expectEqual(@as(u8, 0), scanOpen("\\$(", 0).subs);
+    try std.testing.expectEqual(@as(u8, 1), scanOpen("\"$(\"", 0).subs);
+    try std.testing.expectEqual(@as(u8, 1), scanOpen("x$(", 0).subs);
     // `$'...'` honours `\'`, so the `$(` stays inside the string.
-    try std.testing.expectEqual(@as(u8, 0), subOpen("$'a\\'b$('", 0));
-    try std.testing.expectEqual(@as(u8, 1), subOpen("$'a'$(", 0));
+    try std.testing.expectEqual(@as(u8, 0), scanOpen("$'a\\'b$('", 0).subs);
+    try std.testing.expectEqual(@as(u8, 1), scanOpen("$'a'$(", 0).subs);
     {
         const out = try renderLines(&sh, &.{"echo $'a\\'b$(' )"});
         defer std.testing.allocator.free(out);

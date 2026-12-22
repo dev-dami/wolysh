@@ -55,6 +55,12 @@ class AutoloadTests(unittest.TestCase):
         r = self.wsh("echo x | stage; pwd; echo leak=${PARENT_LEAK:-none}")
         self.assertEqual(r.stdout, f"x\n{self.home}\nleak=none\n", r.stderr)
 
+    def test_exit_in_a_call_stops_the_rest_of_the_expression(self):
+        (self.funcs / "lazy.wsh").write_text("exit 7\n")
+        r = self.wsh('let x = echo(lazy(), "$(echo after > marker)"); echo no')
+        self.assertEqual((r.returncode, r.stdout), (7, ""), r.stderr)
+        self.assertFalse((self.home / "marker").exists())
+
     def test_pipeline_stage_file_that_exits_never_runs_path_program(self):
         # `tr` exists on PATH; a file that runs `exit 7` ends the stage there.
         (self.funcs / "tr.wsh").write_text("exit 7\n")

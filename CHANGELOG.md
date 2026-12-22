@@ -223,10 +223,15 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 - `abbr` lists `abbr -a -- NAME 'EXPANSION'` with a quoted name, so a listing
   with a name such as `-g` or `a*b` replays. The editor no longer expands an
   abbreviation at the start of a here-document body line, or after a `)` that
-  closes `$(...)`.
+  closes `$(...)`. Text after `$(...)`, an extended glob group or an array
+  literal keeps the role of the word it belongs to (`X=$(pwd)@(x) gco` expands,
+  `diff <(ls) gco` does not), and a `$(...)` inside one still takes commands.
 - The highlighter no longer paints a valid closing `}`, `)`, `done` or `esac`
   on a continuation line as an error: the open-delimiter depth now carries
-  from the earlier lines of a multi-line buffer.
+  from the earlier lines of a multi-line buffer. Lines inside a string that
+  spans lines are coloured as text, so their brackets no longer count.
+- An `exit` in an autoloaded file called from an expression stops the rest of
+  that expression, so later arguments no longer run.
 - `benchmarks/ux_bench.py` no longer reports its own latency as the shell's:
   a startup sample starts before the fork and ends at the last byte of the
   first prompt, a keystroke sample counts the whole render rather than the

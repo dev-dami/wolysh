@@ -5,9 +5,10 @@
 //! line, or the first after `|`, `&&`, `||`, `;`, `&`, `(`, a newline, or a
 //! leading keyword such as `then` and `do`. A word with any quote or
 //! backslash in it never expands, as in fish. An extended glob group such as
-//! `@(a|b)` stays inside its word, so its parentheses are not separators. The
-//! scan is a light lexer, not the real parser, because the line is usually
-//! unfinished when you type it.
+//! `@(a|b)` and an array literal such as `x=(a b)` hold plain words, not
+//! commands, but a `$(...)` inside one does start a command. The scan is a
+//! light lexer, not the real parser, because the line is usually unfinished
+//! when you type it.
 
 const std = @import("std");
 const shellmod = @import("../shell.zig");
@@ -37,33 +38,6 @@ fn isExtglobOpener(c: u8) bool {
     return c == '?' or c == '*' or c == '+' or c == '@' or c == '!';
 }
 
-/// Index just past the `)` closing the extended glob group that opens at
-/// `open`, or `text.len` when the group is unfinished. The group nests, and
-/// quotes and escapes inside it stay literal, as in the lexer.
-fn extglobEnd(text: []const u8, open: usize) usize {
-    var depth: usize = 0;
-    var i = open;
-    while (i < text.len) : (i += 1) {
-        switch (text[i]) {
-            '\\' => i += 1,
-            '\'' => i = std.mem.indexOfScalarPos(u8, text, i + 1, '\'') orelse return text.len,
-            '"' => {
-                i += 1;
-                while (i < text.len and text[i] != '"') : (i += 1) {
-                    if (text[i] == '\\') i += 1;
-                }
-            },
-            '(' => depth += 1,
-            ')' => {
-                depth -= 1;
-                if (depth == 0) return i + 1;
-            },
-            else => {},
-        }
-    }
-    return text.len;
-}
-
 fn allDigits(word: []const u8) bool {
     if (word.len == 0) return false;
     for (word) |c| if (!std.ascii.isDigit(c)) return false;
@@ -83,6 +57,7 @@ fn isAssignment(word: []const u8) bool {
     if (word.len == 0 or !(std.ascii.isAlphabetic(word[0]) or word[0] == '_')) return false;
     for (word, 0..) |c, i| {
         if (c == '=') return i > 0;
+        if (c == '+' and i > 0 and i + 1 < word.len and word[i + 1] == '=') return true;
         if (!(std.ascii.isAlphanumeric(c) or c == '_')) return false;
     }
     return false;
@@ -105,7 +80,23 @@ const HereDoc = struct {
     dash: bool = false,
 };
 
-const Group = struct { subst: bool, command: bool };
+/// An open `(` and what its `)` returns to.
+const Group = struct {
+    kind: Kind,
+    /// Command position of the word around the group, restored by its `)`.
+    command: bool,
+
+    const Kind = enum {
+        /// `( ... )`: holds commands and is not part of a word.
+        subshell,
+        /// `$( ... )`, `<( ... )`, `>( ... )`: holds commands inside a word.
+        subst,
+        /// `@(a|b)` and friends: part of a word, every operator is literal.
+        glob,
+        /// `x=(a b)`: plain words inside an assignment.
+        array,
+    };
+};
 
 /// True when `line` equals the here-document delimiter `raw` after quote
 /// removal, done as the parser does: a quote pair is dropped and keeps its
@@ -183,17 +174,26 @@ pub fn find(sh: *const Shell, buf: []const u8, cursor: usize) ?Match {
     var docs: [max_docs]HereDoc = undefined;
     var ndocs: usize = 0;
     var heredoc_op: ?bool = null; // set while the next word is a delimiter; true for `<<-`
-    // Open `(` groups, so a `)` closing `$(` can restore the command position
-    // of the surrounding word. Plain `( ... )` subshells restore nothing.
+    // Open `(` groups, so a `)` that ends a group inside a word can restore
+    // the command position of that word. Plain `( ... )` subshells restore
+    // nothing.
     var stack: [max_depth]Group = undefined;
     var depth: usize = 0;
-    var subst_next = false;
-    // Where the last `$(...)` ended: a `#` right there continues that word
-    // (`$(pwd)#x`), so it is not a comment, as in Bash.
-    var subst_end: usize = std.math.maxInt(usize);
+    // What the `(` at `i` opens, when the text before it already decided.
+    var next_group: Group.Kind = .subshell;
+    // Where the last group inside a word ended. Text right there continues
+    // that word (`X=$(pwd)@(x)`, `$(pwd)#x`): it is neither a new word nor a
+    // comment, as in Bash.
+    var word_end: usize = std.math.maxInt(usize);
     while (i < text.len) {
         const c = text[i];
+        const inside: Group.Kind = if (depth > 0 and depth <= max_depth) stack[depth - 1].kind else .subshell;
+        const literal = inside == .glob or inside == .array;
         if (isBlank(c)) {
+            i += 1;
+            continue;
+        }
+        if (inside == .glob and isOperator(c) and c != '(' and c != ')') {
             i += 1;
             continue;
         }
@@ -214,10 +214,18 @@ pub fn find(sh: *const Shell, buf: []const u8, cursor: usize) ?Match {
                     i += 1;
                 }
             }
+            const op = text[op_start..i];
+            if (c != '&' and op.len == 1 and i < text.len and text[i] == '(') {
+                // `<(` and `>(` are a word of their own, so what follows is an
+                // argument, unless they are the target of a redirection
+                // (`> >(tee log) cmd`).
+                next_group = .subst;
+                command = command and redir_target;
+            }
             redir_target = true;
             continue;
         }
-        if (c == '#' and i != subst_end) {
+        if (c == '#' and i != word_end and inside != .glob) {
             // A `#` at the start of a word begins a comment that runs to the
             // newline, which still ends the command. A `#` inside a word
             // (`a#b`) or in quotes never gets here.
@@ -227,17 +235,19 @@ pub fn find(sh: *const Shell, buf: []const u8, cursor: usize) ?Match {
         if (isOperator(c)) {
             i += 1;
             if (c == '(') {
-                if (depth < max_depth) stack[depth] = .{ .subst = subst_next, .command = command };
+                const kind = if (next_group == .subshell and literal) inside else next_group;
+                if (depth < max_depth) stack[depth] = .{ .kind = kind, .command = command };
                 depth += 1;
+                command = kind == .subshell or kind == .subst;
+            } else if (c == ')' and depth > 0) {
+                depth -= 1;
                 command = true;
-            } else if (c == ')') {
-                if (depth > 0) {
-                    depth -= 1;
-                    if (depth < max_depth and stack[depth].subst) subst_end = i;
-                    command = if (depth < max_depth and stack[depth].subst) stack[depth].command else true;
-                } else command = true;
-            } else command = true;
-            subst_next = false;
+                if (depth < max_depth and stack[depth].kind != .subshell) {
+                    command = stack[depth].command;
+                    word_end = i;
+                }
+            } else command = !literal;
+            next_group = .subshell;
             redir_target = false;
             heredoc_op = null;
             if (c == '\n' and ndocs > 0) {
@@ -249,13 +259,6 @@ pub fn find(sh: *const Shell, buf: []const u8, cursor: usize) ?Match {
         const start = i;
         var quoted = false;
         while (i < text.len) {
-            // An extended glob group belongs to its word, so its `(` and `)`
-            // are not operators: `@(a|b)`, `!(x)` and `*.@(c|h)` are one word
-            // each. A `(` with no such prefix still starts a subshell.
-            if (text[i] == '(' and i > start and isExtglobOpener(text[i - 1])) {
-                i = extglobEnd(text, i);
-                continue;
-            }
             if (isBlank(text[i]) or isOperator(text[i])) break;
             switch (text[i]) {
                 '\\' => {
@@ -280,8 +283,18 @@ pub fn find(sh: *const Shell, buf: []const u8, cursor: usize) ?Match {
         }
         if (i > text.len) i = text.len;
         const word = text[start..i];
-        subst_next = i < text.len and text[i] == '(' and word[word.len - 1] == '$' and
-            !(word.len >= 2 and word[word.len - 2] == '\\');
+        const continues = start == word_end;
+        next_group = .subshell;
+        if (i < text.len and text[i] == '(') {
+            const last = word[word.len - 1];
+            if (last == '$' and !(word.len >= 2 and word[word.len - 2] == '\\')) {
+                next_group = .subst;
+            } else if (isExtglobOpener(last)) {
+                next_group = .glob;
+            } else if (last == '=' and !continues and isAssignment(word)) {
+                next_group = .array;
+            }
+        }
         if (redir_target) {
             if (i == text.len) return null;
             redir_target = false;
@@ -298,15 +311,16 @@ pub fn find(sh: *const Shell, buf: []const u8, cursor: usize) ?Match {
         // A file descriptor number in front of a redirection (`2> err`).
         if (!quoted and i < text.len and (text[i] == '<' or text[i] == '>') and allDigits(word)) continue;
         if (i == text.len) {
-            if (!command or quoted) return null;
+            if (!command or quoted or continues) return null;
             const expansion = sh.getAbbr(word) orelse return null;
             return .{ .start = start, .end = i, .expansion = expansion };
         }
-        if (!quoted) {
-            command = command and keepsCommandPosition(word);
-        } else {
-            command = false;
-        }
+        // The first part of the word already settled its role.
+        if (continues) continue;
+        // `X="a b"` is an assignment, but a quoted keyword is a plain word, and
+        // so is the `!` of `!(x)`.
+        const keeps = if (quoted or next_group == .glob) isAssignment(word) else keepsCommandPosition(word);
+        command = command and keeps;
     }
     return null;
 }
@@ -445,6 +459,60 @@ test "an extended glob group stays part of its word" {
     // A real separator still restores command position.
     try std.testing.expect(findEnd(&sh, "echo @(a|b); gco") != null);
     try std.testing.expect(findEnd(&sh, "echo $(pwd)#x; gco") != null);
+}
+
+test "a group inside a word keeps the role of that word" {
+    var sh = try testShell();
+    defer sh.deinit();
+    // The suffix after `$(...)` belongs to the assignment or the target.
+    for ([_][]const u8{
+        "X=$(pwd)@(x) gco",
+        ">$(pwd)@(x) gco",
+        "X=$(pwd)x gco",
+        "X=$(a)$(b)'c' gco",
+        "X=@(a|b) gco",
+        "X=\"a b\" gco",
+        "X+=$(pwd) gco",
+        "x=(a b) gco",
+        "> >(tee log) gco",
+    }) |line| try std.testing.expect(findEnd(&sh, line) != null);
+    for ([_][]const u8{
+        "echo $(pwd)@(x) gco",
+        "echo X=$(pwd)@(x) gco",
+        "!(x) gco",
+        "X=$(pwd)gco",
+        ">$(pwd)gco",
+        "diff <(ls) gco",
+        "<(ls) gco",
+        "\"then\" gco",
+    }) |line| try std.testing.expect(findEnd(&sh, line) == null);
+}
+
+test "a substitution inside a glob group or array holds commands" {
+    var sh = try testShell();
+    defer sh.deinit();
+    for ([_][]const u8{
+        "echo @($(gco",
+        "echo @(a|$(ls | gco",
+        "echo @(a|@(b|$(gco",
+        "x=($(gco",
+        "x=(<(gco",
+        "diff <(gco",
+        "echo @(a|$(pwd)); gco",
+    }) |line| try std.testing.expect(findEnd(&sh, line) != null);
+    // Everything else inside one is a plain word.
+    for ([_][]const u8{
+        "echo @(gco",
+        "echo @(x|gco",
+        "echo @($(pwd)|gco",
+        "echo @(#|gco",
+        "echo @(<<a|gco",
+        "echo @(a|$(pwd)) gco",
+        "x=(gco",
+        "x=(a\ngco",
+        "x+=(gco",
+        "x=($(pwd) gco",
+    }) |line| try std.testing.expect(findEnd(&sh, line) == null);
 }
 
 test "a # right after a substitution continues the word, not a comment" {
