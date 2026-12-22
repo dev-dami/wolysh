@@ -586,7 +586,7 @@ class InteractiveExitTests(unittest.TestCase):
         self.assertTrue(session.read_until(PROMPT), session.buf[-200:])
         # The typed line never contains `job-42`, so reading it proves the
         # child is running in the foreground and Ctrl-Z will reach it.
-        session.send("/bin/sh -c 'echo job-$((40 + 2)); exec sleep 30'\r")
+        session.send("/bin/sh -c 'echo job-$((40 + 2)); read wait'\r")
         self.assertTrue(session.read_until(b"job-42"), session.buf[-300:])
         session.send(b"\x1a")
         self.assertTrue(session.read_until(b"Stopped"), session.buf[-300:])

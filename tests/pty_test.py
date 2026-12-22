@@ -547,7 +547,7 @@ def main():
     # 10. Ctrl-Z suspends the foreground job, then bg/fg move it around
     s.clear()
     s.send("/bin/sh -c 'echo armed-$((40 + 2)); exec sleep 30'\r")
-    started = s.wait_for_foreground_job(b"armed-42")
+    started = s.wait_for_foreground_job(b"armed-42") and s.wait_for_program("sleep 30")
     s.send(b"\x1a")  # Ctrl-Z
     check("ctrl-z stops the foreground job", started and s.read_until(b"Stopped"))
 
@@ -589,6 +589,8 @@ def main():
 
     # 10b. fg on a stopped multi-process job must resume it, not report the
     # stop reports queued by the first Ctrl-Z. Repeated: the race is flaky.
+    # These jobs print their marker and then `read`, never `exec`: macOS loses a
+    # Ctrl-Z that arrives while a program replaces itself, under any shell.
     def stop_then_fg_rounds(label, command, marker, count, rounds=10):
         bad = []
         for n in range(rounds):
@@ -625,7 +627,7 @@ def main():
         b"pf-42", 3)
     stop_then_fg_rounds(
         "fg resumes a stopped pipeline (10 rounds)",
-        "/bin/sh -c 'echo pl-$((40 + 2)) >&2; exec sleep 30' | /bin/sh -c 'exec sleep 30'",
+        "/bin/sh -c 'echo pl-$((40 + 2)) >&2; read wait' | /bin/sh -c 'exec sleep 30'",
         b"pl-42", 1)
 
     # 10c. Ctrl-Z sent the instant the job's first output appears, without
@@ -659,10 +661,10 @@ def main():
     race_rounds = int(os.environ.get("WSH_PTY_RACE_ROUNDS", "10"))
     early_ctrl_z_rounds(
         f"an immediate Ctrl-Z stops a foreground command ({race_rounds} rounds)",
-        "/bin/sh -c 'echo ez-$((40 + 2)); exec sleep 30'", b"ez-42", 1, race_rounds)
+        "/bin/sh -c 'echo ez-$((40 + 2)); read wait'", b"ez-42", 1, race_rounds)
     early_ctrl_z_rounds(
         f"an immediate Ctrl-Z stops a foreground pipeline ({race_rounds} rounds)",
-        "/bin/sh -c 'echo ep-$((40 + 2)) >&2; exec sleep 30' | /bin/sh -c 'exec sleep 30'",
+        "/bin/sh -c 'echo ep-$((40 + 2)) >&2; read wait' | /bin/sh -c 'exec sleep 30'",
         b"ep-42", 1, race_rounds)
     early_ctrl_z_rounds(
         f"an immediate Ctrl-Z stops a foreground parallel ({race_rounds} rounds)",
