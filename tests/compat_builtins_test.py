@@ -165,7 +165,8 @@ class PrintfTests(unittest.TestCase):
         for tz in ("UTC", "Europe/London", "America/New_York", "AEST-10AEDT,M10.1.0,M4.1.0/3"):
             with self.subTest(tz=tz):
                 env = dict(os.environ, TZ=tz, LC_ALL="C")
-                ours = run_shell(command, env=env).stdout
+                result = run_shell(command, env=env)
+                self.assertEqual(result.returncode, 0, result.stderr)
                 # macOS's own localtime gets 1970 wrong where summer time
                 # ran, so there these two are what Bash prints on Linux.
                 expected = {
@@ -180,7 +181,7 @@ class PrintfTests(unittest.TestCase):
                     b"2100-01-01 11:00:00 Fri Jan  1 001 +1100 AEDT|4102444800 00 00 53 2099\n"
                     b"[          1970-01-01][70    ][1970]\n",
                 }.get(tz) if MACOS else None
-                self.assertEqual(ours, expected or run_bash(command, env=env).stdout)
+                self.assertEqual(result.stdout, expected or run_bash(command, env=env).stdout)
         now = run_shell("printf '%(%s)T'")
         self.assertLess(abs(int(now.stdout) - int(time.time())), 5)
 
