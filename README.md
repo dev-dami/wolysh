@@ -15,7 +15,7 @@
   <a href="https://github.com/dev-dami/wolysh/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/dev-dami/wolysh/ci.yml?branch=master&amp;style=flat-square&amp;label=tests" alt="Test status"></a>
   <a href="#install"><img src="https://img.shields.io/badge/macOS-Apple%20silicon%20%7C%20Intel-4a6fa5?style=flat-square&amp;logo=apple&amp;logoColor=white" alt="macOS, Apple silicon and Intel"></a>
   <a href="#install"><img src="https://img.shields.io/badge/Linux-x86__64-4a6fa5?style=flat-square&amp;logo=linux&amp;logoColor=white" alt="Linux x86_64"></a>
-  <a href="build.zig.zon"><img src="https://img.shields.io/badge/built%20with-Zig-f7a41d?style=flat-square&amp;logo=zig&amp;logoColor=white" alt="Built with Zig"></a>
+  <a href="https://ziglang.org"><img src="https://img.shields.io/badge/built%20with-Zig-f7a41d?style=flat-square&amp;logo=zig&amp;logoColor=white" alt="Built with Zig"></a>
   <a href="LICENSE"><img src="https://img.shields.io/github/license/dev-dami/wolysh?style=flat-square&amp;color=4a6fa5" alt="MIT license"></a>
 </p>
 
@@ -32,7 +32,8 @@
 ## Install
 
 macOS 13 or later (Apple silicon or Intel), or Linux x86_64. One binary, no
-dependencies. Paste this in a terminal; it picks the build for your machine:
+dependencies. Paste this in a terminal (from fish, start `bash` first); it picks
+the build for your machine:
 
 ```sh
 v=v0.9.0

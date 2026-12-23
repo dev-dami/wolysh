@@ -23,6 +23,8 @@ import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+# In a checkout, and in a release archive.
+BUILT, PACKED = ROOT / "zig-out/bin/wsh", ROOT / "wsh"
 SHELLS = ("wsh", "fish", "bash", "zsh")
 QUIET = {
     "wsh": ["--no-config"],
@@ -149,7 +151,7 @@ def show(output):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--wsh", type=Path, default=ROOT / "zig-out/bin/wsh")
+    parser.add_argument("--wsh", type=Path, default=BUILT if BUILT.is_file() or not PACKED.is_file() else PACKED)
     parser.add_argument("--runs", type=int, default=21)
     parser.add_argument("--json", action="store_true")
     parser.add_argument("--show", type=Path, metavar="RESULTS", help="print a recorded result and exit")
@@ -160,6 +162,8 @@ def main():
         show(json.loads(args.show.read_text()))
         return
 
+    if not args.wsh.is_file():
+        parser.error(f"no wsh at {args.wsh}: run `zig build -Doptimize=ReleaseFast`, or pass --wsh PATH")
     binaries = {"wsh": str(args.wsh.resolve())}
     for shell in SHELLS[1:]:
         found = shutil.which(shell)

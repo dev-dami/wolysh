@@ -5,9 +5,19 @@
 `compare.py` times eight jobs that all four shells can do, each written in the
 shell's own syntax, and `chart.py` draws the README's charts from the results.
 
+It needs `fish`, `bash` and `zsh` on your `PATH`, and wolysh: the `wsh` in a
+release archive, or in a checkout the one `zig build -Doptimize=ReleaseFast`
+makes. `--wsh PATH` times another.
+
 ```sh
 python3 benchmarks/compare.py
-python3 benchmarks/compare.py --runs 41 --json > benchmarks/results-shells-linux-x86_64.json
+python3 benchmarks/compare.py --runs 41 --json > results.json
+```
+
+The charts are drawn from `results-shells-linux-x86_64.json` and
+`results-shells-macos-arm64.json`, each measured on that system:
+
+```sh
 python3 benchmarks/chart.py --sans Figtree.ttf --serif SourceSerif4.ttf
 ```
 
