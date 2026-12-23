@@ -1,7 +1,9 @@
 //! Process engine: fork/exec, pipelines, process groups and waiting.
 
 const std = @import("std");
-const linux = std.os.linux;
+const os = @import("os.zig");
+const state = @import("agent/state.zig");
+const linux = os.linux;
 const sys = @import("sys.zig");
 const fs = @import("fs.zig");
 
@@ -65,7 +67,7 @@ pub const Redirection = struct {
     close_source: bool = false,
     /// A `/dev/stdout`-style path names the descriptor the stage itself has
     /// once its pipes and earlier redirections are in place, which the parent
-    /// cannot see. When set, the child opens `/proc/self/fd/<reopen>` with
+    /// cannot see. When set, the child opens `<os.fd_dir>/<reopen>` with
     /// `reopen_flags` and puts the result on `target`, as Bash opens the path
     /// in the child; `source` only held the parent's place, and a failed open
     /// fails the command with the error Bash prints for `reopen_path`.
@@ -83,7 +85,7 @@ fn applyRedirection(redirect: Redirection) bool {
     }
     if (redirect.reopen >= 0) {
         var buf: [40]u8 = undefined;
-        const path = std.fmt.bufPrintZ(&buf, "/proc/self/fd/{d}", .{redirect.reopen}) catch unreachable;
+        const path = std.fmt.bufPrintZ(&buf, os.fd_dir ++ "/{d}", .{redirect.reopen}) catch unreachable;
         const rc = linux.openat(linux.AT.FDCWD, path.ptr, @bitCast(redirect.reopen_flags), 0o644);
         const err = linux.errno(rc);
         if (err != .SUCCESS) {
@@ -149,7 +151,7 @@ var entry_ignored: u64 = 0;
 /// before the shell changes any disposition.
 pub fn recordEntryDispositions() void {
     var sig: u32 = 1;
-    while (sig <= 64) : (sig += 1) {
+    while (sig <= os.max_signal) : (sig += 1) {
         // The std wrapper asserts on these (they cannot have handlers).
         if (sig == @intFromEnum(linux.SIG.KILL) or sig == @intFromEnum(linux.SIG.STOP)) continue;
         var current: linux.Sigaction = undefined;
@@ -168,7 +170,7 @@ pub fn recordEntryDispositions() void {
 }
 
 pub fn ignoredOnEntry(sig: u32) bool {
-    if (sig < 1 or sig > 64) return false;
+    if (sig < 1 or sig > os.max_signal) return false;
     return entry_ignored & (@as(u64, 1) << @intCast(sig - 1)) != 0;
 }
 
@@ -232,7 +234,7 @@ pub fn signalFromName(text: []const u8) ?linux.SIG {
     name = buf[0..name.len];
 
     if (std.fmt.parseInt(u32, name, 10)) |n| {
-        if (n == 0 or n > 64) return null;
+        if (n == 0 or n > os.max_signal) return null;
         return @enumFromInt(n);
     } else |_| {}
 
@@ -251,12 +253,19 @@ pub fn signalFromName(text: []const u8) ?linux.SIG {
     for (known) |entry| {
         if (std.mem.eql(u8, name, entry[0])) return entry[1];
     }
+    // `EMT` and `INFO`.
+    if (os.is_darwin) {
+        for (os.signal_names[1..], 1..) |known_name, n| {
+            if (std.mem.eql(u8, name, known_name)) return @enumFromInt(n);
+        }
+    }
     return null;
 }
 
 /// Canonical short name of a signal number, without the `SIG` prefix.
 pub fn signalName(sig: u32) []const u8 {
-    if (sig == 0 or sig > 64) return "0";
+    if (sig == 0 or sig > os.max_signal) return "0";
+    if (os.is_darwin) return os.signal_names[sig];
     const named: linux.SIG = @enumFromInt(sig);
     return switch (named) {
         .HUP => "HUP",
@@ -459,7 +468,26 @@ pub fn decode(wstatus: u32) Status {
 var reaped_children: u32 = 0;
 
 pub fn countReaped(status: Status) void {
-    if (status.kind == .exited or status.kind == .signaled) reaped_children +|= 1;
+    if (status.kind != .exited and status.kind != .signaled) return;
+    reaped_children +|= 1;
+    if (os.is_darwin) last_reap_ms = state.monotonicMs();
+}
+
+/// macOS lets a parent reap a child before it sends the SIGCHLD for it. That
+/// signal then finds nothing to reap, like one from `kill`, though its child
+/// has been counted.
+var last_reap_ms: i64 = std.math.minInt(i64) / 2;
+var sent_child_signal = false;
+const late_signal_ms = 50;
+
+/// Whether a SIGCHLD that left nothing to reap belongs to a child counted just
+/// before. Never on Linux, nor for one this shell's own `kill` sent. Time has
+/// to decide: macOS names the child in `si_pid`, but leaves it blank, as for
+/// `kill`, for some of the children that exit together.
+pub fn lateChildSignal() bool {
+    if (!os.is_darwin) return false;
+    defer sent_child_signal = false;
+    return !sent_child_signal and state.monotonicMs() - last_reap_ms < late_signal_ms;
 }
 
 /// Returns and clears the number of children reaped since the last call.
@@ -905,12 +933,7 @@ fn supervise(stage: Stage, alive: i32, limit_ms: u64) noreturn {
     // supervisor and leave the program running.
     if (limit_ms > 0) {
         setHandler(.ALRM, onSupervisorAlarm);
-        const Timeval = extern struct { sec: isize, usec: isize };
-        const value = [2]Timeval{
-            .{ .sec = 0, .usec = 0 },
-            .{ .sec = @intCast(limit_ms / 1000), .usec = @intCast((limit_ms % 1000) * 1000) },
-        };
-        _ = linux.syscall3(.setitimer, @intFromEnum(linux.ITIMER.REAL), @intFromPtr(&value), 0);
+        _ = os.setRealTimer(&.{ .value_sec = @intCast(limit_ms / 1000), .value_usec = @intCast((limit_ms % 1000) * 1000) }, null);
     }
     const empty = std.mem.zeroes(linux.sigset_t);
     _ = linux.sigprocmask(linux.SIG.SETMASK, &empty, null);
@@ -1051,7 +1074,16 @@ pub fn signalProcess(pid: i32, sig: linux.SIG) void {
 /// `kill(2)` with any signal number, real-time ones included, returning the
 /// errno so the caller can say why it failed. A negative `pid` names a group.
 pub fn sendSignal(pid: i32, sig: u32) linux.E {
-    return linux.errno(linux.syscall2(.kill, @bitCast(@as(isize, pid)), sig));
+    const err = linux.errno(os.kill(pid, sig));
+    if (os.is_darwin and err == .SUCCESS and sig == @intFromEnum(linux.SIG.CHLD) and reachesShell(pid)) sent_child_signal = true;
+    return err;
+}
+
+/// Whether a signal sent to `target`, as `kill(2)` reads it, comes back here.
+/// Not so for -1: macOS leaves the sender out.
+fn reachesShell(target: i32) bool {
+    if (target == 0 or target == linux.getpid()) return true;
+    return target < -1 and sys.getpgid(0) == -target;
 }
 
 pub fn signalGroup(pgid: i32, sig: linux.SIG) void {
@@ -1062,7 +1094,7 @@ pub fn signalGroup(pgid: i32, sig: linux.SIG) void {
 /// signal. Sent as a raw syscall because `linux.kill` takes a `SIG` enum, which
 /// has no zero member.
 pub fn probeProcess(pid: i32) bool {
-    const rc = linux.syscall2(.kill, @bitCast(@as(isize, pid)), 0);
+    const rc = os.kill(pid, 0);
     return linux.errno(rc) == .SUCCESS;
 }
 
@@ -1125,7 +1157,7 @@ test "a child the kernel reaped itself counts as exited with 0" {
 
     const argv = try buildArgv(arena, &.{"false"});
     const envp = try buildArgv(arena, &.{"PATH=/usr/bin:/bin"});
-    const exec = Exec{ .path = "/bin/false", .argv = argv, .envp = envp };
+    const exec = Exec{ .path = "/usr/bin/false", .argv = argv, .envp = envp };
     const launched = try launch(arena, &.{.{ .exec = &exec, .stdio = .{} }}, .{});
     // Blocks until the child ends; the kernel reaps it, so waitpid then
     // reports ECHILD.
@@ -1189,7 +1221,7 @@ test "signal names round-trip" {
     try std.testing.expectEqual(linux.SIG.INT, signalFromName("INT").?);
     try std.testing.expectEqual(linux.SIG.TERM, signalFromName("SIGTERM").?);
     try std.testing.expectEqual(linux.SIG.TERM, signalFromName("term").?);
-    try std.testing.expectEqual(linux.SIG.USR1, signalFromName("10").?);
+    try std.testing.expectEqual(@as(linux.SIG, @enumFromInt(10)), signalFromName("10").?);
     try std.testing.expect(signalFromName("NOPE") == null);
     try std.testing.expect(signalFromName("0") == null);
     try std.testing.expectEqualStrings("INT", signalName(2));

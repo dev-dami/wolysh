@@ -5,7 +5,8 @@
 //! having to temporarily rearrange the shell's own descriptors.
 
 const std = @import("std");
-const linux = std.os.linux;
+const os = @import("os.zig");
+const linux = os.linux;
 const sys = @import("sys.zig");
 const autoload = @import("autoload.zig");
 const shellmod = @import("shell.zig");
@@ -888,14 +889,13 @@ fn invalidSignal(ctx: Ctx, spec: []const u8) u8 {
 /// operands, a number (or an exit status above 128) prints its name and a
 /// name prints its number.
 fn listSignals(ctx: Ctx, specs: []const []const u8) u8 {
-    var name_buf: [16]u8 = undefined;
     if (specs.len == 0) {
         var out = sys.StringBuilder.init(ctx.sh.gpa);
         defer out.deinit();
         var column: usize = 0;
         var n: u32 = 1;
         while (n <= Shell.max_signal) : (n += 1) {
-            const name = signalLabel(n, &name_buf) orelse continue;
+            const name = signalLabel(n) orelse continue;
             out.print("{d: >2}) SIG{s}", .{ n, name }) catch return 1;
             column += 1;
             out.append(if (column % 5 == 0) "\n" else "\t") catch return 1;
@@ -911,7 +911,7 @@ fn listSignals(ctx: Ctx, specs: []const []const u8) u8 {
                 ctx.out("EXIT\n");
                 continue;
             }
-            if (signalLabel(if (number > 128) number - 128 else number, &name_buf)) |name| {
+            if (signalLabel(if (number > 128) number - 128 else number)) |name| {
                 ctx.outFmt("{s}\n", .{name});
                 continue;
             }
@@ -937,33 +937,19 @@ fn signalNumber(spec: []const u8) ?u32 {
     if (spec.len > upper_buf.len) return null;
     const upper = std.ascii.upperString(&upper_buf, spec);
     const wanted = if (std.mem.startsWith(u8, upper, "SIG")) upper[3..] else upper;
-    var name_buf: [16]u8 = undefined;
     var n: u32 = 1;
     while (n <= Shell.max_signal) : (n += 1) {
-        const name = signalLabel(n, &name_buf) orelse continue;
+        const name = signalLabel(n) orelse continue;
         if (std.mem.eql(u8, name, wanted)) return n;
     }
     return null;
 }
 
-/// Linux's name for signal `n` without the `SIG` prefix, numbering the
-/// real-time signals the way bash and glibc do. Null for 32 and 33, which
-/// glibc keeps for itself, and for anything out of range.
-fn signalLabel(n: u32, buf: *[16]u8) ?[]const u8 {
-    const named = [_][]const u8{
-        "HUP",  "INT",    "QUIT", "ILL",   "TRAP", "ABRT", "BUS",  "FPE",
-        "KILL", "USR1",   "SEGV", "USR2",  "PIPE", "ALRM", "TERM", "STKFLT",
-        "CHLD", "CONT",   "STOP", "TSTP",  "TTIN", "TTOU", "URG",  "XCPU",
-        "XFSZ", "VTALRM", "PROF", "WINCH", "IO",   "PWR",  "SYS",
-    };
-    const rtmin = 34;
-    const rtmax = Shell.max_signal;
-    if (n >= 1 and n <= named.len) return named[n - 1];
-    if (n < rtmin or n > rtmax) return null;
-    if (n == rtmin) return "RTMIN";
-    if (n == rtmax) return "RTMAX";
-    if (n - rtmin <= 15) return std.fmt.bufPrint(buf, "RTMIN+{d}", .{n - rtmin}) catch null;
-    return std.fmt.bufPrint(buf, "RTMAX-{d}", .{rtmax - n}) catch null;
+/// The name of signal `n` without the `SIG` prefix. Null for a number that
+/// has none and for anything out of range.
+fn signalLabel(n: u32) ?[]const u8 {
+    if (n >= os.signal_names.len or os.signal_names[n].len == 0) return null;
+    return os.signal_names[n];
 }
 
 // --- lookup helpers --------------------------------------------------------
@@ -1521,7 +1507,7 @@ test "kill -l names and numbers signals" {
     var sh = try Shell.initBare(std.testing.allocator);
     defer sh.deinit();
 
-    {
+    if (os.max_signal == 64) {
         const cap = try Capture.open();
         const argv = [_][]const u8{ "kill", "-l", "9", "137", "SIGTERM", "rtmin+1", "0" };
         try testing.expectEqual(@as(u8, 0), builtinKill(Ctx{ .sh = &sh, .argv = &argv, .stdout = cap.write_fd }));
@@ -1536,8 +1522,10 @@ test "kill -l names and numbers signals" {
         const out = try cap.finish(testing.allocator);
         defer testing.allocator.free(out);
         try testing.expect(std.mem.startsWith(u8, out, " 1) SIGHUP\t 2) SIGINT\t 3) SIGQUIT\t 4) SIGILL\t 5) SIGTRAP\n"));
-        try testing.expect(std.mem.indexOf(u8, out, "31) SIGSYS\t34) SIGRTMIN\t") != null);
-        try testing.expect(std.mem.endsWith(u8, out, "63) SIGRTMAX-1\t64) SIGRTMAX\t\n"));
+        if (os.max_signal == 64) {
+            try testing.expect(std.mem.indexOf(u8, out, "31) SIGSYS\t34) SIGRTMIN\t") != null);
+            try testing.expect(std.mem.endsWith(u8, out, "63) SIGRTMAX-1\t64) SIGRTMAX\t\n"));
+        }
     }
     {
         const argv = [_][]const u8{ "kill", "-l", "200" };

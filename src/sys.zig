@@ -5,7 +5,8 @@
 //! manager, so it cannot outsource that to an I/O abstraction.
 
 const std = @import("std");
-const linux = std.os.linux;
+const os = @import("os.zig");
+const linux = os.linux;
 const posix = std.posix;
 
 pub const fd_t = i32;
@@ -106,7 +107,7 @@ pub fn fileSize(path: [:0]const u8) ?u64 {
 
 /// File-creation mask. Returns the previous mask, like `umask(2)`.
 pub fn umask(mask: u32) u32 {
-    return @truncate(linux.syscall1(.umask, mask));
+    return os.umask(mask);
 }
 
 pub const WinSize = struct { cols: u16, rows: u16 };

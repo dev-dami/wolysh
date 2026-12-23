@@ -7,7 +7,7 @@ history, completion, or the prompt.
 
 ## Install and invoke
 
-Requires Linux x86_64 and Zig 0.16.0 for a source build:
+Runs on Linux x86_64 and macOS. A source build needs Zig 0.16.0:
 
 ```sh
 zig build -Doptimize=ReleaseFast --prefix "$HOME/.local"

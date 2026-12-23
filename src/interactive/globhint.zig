@@ -9,7 +9,8 @@
 //! `*` is not a glob the user is about to run.
 
 const std = @import("std");
-const linux = std.os.linux;
+const os = @import("../os.zig");
+const linux = os.linux;
 const glob = @import("../glob.zig");
 const fs = @import("../fs.zig");
 
@@ -154,15 +155,6 @@ fn escapeInto(arena: std.mem.Allocator, out: *std.ArrayList(u8), c: u8) ?void {
     out.append(arena, c) catch return null;
 }
 
-/// The file systems whose listings may block: NFS, SMB, CIFS, 9P, AFS,
-/// Ceph, FUSE (sshfs and friends) and Lustre.
-fn isNetworkType(f_type: u64) bool {
-    return switch (f_type) {
-        0x6969, 0x517B, 0xFF534D42, 0xFE534D42, 0x01021997, 0x5346414F, 0x00C36400, 0x65735546, 0x0BD00BD0 => true,
-        else => false,
-    };
-}
-
 /// True when the directory the pattern starts walking from is on a network
 /// file system.
 pub fn onNetwork(arena: std.mem.Allocator, pattern: []const u8) bool {
@@ -177,10 +169,7 @@ pub fn onNetwork(arena: std.mem.Allocator, pattern: []const u8) bool {
     }
     const base: []const u8 = if (pattern.len > 0 and pattern[0] == '/') pattern[0..@max(end, 1)] else if (end > 0) pattern[0..end] else ".";
     const z = arena.dupeZ(u8, base) catch return true;
-    var buf: [15]u64 = undefined;
-    const rc = linux.syscall2(.statfs, @intFromPtr(z.ptr), @intFromPtr(&buf));
-    if (linux.errno(rc) != .SUCCESS) return false;
-    return isNetworkType(buf[0]);
+    return os.onNetworkFs(z.ptr);
 }
 
 /// Most directory entries one preview reads, and most directories it opens.
@@ -190,10 +179,7 @@ pub const max_entries = 5000;
 pub const max_dirs = 64;
 
 fn skipNetworkDir(dir: [:0]const u8) bool {
-    var buf: [15]u64 = undefined;
-    const rc = linux.syscall2(.statfs, @intFromPtr(dir.ptr), @intFromPtr(&buf));
-    if (linux.errno(rc) != .SUCCESS) return false;
-    return isNetworkType(buf[0]);
+    return os.onNetworkFs(dir.ptr);
 }
 
 /// The shell options the real expansion reads (`src/expand.zig`), so the

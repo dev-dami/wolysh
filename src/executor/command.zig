@@ -1,5 +1,5 @@
 const std = @import("std");
-const linux = std.os.linux;
+const linux = @import("../os.zig").linux;
 const ast = @import("../ast.zig");
 const autoload = @import("../autoload.zig");
 const builtins = @import("../builtins.zig");

@@ -14,6 +14,8 @@ import sys
 import tempfile
 import unittest
 
+from osinfo import BASH_IS_REFERENCE
+
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 SHELL = pathlib.Path(os.environ.get("WSH", ROOT / "zig-out/bin/wsh")).resolve()
 BASH = shutil.which("bash")
@@ -190,7 +192,7 @@ timed_case(
     "coproc_variables_go_after_a_while_test",
     COPROC_EXITED + ' i=0; while echo "c[${FOO_PID:+set}]"; ((i++ < 1)); do echo "[${FOO_PID:+set}]"; done',
 )
-timed_case("coproc_variables_go_after_a_foreground_child", COPROC_EXITED + ' /bin/true; echo "[${FOO_PID-gone}]"')
+timed_case("coproc_variables_go_after_a_foreground_child", COPROC_EXITED + ' /usr/bin/true; echo "[${FOO_PID-gone}]"')
 # Bash reaps before each top-level command of a parsed text, whatever runs it
 # (a piped script, `.`, `eval`), but never between the lines of a function
 # body, brace group or `if` body.
@@ -254,14 +256,13 @@ case(
 # --- finished jobs and the CHLD trap ----------------------------------------------
 # A script file lists a finished job once and then forgets it (Bash). The
 # `-c` form (CommandStringTests below) never lists one.
-case("jobs_finished_listed_once", "/bin/true & sleep 0.3; jobs >o1; jobs >o2; wc -l <o1; wc -l <o2")
+case("jobs_finished_listed_once", "/usr/bin/true & sleep 0.3; jobs >o1; jobs >o2; wc -l <o1; wc -l <o2")
 case("jobs_wait_pid_after_listing", "(exit 3) & p=$!; sleep 0.3; jobs >/dev/null; wait $p; echo wp=$?; wait $p; echo wp2=$?")
-# Bash runs a CHLD trap once per reaped child, not once per burst of SIGCHLD.
-case("trap_chld_two_background_children", "trap 'echo chld' CHLD; (exit 1) & (exit 2) & wait", stderr=False)
-# trap_chld_two_children_set_m and trap_chld_counts_a_disowned_exit are in
-# ChldCoalescingTests: Bash coalesces SIGCHLDs that arrive together.
+# A CHLD trap runs once per reaped child, not once per burst of SIGCHLD. The
+# cases where two children exit together are in ChldCoalescingTests, because
+# Bash then sometimes counts one.
 case("trap_chld_background_then_foreground", "trap 'echo chld' CHLD; (exit 1) & sleep 0.3; echo x")
-case("trap_chld_foreground_once", "trap 'echo chld' CHLD; /bin/true; echo x")
+case("trap_chld_foreground_once", "trap 'echo chld' CHLD; /usr/bin/true; echo x")
 case("trap_chld_wait_one_pid", "trap 'echo chld' CHLD; sleep 0.2 & wait $!; echo end")
 # A trap action does not drop a job already waited for: the second wait still reports 7.
 case("trap_chld_keeps_a_waited_job", "trap true CHLD; (exit 3) & (sleep 0.2; exit 7) & wait %1; wait %2; wait %2; echo $?")
@@ -273,7 +274,7 @@ case("wait_bare_keeps_last_bg_status", "(exit 3) & p=$!; sleep 0.1; wait; wait $
 case("wait_bare_forgets_older_status", "(exit 3) & q=$!; (exit 4) & sleep 0.1; wait; wait $q 2>/dev/null; echo $?; wait %2; echo $?")
 case("wait_job_twice_same_line", "(exit 3) & sleep 0.1; wait %1; echo $?; wait %1; echo $?")
 case("wait_job_twice_two_lines", "(exit 3) & sleep 0.1; wait %1; echo $?\nwait %1; echo $?")
-case("wait_job_then_foreground", "(exit 3) & sleep 0.1; wait %1; echo $?; /bin/true; wait %1; echo $?; kill %1; echo $?")
+case("wait_job_then_foreground", "(exit 3) & sleep 0.1; wait %1; echo $?; /usr/bin/true; wait %1; echo $?; kill %1; echo $?")
 case("wait_job_in_loop", "(exit 3) & sleep 0.1; for i in 1 2; do wait %1; echo $?; done")
 case("wait_job_then_jobs", "(exit 3) & sleep 0.1; wait %1; echo $?; jobs; wait %1; echo $?")
 case("wait_job_then_substitution", "(exit 3) & sleep 0.1; wait %1; echo $?; x=$(echo); wait %1; echo $?")
@@ -287,8 +288,8 @@ case("wait_pid_after_pipeline", "sleep 0.2 & p=$!; echo x | cat; [ $p = $! ] && 
 # still last until Bash would drop them. A hundred rounds show the pile-up and
 # keep the case short on a busy machine.
 ZOMBIES = (
-    "for i in $(seq 100); do /bin/true & echo x | cat >/dev/null; done; "
-    "n=$(ps --ppid $$ -o stat= | grep -c Z); [ \"$n\" -le 5 ] && echo few zombies"
+    "for i in $(seq 100); do /usr/bin/true & echo x | cat >/dev/null; done; "
+    "n=$(ps -A -o ppid= -o stat= | awk -v p=$$ '$1 == p { all++ } $1 == p && $2 ~ /Z/ { z++ } END { print all ? z + 0 : 99 }'); [ \"$n\" -le 5 ] && echo few zombies"
 )
 case("finished_jobs_are_reaped", ZOMBIES)
 case("finished_jobs_are_reaped_piped", ZOMBIES, piped=True)
@@ -297,12 +298,17 @@ case("reaped_job_keeps_status_lines", "(exit 3) & sleep 0.1\necho x | cat; x=$(e
 case("reaped_coproc_keeps_vars", "coproc FOO { exit 0; }; sleep 0.1; echo x | cat; x=$(echo y); echo ${FOO_PID:+set}\necho ${FOO_PID:-gone}")
 
 
+BASH_5_2_ONLY = ("coproc_variables_go_after_a_while_test", "expand_aliases_turns_them_on")
+
+
 class ScriptTests(unittest.TestCase):
     pass
 
 
 def make(name, script, stderr, piped, attempts):
     def test(self):
+        if name in BASH_5_2_ONLY and not BASH_IS_REFERENCE:
+            self.skipTest("Bash 5.2 behaviour")
         for _ in range(attempts):
             with tempfile.TemporaryDirectory() as workdir:
                 expected = run("bash", script, workdir, piped)
@@ -316,6 +322,7 @@ def make(name, script, stderr, piped, attempts):
     return test
 
 
+@unittest.skipUnless(BASH_IS_REFERENCE, "compares job reports with Bash 5.2")
 class CommandStringTests(unittest.TestCase):
     """`bash -c` drops a finished job as soon as it is reaped, so `jobs` never
     lists it, `jobs %1` fails, and `wait $pid` still has the status."""
@@ -328,21 +335,21 @@ class CommandStringTests(unittest.TestCase):
         self.assertEqual(out[1], out[0], script)
 
     def test_finished_jobs_are_not_listed(self):
-        self.check("/bin/true & sleep 0.3; jobs; echo A; jobs; echo B")
+        self.check("/usr/bin/true & sleep 0.3; jobs; echo A; jobs; echo B")
         # Bash itself prints 0 or 1 here (it reaps asynchronously), so only wsh's answer is pinned.
-        done = subprocess.run([str(SHELL), "--no-config", "-c", "for i in $(seq 100); do /bin/true & done; sleep 0.5; jobs | wc -l"], env=ENV, capture_output=True, stdin=subprocess.DEVNULL, timeout=SCRIPT_TIMEOUT, check=False)
+        done = subprocess.run([str(SHELL), "--no-config", "-c", "for i in $(seq 100); do /usr/bin/true & done; sleep 0.5; jobs | wc -l"], env=ENV, capture_output=True, stdin=subprocess.DEVNULL, timeout=SCRIPT_TIMEOUT, check=False)
         self.assertEqual(done.stdout, b"0\n")
-        self.check("/bin/true & sleep 0.3; jobs -l; jobs -p; echo A")
+        self.check("/usr/bin/true & sleep 0.3; jobs -l; jobs -p; echo A")
         self.check(
-            "for i in $(seq 100); do /bin/true & echo x | cat >/dev/null; done; "
-            "n=$(ps --ppid $$ -o stat= | grep -c Z); [ \"$n\" -le 5 ] && echo few zombies"
+            "for i in $(seq 100); do /usr/bin/true & echo x | cat >/dev/null; done; "
+            "n=$(ps -A -o ppid= -o stat= | awk -v p=$$ '$1 == p { all++ } $1 == p && $2 ~ /Z/ { z++ } END { print all ? z + 0 : 99 }'); [ \"$n\" -le 5 ] && echo few zombies"
         )
 
     def test_finished_job_spec_is_gone(self):
-        self.check("/bin/true & sleep 0.3; jobs %1; echo rc=$?")
+        self.check("/usr/bin/true & sleep 0.3; jobs %1; echo rc=$?")
 
     def test_running_job_still_listed_count(self):
-        self.check("/bin/true & sleep 5 & sleep 0.3; jobs -p | wc -l; kill %2")
+        self.check("/usr/bin/true & sleep 5 & sleep 0.3; jobs -p | wc -l; kill %2")
 
     def test_wait_pid_after_jobs(self):
         self.check("(exit 3) & p=$!; sleep 0.3; jobs; wait $p; echo wp=$?; wait $p; echo wp2=$?")
@@ -502,6 +509,7 @@ class NestedSubshellTests(unittest.TestCase):
         self.same("trap '( (exit 7) & wait %1; jobs; echo end )' USR1; kill -USR1 $$")
 
 
+@unittest.skipUnless(BASH_IS_REFERENCE, "compares job reports with Bash 5.2")
 class JobTableTests(unittest.TestCase):
     """The `jobs` listing, `jobs -l`, the `+` and `-` marks and fg/bg without
     job control must match bash, under -c and as a script file."""
@@ -510,22 +518,30 @@ class JobTableTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as workdir:
             path = pathlib.Path(workdir) / "case.sh"
             path.write_text(script + "\n")
+
+            def answer(shell, mode):
+                command = [shell, "--no-config"] if shell == str(SHELL) else [shell]
+                command += ["-c", script] if mode == "-c" else [str(path)]
+                done = subprocess.run(command, env=ENV, capture_output=True, stdin=subprocess.DEVNULL,
+                                      cwd=workdir, timeout=SCRIPT_TIMEOUT, check=False)
+                stdout = re.sub(rb"\b\d{3,}\b", b"PID", done.stdout)
+                stderr = re.sub(rb"(?m)^[^\n]*?: (line \d+: )?", rb"sh: \1" if keep_line else b"sh: ", done.stderr)
+                stderr = re.sub(rb"\b\d{3,}\b", b"PID", stderr)
+                if ignore_job_text:
+                    # Bash execs the lone command of a coprocess and names it
+                    # in the notice; wsh names the whole `coproc` command.
+                    stderr = re.sub(rb"(?m)^(sh: .*?PID +\w+ +(?:\(core dumped\) )?).*$", rb"\1CMD", stderr)
+                return (done.returncode, stdout, stderr)
+
             for mode in ("-c", "file"):
-                out = []
-                for shell in (BASH, str(SHELL)):
-                    command = [shell, "--no-config"] if shell == str(SHELL) else [shell]
-                    command += ["-c", script] if mode == "-c" else [str(path)]
-                    done = subprocess.run(command, env=ENV, capture_output=True, stdin=subprocess.DEVNULL,
-                                          cwd=workdir, timeout=SCRIPT_TIMEOUT, check=False)
-                    stdout = re.sub(rb"\b\d{3,}\b", b"PID", done.stdout)
-                    stderr = re.sub(rb"(?m)^[^\n]*?: (line \d+: )?", rb"sh: \1" if keep_line else b"sh: ", done.stderr)
-                    stderr = re.sub(rb"\b\d{3,}\b", b"PID", stderr)
-                    if ignore_job_text:
-                        # Bash execs the lone command of a coprocess and names it
-                        # in the notice; wsh names the whole `coproc` command.
-                        stderr = re.sub(rb"(?m)^(sh: .*?PID +\w+ +(?:\(core dumped\) )?).*$", rb"\1CMD", stderr)
-                    out.append((done.returncode, stdout, stderr))
-                self.assertEqual(out[1], out[0], (mode, script))
+                actual = answer(str(SHELL), mode)
+                # Bash races with its own children in some of these, rarely:
+                # it may be asked again, wsh may not.
+                for _ in range(3):
+                    expected = answer(BASH, mode)
+                    if actual == expected:
+                        break
+                self.assertEqual(actual, expected, (mode, script))
 
     def test_jobs_lists_two_jobs_with_marks(self):
         self.check("sleep 5 & sleep 6 & sleep 0.1; jobs; jobs -l; jobs -p; kill %1 %2")
@@ -848,8 +864,14 @@ class ChldCoalescingTests(unittest.TestCase):
         self.assertTrue(b_out.endswith(tail))
         self.assertIn(body, (b"chld\n" * exits, b"chld\n" * (exits - 1)))
 
+    def test_two_background_children(self):
+        self.check("trap 'echo chld' CHLD; (exit 1) & (exit 2) & wait", b"", 2)
+
     def test_two_children_under_set_m(self):
         self.check("set -m; trap 'echo chld' CHLD; (exit 1) & (exit 2) & wait", b"", 2)
+
+    def test_a_signal_the_shell_sends_itself_is_counted(self):
+        self.check("trap 'echo chld' CHLD; (exit 1) & wait; kill -CHLD $$; echo end", b"end\n", 2)
 
     def test_a_disowned_exit_is_counted(self):
         self.check("trap 'echo chld' CHLD; (exit 0) & disown; (exit 0) & sleep 0.3; echo end", b"end\n", 3)

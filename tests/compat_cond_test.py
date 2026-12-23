@@ -13,6 +13,8 @@ import sys
 import tempfile
 import unittest
 
+from osinfo import MACOS
+
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 SHELL = ROOT / "zig-out" / "bin" / "wsh"
@@ -127,7 +129,8 @@ class ConditionalTests(unittest.TestCase):
                 self.assertEqual(result.stdout.decode(), stdout, f"wsh stderr={result.stderr!r}")
                 self.assertEqual(result.returncode, status, f"wsh stderr={result.stderr!r}")
                 self.assertEqual(result.stderr, b"")
-                if BASH:
+                # Bash uses the C library's patterns, where macOS has no backslash-w.
+                if BASH and not (MACOS and "\\w" in command):
                     expected = run_bash(command)
                     self.assertEqual(expected.stdout.decode(), stdout, "bash")
                     self.assertEqual(expected.returncode, status, "bash")

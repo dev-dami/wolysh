@@ -8,7 +8,7 @@
 //! commands in the script can read the lines that follow them.
 
 const std = @import("std");
-const linux = std.os.linux;
+const linux = @import("os.zig").linux;
 const posix = std.posix;
 const ast = @import("ast.zig");
 const lexer = @import("lexer.zig");

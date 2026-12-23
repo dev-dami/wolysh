@@ -289,7 +289,7 @@ pub fn readonlyBuiltin(ctx: Ctx) u8 {
 
 const testing = std.testing;
 const shellmod = @import("../shell.zig");
-const linux = std.os.linux;
+const linux = @import("../os.zig").linux;
 
 fn capture(sh: *shellmod.Shell, run: *const fn (Ctx) u8, argv: []const []const u8) ![]u8 {
     var fds: [2]i32 = undefined;

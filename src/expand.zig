@@ -8,7 +8,8 @@
 //! as "a literal star", and `"$x"` never splits.
 
 const std = @import("std");
-const linux = std.os.linux;
+const os = @import("os.zig");
+const linux = os.linux;
 const shell = @import("shell.zig");
 const glob = @import("glob.zig");
 const arith = @import("arith.zig");
@@ -1625,12 +1626,10 @@ fn assignmentValueStart(word: []const u8) ?usize {
     return null;
 }
 
-const PasswdKey = union(enum) { name: []const u8, uid: linux.uid_t };
-
-/// A home directory from /etc/passwd. wsh has no libc, so there is no NSS:
-/// only users listed in that file are found.
-fn passwdHome(arena: std.mem.Allocator, key: PasswdKey) Error!?[]const u8 {
-    const data = (fs.readFileAlloc(arena, "/etc/passwd", 16 << 20) catch |err| switch (err) {
+/// A home directory from /etc/passwd. On Linux wsh has no libc, so there is
+/// no NSS: only users listed in that file are found.
+fn passwdHome(arena: std.mem.Allocator, key: os.Account) Error!?[]const u8 {
+    const data = (os.passwdText(arena, key) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
     }) orelse return null;
     var lines = std.mem.splitScalar(u8, data, '\n');
@@ -1645,6 +1644,7 @@ fn passwdHome(arena: std.mem.Allocator, key: PasswdKey) Error!?[]const u8 {
         const matched = switch (key) {
             .name => |name| std.mem.eql(u8, user, name),
             .uid => |id| if (std.fmt.parseInt(linux.uid_t, uid, 10)) |parsed| parsed == id else |_| false,
+            .all => false,
         };
         if (matched) return home;
     }
@@ -2582,7 +2582,7 @@ test "tilde prefixes" {
     try testing.expectEqualStrings("/home/me/x", try expandLiteral(&sh, arena, "~/x"));
     try testing.expectEqualStrings("/work/a", try expandLiteral(&sh, arena, "~+/a"));
     try testing.expectEqualStrings("/before", try expandLiteral(&sh, arena, "~-"));
-    try testing.expectEqualStrings("/root", try expandLiteral(&sh, arena, "~root"));
+    try testing.expectEqualStrings(if (os.is_darwin) "/var/root" else "/root", try expandLiteral(&sh, arena, "~root"));
     try testing.expectEqualStrings("~no-such-user-xyz/a", try expandLiteral(&sh, arena, "~no-such-user-xyz/a"));
     try testing.expectEqualStrings("~/x", try expandLiteral(&sh, arena, "\"~\"/x"));
     try testing.expectEqualStrings("~/x", try expandLiteral(&sh, arena, "~\"/x\""));

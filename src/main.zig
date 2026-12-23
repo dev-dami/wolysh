@@ -1,7 +1,7 @@
 //! wolysh (`wsh`) — a modern Unix shell with a sane scripting language.
 
 const std = @import("std");
-const linux = std.os.linux;
+const linux = @import("os.zig").linux;
 const build_options = @import("build_options");
 const sys = @import("sys.zig");
 const shellmod = @import("shell.zig");

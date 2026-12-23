@@ -7,8 +7,25 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-22
+
+### Added
+
+- macOS support, on Apple silicon and Intel. The same shell with the same
+  features: pipelines and job control, the editor, background runs, sessions,
+  `ports` and `workspace`. Releases now carry `macos-arm64` and `macos-x86_64`
+  archives next to the Linux one, and `wsh update` fetches the right one.
+  `src/os.zig` picks the system layer; `src/os/darwin.zig` is the macOS one.
+
 ### Fixed
 
+- A new terminal no longer waits for the disk to confirm a write of the
+  suggestion statistics before it shows the first prompt.
+- A login shell keeps the `PATH` a profile exports when `/bin/sh` is an old
+  Bash, whose `command -p` reported the default one instead.
+- A mistyped `cd` is matched against symbolic links to directories too.
+- `set -b` reports a job that ended just before a foreground command started
+  while that command runs, not after it.
 - The `/` in `let half = n / 2` is no longer underlined as if it named the
   root directory.
 
@@ -925,7 +942,8 @@ POSIX drop-in; [docs/language.md](docs/language.md) lists what remains missing.
   the `zig build test` aggregator and now run.
 - `CHANGELOG.md` and `.editorconfig` added.
 
-[Unreleased]: https://github.com/dev-dami/wolysh/compare/v0.8.0...HEAD
+[Unreleased]: https://github.com/dev-dami/wolysh/compare/v0.9.0...HEAD
+[0.9.0]: https://github.com/dev-dami/wolysh/compare/v0.8.0...v0.9.0
 [0.8.0]: https://github.com/dev-dami/wolysh/compare/fc9d203...v0.8.0
 [0.7.0]: https://github.com/dev-dami/wolysh/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/dev-dami/wolysh/compare/v0.5.0...v0.6.0

@@ -4,7 +4,7 @@
 
 const std = @import("std");
 const set_options = @import("../set_options.zig");
-const linux = std.os.linux;
+const linux = @import("../os.zig").linux;
 const builtins = @import("../builtins.zig");
 const shellmod = @import("../shell.zig");
 const sys = @import("../sys.zig");

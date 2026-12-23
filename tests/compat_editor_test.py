@@ -127,10 +127,10 @@ class Session:
         except ProcessLookupError:
             pass
         try:
+            os.close(self.fd)
             os.waitpid(self.pid, 0)
         except ChildProcessError:
             pass
-        os.close(self.fd)
         self.home.cleanup()
 
 
@@ -272,6 +272,7 @@ class EditorTests(unittest.TestCase):
         s.send(b"git checkout fea\t")
         self.assertTrue(s.read_until(b"git checkout feature-xyz ", plain=True), s.plain()[-300:])
 
+    @unittest.skipIf(sys.platform == "darwin", "the BSD ls has no --help")
     def test_long_options_from_help(self):
         s = self.session()
         s.buf = b""
@@ -279,7 +280,8 @@ class EditorTests(unittest.TestCase):
         self.assertTrue(s.read_until(b"ls --almost-all ", plain=True), s.plain()[-300:])
 
     def test_edit_and_execute_in_editor(self):
-        s = self.session(env={"VISUAL": "sed -i s/before-edit/after-edit/"})
+        # The backup goes next to the script, which is in TMPDIR.
+        s = self.session(env={"VISUAL": "sed -i.orig s/before-edit/after-edit/", "TMPDIR": str(self.temp_dir())})
         s.buf = b""
         s.send(b"echo before-edit\x18\x05")
         self.assertTrue(s.read_until(b"\nafter-edit\n", plain=True), s.plain()[-300:])

@@ -79,8 +79,8 @@ class UxBenchResultTest(unittest.TestCase):
 
     def result(self, samples):
         self.module.measure_run = lambda *args: samples
-        # starts_ok only runs the binary with `-c :`, which /bin/true ignores.
-        return self.module.bench_shell("wsh", pathlib.Path("/bin/true"), None, runs=2, warmup=0)
+        # starts_ok only runs the binary with `-c :`, which /usr/bin/true ignores.
+        return self.module.bench_shell("wsh", pathlib.Path("/usr/bin/true"), None, runs=2, warmup=0)
 
     def test_a_shell_whose_every_run_misses_is_not_reported(self):
         self.assertIsNone(self.result(None))

@@ -10,7 +10,7 @@
 //! the shell loads the store first, so it applies unless either file sets it.
 
 const std = @import("std");
-const linux = std.os.linux;
+const linux = @import("os.zig").linux;
 const fs = @import("fs.zig");
 const sys = @import("sys.zig");
 const history = @import("history.zig");

@@ -285,8 +285,8 @@ class TrapTests(BashComparison):
     def test_an_ignored_chld_still_lets_the_shell_wait(self):
         # Bash keeps reaping its own children after `trap '' CHLD` and starts
         # programs with SIGCHLD ignored.
-        self.assert_like_bash("trap '' CHLD; /bin/true; echo done $?")
-        self.assert_like_bash("trap '' CHLD; /bin/false; echo $?; sh -c 'exit 3'; echo $?")
+        self.assert_like_bash("trap '' CHLD; /usr/bin/true; echo done $?")
+        self.assert_like_bash("trap '' CHLD; /usr/bin/false; echo $?; sh -c 'exit 3'; echo $?")
         self.assert_like_bash("trap '' CHLD; (exit 4); echo $?; x=$(exit 5); echo $?")
         self.assert_like_bash("trap '' CHLD; sleep 0.05 & wait $!; echo $?")
         self.assert_like_bash("trap '' CHLD; grep SigIgn /proc/self/status")
@@ -567,10 +567,12 @@ class Session:
             except ProcessLookupError:
                 pass
             try:
+                os.close(self.fd)
                 os.waitpid(self.pid, 0)
             except ChildProcessError:
                 pass
-        os.close(self.fd)
+        else:
+            os.close(self.fd)
         self.data_home.cleanup()
 
 
@@ -584,7 +586,7 @@ class InteractiveExitTests(unittest.TestCase):
         self.assertTrue(session.read_until(PROMPT), session.buf[-200:])
         # The typed line never contains `job-42`, so reading it proves the
         # child is running in the foreground and Ctrl-Z will reach it.
-        session.send("/bin/sh -c 'echo job-$((40 + 2)); exec sleep 30'\r")
+        session.send("/bin/sh -c 'echo job-$((40 + 2)); read wait'\r")
         self.assertTrue(session.read_until(b"job-42"), session.buf[-300:])
         session.send(b"\x1a")
         self.assertTrue(session.read_until(b"Stopped"), session.buf[-300:])

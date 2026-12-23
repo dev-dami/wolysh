@@ -2,11 +2,12 @@
 //!
 //! Everything comes from `/proc`: the socket table from `/proc/net/tcp` and
 //! `/proc/net/tcp6`, and the owning process from the `socket:[inode]` link of
-//! its descriptors. `recover.zig` reads the same table after a command that
+//! its descriptors. On macOS both come from `libproc`. `recover.zig` reads the same table after a command that
 //! named a busy port failed.
 
 const std = @import("std");
-const linux = std.os.linux;
+const os = @import("../os.zig");
+const linux = os.linux;
 const builtins = @import("../builtins.zig");
 const fs = @import("../fs.zig");
 const sys = @import("../sys.zig");
@@ -202,7 +203,26 @@ fn lessThanPort(_: void, a: Listener, b: Listener) bool {
 /// different addresses) on one port stay separate rows, so nobody is blamed
 /// arbitrarily.
 pub fn listeners(arena: std.mem.Allocator) ![]Listener {
+    if (os.is_darwin) return mergeListeners(arena, try darwinListeners(arena));
     return mergeListeners(arena, try withOwners(arena, try sockets(arena)));
+}
+
+/// macOS has no table of sockets to read without root, only each process's
+/// own descriptors: a port another user's process holds is not listed.
+fn darwinListeners(arena: std.mem.Allocator) ![]Listener {
+    var out: std.ArrayList(Listener) = .empty;
+    for (try linux.processes(arena)) |process| {
+        if (process.pid <= 0 or process.zombie) continue;
+        var found: std.ArrayList(linux.ListenSocket) = .empty;
+        try linux.listenSockets(arena, process.pid, &found);
+        for (found.items) |socket| try out.append(arena, .{
+            .port = socket.port,
+            .pid = process.pid,
+            .comm = escapeControls(arena, try arena.dupe(u8, process.comm())),
+            .addr = try addrText(arena, .{ .port = socket.port, .inode = 0, .addr = socket.addr, .v6 = socket.v6 }),
+        });
+    }
+    return out.items;
 }
 
 /// The dedupe and ordering step of `listeners`, apart from the `/proc` reads.
@@ -349,6 +369,7 @@ test "one process on two addresses is one listener, two processes are two" {
 }
 
 test "a process name with control bytes is shown escaped" {
+    if (os.is_darwin) return error.SkipZigTest; // The name is set with prctl.
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();

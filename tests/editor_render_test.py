@@ -559,15 +559,15 @@ class EditorRenderTests(unittest.TestCase):
         self.expect(t, ["$ echo " + "a" * 13, "hi", "$ echo " + "a" * 13, ""], (3, 0))
 
     def test_a_bound_history_clear_drops_the_shown_suggestion(self):
-        t = self.term(history=["echo hello"], config="bind -x '\"\\C-t\": history -c'\n")
-        t.type("ec")
-        self.expect(t, ["$ echo hello"], (0, 4))
+        t = self.term(history=["zqx hello"], config="bind -x '\"\\C-t\": history -c'\n")
+        t.type("zq")
+        self.expect(t, ["$ zqx hello"], (0, 4))
         t.send(b"\x14")
         cursor_line = lambda s: s.lines()[s.y]
-        self.assertTrue(t.wait(lambda s: cursor_line(s) == "$ ec" and s.x == 4, timeout=2.0),
+        self.assertTrue(t.wait(lambda s: cursor_line(s) == "$ zq" and s.x == 4, timeout=2.0),
                         "\n" + t.screen.dump())
         t.send(END)
-        self.assertTrue(t.wait(lambda s: cursor_line(s) == "$ ec" and s.x == 4, timeout=2.0),
+        self.assertTrue(t.wait(lambda s: cursor_line(s) == "$ zq" and s.x == 4, timeout=2.0),
                         "\n" + t.screen.dump())
         t.send(CTRL_U)
         t.type("echo ok")

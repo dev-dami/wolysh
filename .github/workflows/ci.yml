@@ -36,3 +36,35 @@ jobs:
             echo "== ${test_file}"
             python3 "${test_file}"
           done
+
+  macos:
+    name: macOS tests
+    runs-on: macos-15
+    timeout-minutes: 40
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v7
+
+      - name: Install Zig
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.16.0
+
+      - name: Install the Bash the tests compare with
+        # Its downloads fail now and then.
+        run: brew install bash || { sleep 60; brew install bash; }
+
+      - name: Run unit tests
+        run: zig build test -Dtarget=aarch64-macos -Dcpu=baseline
+
+      - name: Build release binary
+        run: zig build -Doptimize=ReleaseFast -Dtarget=aarch64-macos -Dcpu=baseline
+
+      - name: Run interactive and compatibility tests
+        run: |
+          failed=
+          for test_file in tests/*_test.py; do
+            echo "== ${test_file}"
+            python3 "${test_file}" || failed="${failed} ${test_file}"
+          done
+          test -z "${failed}" || { echo "failed:${failed}"; exit 1; }

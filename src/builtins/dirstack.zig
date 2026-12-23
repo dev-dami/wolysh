@@ -64,7 +64,7 @@ fn print(ctx: Ctx, style: Style, long: bool) u8 {
 
 /// Changes to `path`, reporting failures the way bash does.
 fn changeTo(ctx: Ctx, builtin: []const u8, path: []const u8) bool {
-    var buf: [std.os.linux.PATH_MAX]u8 = undefined;
+    var buf: [@import("../os.zig").linux.PATH_MAX]u8 = undefined;
     if (path.len >= buf.len) {
         ctx.errFmt("wsh: {s}: {s}: File name too long\n", .{ builtin, path });
         return false;
@@ -272,7 +272,7 @@ pub fn dirs(ctx: Ctx) u8 {
 
 const testing = std.testing;
 const shellmod = @import("../shell.zig");
-const linux = std.os.linux;
+const linux = @import("../os.zig").linux;
 
 fn capture(sh: *shellmod.Shell, run: *const fn (Ctx) u8, argv: []const []const u8, status: *u8) ![]u8 {
     var fds: [2]i32 = undefined;

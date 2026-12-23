@@ -1,7 +1,7 @@
 //! Terminal raw mode, bracketed paste, and resize and child notification.
 
 const std = @import("std");
-const linux = std.os.linux;
+const linux = @import("../os.zig").linux;
 const posix = std.posix;
 const sys = @import("../sys.zig");
 const proc = @import("../proc.zig");
@@ -131,7 +131,12 @@ pub fn readByteInterruptible(fd: i32) ReadResult {
         .{ .fd = fd, .events = linux.POLL.IN, .revents = 0 },
         .{ .fd = wake_fd, .events = linux.POLL.IN, .revents = 0 },
     };
-    if (linux.errno(linux.ppoll(&fds, fds.len, null, &previous)) == .INTR) return .interrupted;
+    switch (linux.errno(linux.ppoll(&fds, fds.len, null, &previous))) {
+        .SUCCESS => {},
+        .INTR => return .interrupted,
+        // No wait to rely on: the read below must not hold signals back.
+        else => _ = linux.sigprocmask(linux.SIG.SETMASK, &previous, null),
+    }
     if (fds[1].revents != 0) return .interrupted;
 
     var b: [1]u8 = undefined;
@@ -184,8 +189,8 @@ pub const RawMode = struct {
 pub fn readByte(fd: i32) ?u8 {
     var b: [1]u8 = undefined;
     while (!proc.hangupPending()) {
-        const rc = std.os.linux.read(fd, &b, 1);
-        switch (std.os.linux.errno(rc)) {
+        const rc = @import("../os.zig").linux.read(fd, &b, 1);
+        switch (@import("../os.zig").linux.errno(rc)) {
             .SUCCESS => return if (rc == 0) null else b[0],
             .INTR => continue,
             else => return null,

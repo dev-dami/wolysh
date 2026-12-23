@@ -4,7 +4,7 @@
 //! reads back. The script's own output still reaches the terminal.
 
 const std = @import("std");
-const linux = std.os.linux;
+const linux = @import("os.zig").linux;
 const posix = std.posix;
 const sys = @import("sys.zig");
 const fs = @import("fs.zig");
@@ -20,12 +20,14 @@ const report_fd = 9;
 
 /// Appended to every capture script. Each field ends in a NUL, and a final
 /// empty field marks a complete report, so a helper killed half-way through
-/// writing is never mistaken for one whose environment is empty.
+/// writing is never mistaken for one whose environment is empty. `env` is run
+/// by its path because `command -p` in Bash 3.2, macOS's `/bin/sh`, hands it
+/// the default `PATH` instead of the one the script exported.
 pub const report_epilogue =
     \\printf '%s\0' "$?" >&9
     \\pwd -P >&9
     \\printf '\0' >&9
-    \\command -p env -0 >&9 && printf '\0' >&9
+    \\if [ -x /usr/bin/env ]; then /usr/bin/env -0; else command -p env -0; fi >&9 && printf '\0' >&9
     \\
 ;
 

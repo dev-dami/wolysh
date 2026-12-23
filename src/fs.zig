@@ -3,7 +3,8 @@
 //! because globbing and completion walk directories on every keystroke.
 
 const std = @import("std");
-const linux = std.os.linux;
+const os = @import("os.zig");
+const linux = os.linux;
 const sys = @import("sys.zig");
 const builtin = @import("builtin");
 
@@ -69,6 +70,8 @@ pub const Dir = struct {
             if (reclen < 19 or self.pos + reclen > self.len) return null;
             const base = self.pos;
             self.pos += reclen;
+            // A deleted entry still in its block on macOS.
+            if (os.is_darwin and rec.ino == 0) continue;
             const name_ptr: [*:0]const u8 = @ptrCast(&self.buf[base + @offsetOf(linux.dirent64, "name")]);
             const name = std.mem.span(name_ptr);
             if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) continue;
@@ -157,7 +160,11 @@ pub fn readLink(allocator: std.mem.Allocator, path: [:0]const u8) !?[]u8 {
 pub fn readFileAlloc(allocator: std.mem.Allocator, path: [:0]const u8, max: usize) !?[]u8 {
     const fd = sys.openRead(path.ptr) orelse return null;
     defer _ = linux.close(fd);
+    return try readFdAlloc(allocator, fd, max);
+}
 
+/// `readFileAlloc` for a descriptor that is already open.
+pub fn readFdAlloc(allocator: std.mem.Allocator, fd: sys.fd_t, max: usize) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
     var buf: [8192]u8 = undefined;

@@ -8,7 +8,8 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
-const linux = std.os.linux;
+const os = @import("../os.zig");
+const linux = os.linux;
 const posix = std.posix;
 const sys = @import("../sys.zig");
 const fs = @import("../fs.zig");
@@ -182,7 +183,7 @@ fn injected(step: Fault) bool {
 
 /// `umask(2)`: sets the mask and returns the previous one.
 pub fn setUmask(mask: linux.mode_t) linux.mode_t {
-    return @intCast(linux.syscall1(.umask, mask));
+    return @intCast(os.umask(mask));
 }
 
 /// The permission bits `writeAtomicMode` gives the file at `path`: those of an
@@ -329,37 +330,69 @@ pub fn nullStdio() void {
 
 /// The session id of the calling process.
 pub fn getsid() i32 {
-    return @intCast(linux.syscall1(.getsid, 0));
+    return @intCast(os.getsid(0));
 }
 
 /// Sends `sig` to every live process in session `sid` except `skip` and
 /// the members of group `skip_group`, which the caller signals itself.
 /// Background jobs get process groups of their own, so the session, which a
 /// run or a session host starts with `setsid`, is what holds all of them.
-pub fn signalSession(sid: i32, skip: i32, skip_group: ?i32, sig: u32) void {
-    var dir = fs.openDir("/proc") orelse return;
+/// False when macOS would not list the processes, so none was signalled;
+/// `known`, a list from `listProcesses`, then stands in if there is one.
+pub fn signalSession(sid: i32, skip: i32, skip_group: ?i32, sig: u32, known: ?[]const i32) bool {
+    if (os.is_darwin) return signalSessionDarwin(sid, skip, skip_group, sig, known);
+    // A system without `/proc` never has one: refusing there would leave the
+    // caller with a session it can never stop.
+    var dir = fs.openDir("/proc") orelse return true;
     defer dir.close();
     while (dir.next()) |entry| {
         const pid = std.fmt.parseInt(i32, entry.name, 10) catch continue;
         if (pid == skip) continue;
         const ids = processIds(pid) orelse continue;
         if (ids.session != sid or (skip_group != null and ids.group == skip_group.?)) continue;
-        _ = linux.syscall2(.kill, @bitCast(@as(isize, pid)), sig);
+        _ = os.kill(pid, sig);
     }
+    return true;
+}
+
+/// The processes there are now, for `signalSession` to fall back on; null
+/// when macOS would not list them. Linux needs no list, so it is empty there.
+pub fn listProcesses(arena: std.mem.Allocator) ?[]const i32 {
+    if (!os.is_darwin) return &.{};
+    return linux.processIds(arena) catch null;
+}
+
+fn signalSessionDarwin(sid: i32, skip: i32, skip_group: ?i32, sig: u32, known: ?[]const i32) bool {
+    var arena_state = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer arena_state.deinit();
+    const list = listProcesses(arena_state.allocator()) orelse known orelse return false;
+    for (list) |pid| {
+        if (pid <= 0 or pid == skip) continue;
+        // Fails for a process that is gone, a zombie included.
+        const session = linux.getsid(pid);
+        if (linux.errno(session) != .SUCCESS or session != @as(usize, @intCast(sid))) continue;
+        if (skip_group) |group| {
+            const own = linux.getpgid(pid);
+            if (linux.errno(own) == .SUCCESS and own == @as(usize, @intCast(group))) continue;
+        }
+        _ = os.kill(pid, sig);
+    }
+    return true;
 }
 
 pub const ProcessIds = struct {
     parent: i32,
     group: i32,
     session: i32,
-    /// Field 22, clock ticks after boot: with the pid it names one process,
+    /// When it started (field 22, clock ticks after boot; on macOS
+    /// microseconds since the epoch): with the pid it names one process,
     /// since a pid reused later has a later start. Null if not readable.
     start: ?u64 = null,
     zombie: bool = false,
 };
 
 /// The parent, group, session and start time of `pid` from
-/// `/proc/<pid>/stat`, or null for a zombie or a process that is gone.
+/// `/proc/<pid>/stat` (on macOS, `sysctl`), or null for a zombie or a process that is gone.
 pub fn processIds(pid: i32) ?ProcessIds {
     const ids = processStat(pid) orelse return null;
     return if (ids.zombie) null else ids;
@@ -368,6 +401,18 @@ pub fn processIds(pid: i32) ?ProcessIds {
 /// Like `processIds`, but a zombie is returned too, with `zombie` set: its
 /// parent and group still say whose child it was until it is reaped.
 pub fn processStat(pid: i32) ?ProcessIds {
+    if (os.is_darwin) {
+        const process = linux.process(pid) orelse return null;
+        // A zombie has left its session already.
+        const session = linux.getsid(pid);
+        return .{
+            .parent = process.parent,
+            .group = process.group,
+            .session = if (linux.errno(session) == .SUCCESS) @intCast(session) else 0,
+            .start = process.start,
+            .zombie = process.zombie,
+        };
+    }
     var path_buf: [32]u8 = undefined;
     const path = std.fmt.bufPrintSentinel(&path_buf, "/proc/{d}/stat", .{pid}, 0) catch return null;
     const fd = sys.openRead(path) orelse return null;

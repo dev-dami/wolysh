@@ -13,6 +13,8 @@ import tempfile
 import time
 import unittest
 
+from osinfo import process_state
+
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 SHELL = pathlib.Path(os.environ.get("WSH", ROOT / "zig-out/bin/wsh")).resolve()
 TIMEOUT = 8.0
@@ -120,21 +122,18 @@ class Session:
         if self.status is None:
             try:
                 os.kill(self.pid, signal.SIGKILL)
+                os.close(self.fd)
                 os.waitpid(self.pid, 0)
             except (ProcessLookupError, ChildProcessError):
                 pass
-        os.close(self.fd)
+        else:
+            os.close(self.fd)
 
 
 def process_gone(pid, timeout=4.0):
     deadline = time.time() + timeout
     while time.time() < deadline:
-        try:
-            with open(f"/proc/{pid}/stat") as f:
-                if f.read().split(") ")[-1].startswith("Z"):
-                    return True
-        except (FileNotFoundError, ProcessLookupError):
-            # Gone before the open, or between the open and the read (ESRCH).
+        if process_state(pid) in (None, "Z"):
             return True
         time.sleep(0.05)
     return False

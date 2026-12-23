@@ -505,10 +505,10 @@ class Session:
         except ProcessLookupError:
             pass
         try:
+            os.close(self.fd)
             os.waitpid(self.pid, 0)
         except ChildProcessError:
             pass
-        os.close(self.fd)
         self.data_home.cleanup()
 
 

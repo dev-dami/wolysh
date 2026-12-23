@@ -32,7 +32,7 @@
 //! and are rewritten as v3 on the first append; v2 binaries cannot read v3.
 
 const std = @import("std");
-const linux = std.os.linux;
+const linux = @import("os.zig").linux;
 const fs = @import("fs.zig");
 const sys = @import("sys.zig");
 const state = @import("agent/state.zig");
@@ -756,7 +756,11 @@ fn writeFeedbackTable(allocator: std.mem.Allocator, path: []const u8, records: [
     for (records) |f| {
         try out.print(allocator, "+{d}\t{d}\t{x}\t{x}\n", .{ f.time, f.net, f.prefix, f.text });
     }
-    try replaceFile(allocator, path, out.items);
+    // Atomic but not synced: losing the notes to a power cut costs nothing,
+    // and an `fsync` here would hold up the first prompt.
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    if (!state.publishUnsynced(arena.allocator(), path, out.items)) return error.HistoryFileUnwritable;
 }
 
 /// The last `max` bytes of the file, starting at a line boundary. Null when

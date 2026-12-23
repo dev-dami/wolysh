@@ -26,7 +26,8 @@
 //! shell (`PR_SET_PDEATHSIG`).
 
 const std = @import("std");
-const linux = std.os.linux;
+const os = @import("os.zig");
+const linux = os.linux;
 const posix = std.posix;
 
 pub const Result = union(enum) {
@@ -108,7 +109,7 @@ pub fn lockExclusive(fd: i32, wait_ms: u64, stop: ?StopCheck) Result {
     return waitWithHelper(fd, deadline, stop) orelse pollUntil(fd, deadline, stop);
 }
 
-/// Fallback when no helper can be started (an old kernel without
+/// Fallback when no helper can be started (macOS, an old kernel without
 /// `CLONE_PIDFD`, a process limit) or the helper cannot close the shell's
 /// descriptors (a kernel before 5.9, which lacks `close_range`): poll with
 /// short naps.
@@ -127,6 +128,9 @@ fn pollUntil(fd: i32, deadline: u64, stop: ?StopCheck) Result {
 
 /// Null when the helper could not be started.
 fn waitWithHelper(fd: i32, deadline: u64, stop: ?StopCheck) ?Result {
+    // macOS has no `clone`: a child always raises SIGCHLD and shows up in
+    // `waitpid(-1)`, so the lock is polled there.
+    if (os.is_darwin) return null;
     const arg: HelperArg = .{ .fd = fd, .parent = linux.getpid() };
     var pidfd: i32 = -1;
     // Block every signal around the clone so the helper starts with all of
@@ -209,17 +213,10 @@ fn openLockFile(name: [:0]const u8) i32 {
     return @intCast(rc);
 }
 
-/// Kernel `struct itimerval`: microseconds, unlike the `itimerspec` std
-/// declares for `setitimer`.
-const Itimerval = extern struct {
-    interval_sec: i64 = 0,
-    interval_usec: i64 = 0,
-    value_sec: i64 = 0,
-    value_usec: i64 = 0,
-};
+const Itimerval = os.Itimerval;
 
 fn setitimer(new: *const Itimerval, old: ?*Itimerval) bool {
-    return linux.errno(linux.syscall3(.setitimer, 0, @intFromPtr(new), @intFromPtr(old))) == .SUCCESS;
+    return linux.errno(os.setRealTimer(new, old)) == .SUCCESS;
 }
 
 var alarms_seen: std.atomic.Value(u32) = std.atomic.Value(u32).init(0);

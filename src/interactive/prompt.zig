@@ -2,7 +2,8 @@
 //! bash-style `PS1`/`PS2` with its backslash escapes.
 
 const std = @import("std");
-const linux = std.os.linux;
+const os = @import("../os.zig");
+const linux = os.linux;
 const build_options = @import("build_options");
 const shellmod = @import("../shell.zig");
 const expand_mod = @import("../expand.zig");
@@ -245,7 +246,7 @@ pub fn decode(sh: *Shell, arena: std.mem.Allocator, out: *std.ArrayList(u8), tex
 fn userName(sh: *const Shell, arena: std.mem.Allocator) ![]const u8 {
     const fallback = if (sh.getEnv("USER")) |user| user else "";
     const uid = linux.getuid();
-    const data = (try fs.readFileAlloc(arena, "/etc/passwd", 4 << 20)) orelse return fallback;
+    const data = (try os.passwdText(arena, .{ .uid = uid })) orelse return fallback;
     var lines = std.mem.splitScalar(u8, data, '\n');
     while (lines.next()) |line| {
         var fields = std.mem.splitScalar(u8, line, ':');
@@ -260,7 +261,7 @@ fn userName(sh: *const Shell, arena: std.mem.Allocator) ![]const u8 {
 /// `\l`: basename of the terminal on standard input, or `tty`.
 fn ttyName(arena: std.mem.Allocator) ![]const u8 {
     if (!sys.isTty(0)) return "tty";
-    const target = (try fs.readLink(arena, "/proc/self/fd/0")) orelse return "tty";
+    const target = (if (os.is_darwin) linux.ttyName(0) else try fs.readLink(arena, "/proc/self/fd/0")) orelse return "tty";
     return std.fs.path.basename(target);
 }
 

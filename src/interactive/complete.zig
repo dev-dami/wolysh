@@ -15,7 +15,8 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
-const linux = std.os.linux;
+const os = @import("../os.zig");
+const linux = os.linux;
 const posix = std.posix;
 const shellmod = @import("../shell.zig");
 const builtins = @import("../builtins.zig");
@@ -1226,7 +1227,7 @@ fn completeArgument(sh: *Shell, arena: Allocator, line: []const u8, cursor: usiz
 
     if (word.len > 0 and word[0] == '~' and std.mem.indexOfScalar(u8, word, '/') == null) {
         var users: std.ArrayList([]const u8) = .empty;
-        try passwdNames(arena, "/etc/passwd", word[1..], &users);
+        try accountNames(arena, .users, word[1..], &users);
         for (users.items) |user| try items.append(arena, try std.fmt.allocPrint(arena, "~{s}/", .{user}));
         return true;
     }
@@ -1412,7 +1413,7 @@ fn completeArgumentValue(sh: *Shell, arena: Allocator, kind: ArgumentKind, befor
         .directory => try completePaths(sh, arena, raw, .dirs, &values),
         .user, .group => {
             var names: std.ArrayList([]const u8) = .empty;
-            try passwdNames(arena, if (kind == .user) "/etc/passwd" else "/etc/group", word, &names);
+            try accountNames(arena, if (kind == .user) .users else .groups, word, &names);
             for (names.items) |name| try values.append(arena, try std.mem.concat(arena, u8, &.{ name, " " }));
         },
         .host => {
@@ -1688,7 +1689,7 @@ pub fn generate(sh: *Shell, arena: Allocator, spec: Spec, request: Request, out:
         var it = sh.funcs.keyIterator();
         while (it.next()) |name| if (std.mem.startsWith(u8, name.*, word)) try generated.append(arena, try arena.dupe(u8, name.*));
     }
-    if (actions.group) try passwdNames(arena, "/etc/group", word, &generated);
+    if (actions.group) try accountNames(arena, .groups, word, &generated);
     if (actions.hostname) try hostNames(sh, arena, word, &generated);
     if (actions.job or actions.running or actions.stopped) {
         for (sh.jobs.jobs.items) |job| {
@@ -1711,7 +1712,7 @@ pub fn generate(sh: *Shell, arena: Allocator, spec: Spec, request: Request, out:
             if (std.mem.startsWith(u8, full, word)) try generated.append(arena, full);
         }
     }
-    if (actions.user) try passwdNames(arena, "/etc/passwd", word, &generated);
+    if (actions.user) try accountNames(arena, .users, word, &generated);
     if (actions.variable) try variableNames(sh, arena, word, &generated);
     if (actions.arrayvar) {
         var it = sh.vars.iterator();
@@ -2528,6 +2529,14 @@ pub fn parseProcStatus(text: []const u8) struct { name: []const u8, uid: ?u32, k
 
 /// The processes of the current user, from /proc, without kernel threads.
 fn ownProcesses(arena: Allocator) ![]const Process {
+    if (os.is_darwin) {
+        var own: std.ArrayList(Process) = .empty;
+        for (try linux.processes(arena)) |process| {
+            if (process.uid != linux.getuid() or process.zombie or process.comm().len == 0) continue;
+            try own.append(arena, .{ .pid = try std.fmt.allocPrint(arena, "{d}", .{process.pid}), .name = try arena.dupe(u8, process.comm()) });
+        }
+        return own.items;
+    }
     var dir = fs.openDir("/proc") orelse return &.{};
     defer dir.close();
     const me = linux.getuid();
@@ -2960,8 +2969,11 @@ fn completeJobs(sh: *Shell, arena: Allocator, word: []const u8, items: *std.Arra
 
 /// First field of each line of a passwd-format file (`/etc/passwd`,
 /// `/etc/group`) that starts with `prefix`.
-fn passwdNames(arena: Allocator, path: [:0]const u8, prefix: []const u8, out: *std.ArrayList([]const u8)) !void {
-    const text = (fs.readFileAlloc(arena, path, helper_output_max) catch null) orelse return;
+fn accountNames(arena: Allocator, of: enum { users, groups }, prefix: []const u8, out: *std.ArrayList([]const u8)) !void {
+    // macOS asks a directory service, which may be a company's and take
+    // seconds: Tab may wait for that, a typed key may not.
+    if (os.is_darwin and !helpers_allowed) return;
+    const text = ((if (of == .users) os.passwdText(arena, .all) else os.groupText(arena)) catch null) orelse return;
     var lines = std.mem.splitScalar(u8, text, '\n');
     while (lines.next()) |line| {
         const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
@@ -3227,6 +3239,7 @@ test "a helper that closes stdout and keeps running does not freeze completion" 
 }
 
 test "long options of a command come from its --help" {
+    if (os.is_darwin) return error.SkipZigTest; // the BSD `ls` has no --help
     var sh = try Shell.initBare(testing.allocator);
     defer sh.deinit();
     defer resetCaches();
@@ -3394,7 +3407,7 @@ test "menu descriptions mark directories, links and executables" {
     const result: Result = .{
         .start = 0,
         .kind = .paths,
-        .items = &.{ "/etc/", "/proc/self/", "/usr/bin/env ", "/etc/passwd ", "\"/etc/passwd\" ", "/no/such/file " },
+        .items = &.{ "/usr/", if (os.is_darwin) "/etc/" else "/proc/self/", "/usr/bin/env ", "/etc/passwd ", "\"/etc/passwd\" ", "/no/such/file " },
     };
     const descriptions = try describe(&sh, arena, result);
     try testing.expectEqualStrings("directory", descriptions[0]);
@@ -3689,8 +3702,8 @@ test "the value of a prefix option is not the command" {
     defer sh.deinit();
     const res = try complete(&sh, arena, "sudo -u roo", 11);
     try testing.expectEqualStrings("root ", res.items[0]);
-    const owner = try complete(&sh, arena, "chown root:roo", 14);
-    try testing.expectEqualStrings("root:root ", owner.items[0]);
+    const owner = try complete(&sh, arena, "chown root:daemo", 16);
+    try testing.expectEqualStrings("root:daemon ", owner.items[0]);
 }
 
 test "options already on the line are not offered again" {

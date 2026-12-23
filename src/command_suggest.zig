@@ -1,7 +1,7 @@
 //! Ranked, bounded suggestions for command names that were not found.
 
 const std = @import("std");
-const linux = std.os.linux;
+const linux = @import("os.zig").linux;
 const shellmod = @import("shell.zig");
 const builtins = @import("builtins.zig");
 const fs = @import("fs.zig");

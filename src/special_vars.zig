@@ -10,7 +10,8 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
-const linux = std.os.linux;
+const os = @import("os.zig");
+const linux = os.linux;
 const build_options = @import("build_options");
 const shell = @import("shell.zig");
 const value = @import("value.zig");
@@ -30,8 +31,22 @@ pub const names = [_][]const u8{
 const bash_version = "5.3.0(1)-wsh";
 const bash_versinfo = [_]value.Value{
     .{ .string = "5" }, .{ .string = "3" },   .{ .string = "0" },
-    .{ .string = "1" }, .{ .string = "wsh" }, .{ .string = "x86_64-pc-linux-gnu" },
+    .{ .string = "1" }, .{ .string = "wsh" },
 };
+var versinfo_buf: [bash_versinfo.len + 1]value.Value = undefined;
+var machtype_buf: [64]u8 = undefined;
+
+/// `MACHTYPE`: `x86_64-pc-linux-gnu`, `aarch64-apple-darwin24`.
+fn machType() []const u8 {
+    return std.fmt.bufPrint(&machtype_buf, "{s}{s}", .{ os.machine, os.osType() }) catch os.machine;
+}
+
+/// `BASH_VERSINFO`, which ends in the machine type.
+fn versInfo() []const value.Value {
+    versinfo_buf[0..bash_versinfo.len].* = bash_versinfo;
+    versinfo_buf[bash_versinfo.len] = .{ .string = machType() };
+    return &versinfo_buf;
+}
 var exe_buf: [std.fs.max_path_bytes]u8 = undefined;
 var exe_len: ?usize = null;
 var options_buf: [512]u8 = undefined;
@@ -89,7 +104,7 @@ pub fn get(sh: *const shell.Shell, name: []const u8) ?value.Value {
     // bash sets these three only when the environment has not.
     if (eql(u8, name, "HOSTNAME")) return if (sh.env.contains(name)) null else .{ .string = sh.hostname };
     if (eql(u8, name, "HOSTTYPE")) return if (sh.env.contains(name)) null else .{ .string = @tagName(builtin.cpu.arch) };
-    if (eql(u8, name, "OSTYPE")) return if (sh.env.contains(name)) null else .{ .string = "linux-gnu" };
+    if (eql(u8, name, "OSTYPE")) return if (sh.env.contains(name)) null else .{ .string = os.osType() };
     if (eql(u8, name, "WSH_VERSION")) return .{ .string = build_options.version };
     if (eql(u8, name, "FUNCNAME") or eql(u8, name, "BASH_SOURCE") or eql(u8, name, "BASH_LINENO")) {
         return callStack(sh, name);
@@ -106,8 +121,8 @@ pub fn get(sh: *const shell.Shell, name: []const u8) ?value.Value {
     // An inherited PS4 counts, except for root, where Bash ignores it.
     if (eql(u8, name, "PS4")) return if (sh.env.contains(name) and linux.geteuid() != 0) null else .{ .string = "+ " };
     if (eql(u8, name, "BASH_VERSION")) return .{ .string = bash_version };
-    if (eql(u8, name, "BASH_VERSINFO")) return .{ .list = &bash_versinfo };
-    if (eql(u8, name, "MACHTYPE")) return .{ .string = @tagName(builtin.cpu.arch) ++ "-pc-linux-gnu" };
+    if (eql(u8, name, "BASH_VERSINFO")) return .{ .list = versInfo() };
+    if (eql(u8, name, "MACHTYPE")) return .{ .string = machType() };
     if (eql(u8, name, "BASHPID")) return .{ .int = sys.getpid() };
     if (eql(u8, name, "SRANDOM")) return .{ .int = (nextRandom() << 17) ^ (nextRandom() << 2) ^ (nextRandom() & 3) };
     if (eql(u8, name, "BASH")) return if (shellPath()) |path| .{ .string = path } else null;
@@ -185,8 +200,7 @@ fn aliasMap(sh: *const shell.Shell) ?value.Value {
 
 fn shellPath() ?[]const u8 {
     if (exe_len == null) {
-        const rc = linux.readlink("/proc/self/exe", &exe_buf, exe_buf.len);
-        exe_len = if (linux.errno(rc) == .SUCCESS) rc else 0;
+        exe_len = if (os.selfExe(&exe_buf)) |path| path.len else 0;
     }
     return if (exe_len.? == 0) null else exe_buf[0..exe_len.?];
 }
@@ -274,7 +288,7 @@ test "special variables are computed and seeding is deterministic" {
 
     sh.current_line = 7;
     try std.testing.expectEqual(@as(i64, 7), get(&sh, "LINENO").?.int);
-    try std.testing.expectEqualStrings("linux-gnu", get(&sh, "OSTYPE").?.string);
+    try std.testing.expectEqualStrings(os.osType(), get(&sh, "OSTYPE").?.string);
     try std.testing.expect(get(&sh, "EPOCHSECONDS").?.int > 1_600_000_000);
     try std.testing.expect(std.mem.indexOfScalar(u8, get(&sh, "EPOCHREALTIME").?.string, '.') != null);
     try std.testing.expect(get(&sh, "PATH") == null);

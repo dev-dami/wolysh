@@ -12,7 +12,7 @@
 //! relay wait in a queue, and the poll loop sends them as the socket drains.
 
 const std = @import("std");
-const linux = std.os.linux;
+const linux = @import("../os.zig").linux;
 const sys = @import("../sys.zig");
 const fs = @import("../fs.zig");
 const proc = @import("../proc.zig");
@@ -309,7 +309,7 @@ fn housekeeping(self: *Daemon) void {
     for (self.sessions.items) |*session| {
         if (session.meta_dirty and !session.dying) writeSessionMeta(self, arena_state.allocator(), session);
         if (session.dying or session.busy != 0 or session.to_host.pending()) continue;
-        if (now - session.last_used_ms >= self.session_ttl_ms) stopSession(self, arena_state.allocator(), session);
+        if (now - session.last_used_ms >= self.session_ttl_ms) _ = stopSession(self, arena_state.allocator(), session);
     }
 }
 
@@ -387,11 +387,14 @@ fn endSession(self: *Daemon, index: usize) void {
 
 /// Hangs up every process of the session, as closing a terminal would, and
 /// kills the host, which ignores SIGHUP. The host leads its own session.
-fn stopSession(self: *Daemon, arena: std.mem.Allocator, session: *Session) void {
-    state.signalSession(session.pid, session.pid, null, @intFromEnum(linux.SIG.HUP));
+/// False when its processes could not be listed: the session then stays, so
+/// that it can be stopped by name later.
+fn stopSession(self: *Daemon, arena: std.mem.Allocator, session: *Session) bool {
+    if (!state.signalSession(session.pid, session.pid, null, @intFromEnum(linux.SIG.HUP), null)) return false;
     _ = linux.kill(session.pid, .KILL);
     session.dying = true;
     if (self.sessionDir(arena, session.name)) |dir| _ = state.removeTree(arena, dir);
+    return true;
 }
 
 fn reply(conn: i32, arena: std.mem.Allocator, value: Reply) void {
@@ -468,8 +471,8 @@ fn handleClient(self: *Daemon, conn: i32) bool {
         return true;
     }
     if (std.mem.eql(u8, req.op, "kill")) {
-        stopSession(self, arena, session);
-        reply(conn, arena, .{ .ok = true });
+        const stopped = stopSession(self, arena, session);
+        reply(conn, arena, if (stopped) .{ .ok = true } else .{ .ok = false, .@"error" = "its processes could not be listed" });
         return false;
     }
     if (std.mem.eql(u8, req.op, "signal")) {

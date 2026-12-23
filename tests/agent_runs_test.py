@@ -19,6 +19,8 @@ import termios
 import time
 import unittest
 
+from osinfo import open_paths, process_state, session_members
+
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 SHELL = pathlib.Path(os.environ.get("WSH", ROOT / "zig-out" / "bin" / "wsh"))
@@ -32,28 +34,7 @@ def pid_alive(pid):
     except PermissionError:
         return True
     # A zombie is gone for every purpose here.
-    try:
-        with open(f"/proc/{pid}/stat") as stat:
-            return stat.read().rsplit(")", 1)[1].split()[0] != "Z"
-    except OSError:
-        return False
-
-
-def session_members(sid):
-    """Live processes in session `sid`: a run or a session host and
-    everything it started, background jobs included."""
-    members = []
-    for entry in os.listdir("/proc"):
-        if not entry.isdigit():
-            continue
-        try:
-            with open(f"/proc/{entry}/stat") as stat:
-                fields = stat.read().rsplit(")", 1)[1].split()
-        except OSError:
-            continue
-        if fields[0] != "Z" and int(fields[3]) == sid:
-            members.append(int(entry))
-    return members
+    return process_state(pid) not in (None, "Z")
 
 
 def kill_session(sid):
@@ -66,12 +47,7 @@ def kill_session(sid):
 
 def has_open(pid, path):
     """True when process `pid` holds a descriptor open on `path`."""
-    fd_dir = pathlib.Path("/proc") / str(pid) / "fd"
-    try:
-        links = [os.readlink(fd_dir / entry) for entry in os.listdir(fd_dir)]
-    except OSError:
-        return False
-    return str(path) in links
+    return str(path) in open_paths(pid)
 
 
 def wait_until(predicate, timeout=5.0, interval=0.02):
@@ -85,7 +61,7 @@ def wait_until(predicate, timeout=5.0, interval=0.02):
 
 class AgentTestCase(unittest.TestCase):
     def setUp(self):
-        self.runtime = tempfile.mkdtemp(prefix="wsh-agent-")
+        self.runtime = os.path.realpath(tempfile.mkdtemp(prefix="wsh-agent-"))
         self.state = pathlib.Path(self.runtime) / "wsh"
         self.env = {key: value for key, value in os.environ.items() if not key.startswith("WSH_")}
         self.env["XDG_RUNTIME_DIR"] = self.runtime

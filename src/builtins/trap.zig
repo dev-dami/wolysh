@@ -2,7 +2,8 @@
 //! pseudo-signals, with bash's listing formats.
 
 const std = @import("std");
-const linux = std.os.linux;
+const os = @import("../os.zig");
+const linux = os.linux;
 const builtins = @import("../builtins.zig");
 const shellmod = @import("../shell.zig");
 const proc = @import("../proc.zig");
@@ -14,23 +15,7 @@ const Shell = shellmod.Shell;
 
 const usage = "wsh: trap: usage: trap [-lp] [[action] signal_spec ...]\n";
 
-/// Signal names without the `SIG` prefix, by number; empty where Linux has
-/// none (32 and 33 belong to the C library).
-const signal_names = blk: {
-    var names: [Shell.max_signal + 1][]const u8 = undefined;
-    const fixed = [_][]const u8{
-        "",     "HUP",  "INT",  "QUIT", "ILL",    "TRAP",   "ABRT",  "BUS",  "FPE",  "KILL", "USR1",
-        "SEGV", "USR2", "PIPE", "ALRM", "TERM",   "STKFLT", "CHLD",  "CONT", "STOP", "TSTP", "TTIN",
-        "TTOU", "URG",  "XCPU", "XFSZ", "VTALRM", "PROF",   "WINCH", "IO",   "PWR",  "SYS",  "",
-        "",
-    };
-    for (fixed, 0..) |name, index| names[index] = name;
-    names[34] = "RTMIN";
-    for (35..50) |index| names[index] = std.fmt.comptimePrint("RTMIN+{d}", .{index - 34});
-    for (50..64) |index| names[index] = std.fmt.comptimePrint("RTMAX-{d}", .{64 - index});
-    names[64] = "RTMAX";
-    break :blk names;
-};
+const signal_names = os.signal_names;
 
 const pseudo = [_]struct { []const u8, u32 }{
     .{ "EXIT", Shell.exit_trap },
@@ -248,8 +233,10 @@ test "signal specs cover names, numbers and pseudo-signals" {
     try testing.expectEqual(@as(?u32, Shell.exit_trap), parseSpec("EXIT"));
     try testing.expectEqual(@as(?u32, Shell.exit_trap), parseSpec("0"));
     try testing.expectEqual(@as(?u32, Shell.err_trap), parseSpec("err"));
-    try testing.expectEqual(@as(?u32, 37), parseSpec("SIGRTMIN+3"));
-    try testing.expectEqual(@as(?u32, 64), parseSpec("RTMAX"));
+    if (os.max_signal == 64) {
+        try testing.expectEqual(@as(?u32, 37), parseSpec("SIGRTMIN+3"));
+        try testing.expectEqual(@as(?u32, 64), parseSpec("RTMAX"));
+    }
     try testing.expectEqual(@as(?u32, null), parseSpec("NOPE"));
     try testing.expectEqual(@as(?u32, null), parseSpec("32"));
     try testing.expectEqual(@as(?u32, null), parseSpec("SIGEXIT"));
@@ -320,6 +307,8 @@ test "trap -l prints bash's table" {
     const out = try cap.finish();
     defer testing.allocator.free(out);
     try testing.expect(std.mem.startsWith(u8, out, " 1) SIGHUP\t 2) SIGINT\t 3) SIGQUIT\t 4) SIGILL\t 5) SIGTRAP\n"));
-    try testing.expect(std.mem.indexOf(u8, out, "31) SIGSYS\t34) SIGRTMIN\t") != null);
-    try testing.expect(std.mem.endsWith(u8, out, "63) SIGRTMAX-1\t64) SIGRTMAX\t\n"));
+    if (os.max_signal == 64) {
+        try testing.expect(std.mem.indexOf(u8, out, "31) SIGSYS\t34) SIGRTMIN\t") != null);
+        try testing.expect(std.mem.endsWith(u8, out, "63) SIGRTMAX-1\t64) SIGRTMAX\t\n"));
+    }
 }

@@ -13,6 +13,7 @@ import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from editor_render_test import Screen  # noqa: E402
+from osinfo import MACOS, is_running, process_state  # noqa: E402
 
 # Defaults to the ReleaseFast build; override with WSH=/path/to/wsh.
 TERM_COLS = 80  # the width wsh assumes when the pty reports none
@@ -135,11 +136,7 @@ class Session:
         Waiting here makes the notice check deterministic."""
         deadline = time.time() + timeout
         while time.time() < deadline:
-            try:
-                with open("/proc/%d/stat" % pid) as f:
-                    if f.read().rsplit(")", 1)[1].split()[0] in ("Z", "X"):
-                        return True
-            except (FileNotFoundError, ProcessLookupError):
+            if process_state(pid) in (None, "Z", "X"):
                 return True
             time.sleep(0.002)
         return False
@@ -173,16 +170,28 @@ class Session:
         between the handover and the child's exec is ignored."""
         return self.read_until_count(marker, count, timeout) and self.wait_for_job_terminal(timeout)
 
+    def wait_for_program(self, command, timeout=TIMEOUT):
+        """Like `wait_for_foreground_job`, for a program that prints nothing:
+        waits until the job that owns the terminal has become `command`."""
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            leader = str(os.tcgetpgrp(self.fd))
+            shown = subprocess.run(["ps", "-o", "args=", "-p", leader], capture_output=True, text=True).stdout
+            if shown.strip() == command:
+                return True
+            self.drain(0.02, first=0.05)
+        return False
+
     def close(self):
         try:
             os.kill(self.pid, signal.SIGKILL)
         except ProcessLookupError:
             pass
         try:
+            os.close(self.fd)
             os.waitpid(self.pid, 0)
         except ChildProcessError:
             pass
-        os.close(self.fd)
         self.data_home.cleanup()
 
 
@@ -538,7 +547,7 @@ def main():
     # 10. Ctrl-Z suspends the foreground job, then bg/fg move it around
     s.clear()
     s.send("/bin/sh -c 'echo armed-$((40 + 2)); exec sleep 30'\r")
-    started = s.wait_for_foreground_job(b"armed-42")
+    started = s.wait_for_foreground_job(b"armed-42") and s.wait_for_program("sleep 30")
     s.send(b"\x1a")  # Ctrl-Z
     check("ctrl-z stops the foreground job", started and s.read_until(b"Stopped"))
 
@@ -580,6 +589,8 @@ def main():
 
     # 10b. fg on a stopped multi-process job must resume it, not report the
     # stop reports queued by the first Ctrl-Z. Repeated: the race is flaky.
+    # These jobs print their marker and then `read`, never `exec`: macOS loses a
+    # Ctrl-Z that arrives while a program replaces itself, under any shell.
     def stop_then_fg_rounds(label, command, marker, count, rounds=10):
         bad = []
         for n in range(rounds):
@@ -592,18 +603,19 @@ def main():
             s.clear()
             s.send("fg\r")
             # After fg the job, not the shell, must own the terminal.
-            resumed = ok and s.wait_for_job_terminal(3.0)
+            resumed = ok and s.wait_for_job_terminal()
             # A stale stop report makes fg give the terminal back at once.
             s.drain(0.4)
-            if not (resumed and os.tcgetpgrp(s.fd) != os.getpgid(s.pid)):
-                bad.append(n)
+            owned = os.tcgetpgrp(s.fd) != os.getpgid(s.pid)
+            if not (resumed and owned):
+                bad.append((n, f"stopped={ok} resumed={resumed} owns_terminal={owned}", s.buf[-200:]))
             s.send(b"\x03")
             s.read_until(b"\xe2\x9d\xaf", timeout=TIMEOUT)
             s.clear()
             s.send("jobs\r")
             s.drain(0.3)
             if b"Stopped" in s.buf:
-                bad.append(n)
+                bad.append((n, "still stopped"))
                 s.send("kill -9 %%\r")
                 s.drain(0.3)
         check(label, not bad, f"rounds that did not resume: {bad}")
@@ -615,7 +627,7 @@ def main():
         b"pf-42", 3)
     stop_then_fg_rounds(
         "fg resumes a stopped pipeline (10 rounds)",
-        "/bin/sh -c 'echo pl-$((40 + 2)) >&2; exec sleep 30' | /bin/sh -c 'exec sleep 30'",
+        "/bin/sh -c 'echo pl-$((40 + 2)) >&2; read wait' | /bin/sh -c 'exec sleep 30'",
         b"pl-42", 1)
 
     # 10c. Ctrl-Z sent the instant the job's first output appears, without
@@ -649,10 +661,10 @@ def main():
     race_rounds = int(os.environ.get("WSH_PTY_RACE_ROUNDS", "10"))
     early_ctrl_z_rounds(
         f"an immediate Ctrl-Z stops a foreground command ({race_rounds} rounds)",
-        "/bin/sh -c 'echo ez-$((40 + 2)); exec sleep 30'", b"ez-42", 1, race_rounds)
+        "/bin/sh -c 'echo ez-$((40 + 2)); read wait'", b"ez-42", 1, race_rounds)
     early_ctrl_z_rounds(
         f"an immediate Ctrl-Z stops a foreground pipeline ({race_rounds} rounds)",
-        "/bin/sh -c 'echo ep-$((40 + 2)) >&2; exec sleep 30' | /bin/sh -c 'exec sleep 30'",
+        "/bin/sh -c 'echo ep-$((40 + 2)) >&2; read wait' | /bin/sh -c 'exec sleep 30'",
         b"ep-42", 1, race_rounds)
     early_ctrl_z_rounds(
         f"an immediate Ctrl-Z stops a foreground parallel ({race_rounds} rounds)",
@@ -823,7 +835,7 @@ def main():
         held = s.read_until(b"hint: port " + str(busy).encode())
         plain = strip_ansi(s.buf)
         check("a failed command on a busy port names the holder",
-              held and b"python" in plain and f"ports {busy} for details".encode() in plain,
+              held and b"python" in plain.lower() and f"ports {busy} for details".encode() in plain,
               repr(plain[-300:]))
     finally:
         listener.close()
@@ -864,6 +876,7 @@ def main():
     j.clear()
     j.send("sleep 10\r")
     j.wait_for_job_terminal()
+    j.wait_for_program("sleep 10")
     j.send(b"\x1a")
     check("Ctrl-Z prints the Stopped notice in bash's layout",
           j.read_until(rb"\[1\]\+  Stopped {17}sleep 10", regex=True))
@@ -934,26 +947,35 @@ def main():
         return path
 
     def release(path, timeout=TIMEOUT):
-        """Ends the `cat` reading `path`; waits (bounded) until it has opened it."""
+        """Ends the `cat` reading `path`; waits (bounded) until it has opened it.
+        Reads the terminal meanwhile: a shell that is still drawing stops when
+        nobody does, and then never starts the `cat`."""
         deadline = time.time() + timeout
+        # macOS never ends the reader when a writer was turned away before it
+        # came, so there the `cat` must be running first.
+        while MACOS and time.time() < deadline and not is_running(f"cat {path}"):
+            b.drain(0.02, first=0.05)
+        if MACOS:
+            b.drain(0.2, first=0.2)
         while time.time() < deadline:
             try:
-                os.close(os.open(path, os.O_WRONLY | os.O_NONBLOCK))
-                return True
+                writer = os.open(path, os.O_WRONLY | os.O_NONBLOCK)
             except OSError:
-                time.sleep(0.02)
+                b.drain(0.02, first=0.05)
+                continue
+            # Nor does a reader still in `open` notice a writer that has gone.
+            time.sleep(0.05 if MACOS else 0)
+            os.close(writer)
+            return True
         return False
 
     def wait_zombie(pid, timeout=TIMEOUT):
         """Waits until child `pid` has ended and is not yet reaped."""
         deadline = time.time() + timeout
         while time.time() < deadline:
-            try:
-                with open(f"/proc/{pid}/stat") as f:
-                    if f.read().rsplit(")", 1)[1].split()[0] == "Z":
-                        return True
-            except OSError:
-                return False
+            state = process_state(pid)
+            if state in (None, "Z"):
+                return state == "Z"
             time.sleep(0.02)
         return False
 
@@ -988,13 +1010,25 @@ def main():
     # "fg-42" appearing first would mean the notice waited for it.
     g2, g3 = gate("g2"), gate("g3")
     b.send(f"cat {g2} & echo fg-start; cat {g3}; echo fg-$((6*7))\r")
-    b.read_until(b"fg-start")
+    # Its output, not the echo of the typed line: the shell is still drawing
+    # that, and stops when nobody reads the terminal.
+    b.read_until(b"\nfg-start")
     release(g2)
     shown = b.read_until(rb"\[1\]\+ {2}Done {20}cat ", timeout=TIMEOUT, regex=True)
     check("set -b reports a finished job while a foreground command runs",
           shown and b"fg-42" not in b.buf, repr(b.buf[-300:]))
     release(g3)
     b.read_until(b"fg-42")
+    b.read_until(prompt_mark)
+    b.clear()
+    # `true` ends while the shell reads, before `cat` is started.
+    g3b = gate("g3b")
+    b.send(f"/usr/bin/true & read -t 0.5 x < /dev/tty; cat {g3b}; echo late-$((6*7))\r")
+    shown = b.read_until(rb"\[1\]\+ {2}Done {20}/usr/bin/true", timeout=TIMEOUT, regex=True)
+    check("set -b reports a job that ended before the foreground command started",
+          shown and b"late-42" not in b.buf, repr(b.buf[-300:]))
+    release(g3b)
+    b.read_until(b"late-42")
     b.read_until(prompt_mark)
     b.send("set +b\r")
     b.read_until(prompt_mark)
@@ -1029,11 +1063,19 @@ def main():
     b.clear()
     g7, g8 = gate("g7"), gate("g8")
     b.send(f"cat {g7} & echo fg2-start; cat {g8}; echo m=$n\r")
-    b.read_until(b"fg2-start")
+    b.read_until(b"\nfg2-start")
     release(g7)
     b.read_until(rb"Done {20}cat ", timeout=TIMEOUT, regex=True)
     release(g8)
     check("a CHLD trap counts a job reported during a foreground wait", b.read_until(b"m=4"), repr(b.buf[-200:]))
+    # Linux can turn off the ioctl that puts text on the input line.
+    if MACOS:
+        b.read_until(prompt_mark)
+        b.clear()
+        b.send("read -e -i preset x; echo got=$x-\r")
+        b.drain(1)
+        b.send("\r")
+        check("read -i fills the line in", b.read_until(b"got=preset-"), repr(b.buf[-200:]))
     b.close()
     # 11b. terminal modes after a job stops or is killed, as Bash's
     # get_tty_state / set_tty_state: a raw-mode program that stops or dies

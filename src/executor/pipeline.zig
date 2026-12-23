@@ -1,5 +1,5 @@
 const std = @import("std");
-const linux = std.os.linux;
+const linux = @import("../os.zig").linux;
 const ast = @import("../ast.zig");
 const expand_mod = @import("../expand.zig");
 const jobs_mod = @import("../jobs.zig");

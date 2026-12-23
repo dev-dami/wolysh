@@ -16,7 +16,7 @@
 //! until `build.zig` changes.
 
 const std = @import("std");
-const linux = std.os.linux;
+const linux = @import("os.zig").linux;
 const posix = std.posix;
 const fs = @import("fs.zig");
 const sys = @import("sys.zig");

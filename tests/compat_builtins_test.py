@@ -13,6 +13,8 @@ import tempfile
 import time
 import unittest
 
+from osinfo import MACOS
+
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 SHELL = ROOT / "zig-out" / "bin" / "wsh"
@@ -86,10 +88,10 @@ class Session:
         except ProcessLookupError:
             pass
         try:
+            os.close(self.fd)
             os.waitpid(self.pid, 0)
         except ChildProcessError:
             pass
-        os.close(self.fd)
         self.data_home.cleanup()
 
 
@@ -135,6 +137,8 @@ class PrintfTests(unittest.TestCase):
     def test_printf_matches_bash(self):
         for case in PRINTF_CASES:
             command = "printf " + " ".join(shlex.quote(arg) for arg in case)
+            if MACOS and "%a" in command:
+                continue  # its C library starts the hexadecimal digits elsewhere
             with self.subTest(command=command):
                 ours = run_shell(command)
                 theirs = run_bash(command)
@@ -161,7 +165,23 @@ class PrintfTests(unittest.TestCase):
         for tz in ("UTC", "Europe/London", "America/New_York", "AEST-10AEDT,M10.1.0,M4.1.0/3"):
             with self.subTest(tz=tz):
                 env = dict(os.environ, TZ=tz, LC_ALL="C")
-                self.assertEqual(run_shell(command, env=env).stdout, run_bash(command, env=env).stdout)
+                result = run_shell(command, env=env)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                # macOS's own localtime gets 1970 wrong where summer time
+                # ran, so there these two are what Bash prints on Linux.
+                expected = {
+                    "Europe/London": b"1970-01-01 01:00:00 Thu Jan  1 001 +0100 BST|0 00 00 01 1970\n"
+                    b"2024-07-01 13:00:00 Mon Jul  1 183 +0100 BST|1719835200 26 27 27 2024\n"
+                    b"2024-01-15 12:00:00 Mon Jan 15 015 +0000 GMT|1705320000 02 03 03 2024\n"
+                    b"2100-01-01 00:00:00 Fri Jan  1 001 +0000 GMT|4102444800 00 00 53 2099\n"
+                    b"[          1970-01-01][70    ][1970]\n",
+                    "AEST-10AEDT,M10.1.0,M4.1.0/3": b"1970-01-01 11:00:00 Thu Jan  1 001 +1100 AEDT|0 00 00 01 1970\n"
+                    b"2024-07-01 22:00:00 Mon Jul  1 183 +1000 AEST|1719835200 26 27 27 2024\n"
+                    b"2024-01-15 23:00:00 Mon Jan 15 015 +1100 AEDT|1705320000 02 03 03 2024\n"
+                    b"2100-01-01 11:00:00 Fri Jan  1 001 +1100 AEDT|4102444800 00 00 53 2099\n"
+                    b"[          1970-01-01][70    ][1970]\n",
+                }.get(tz) if MACOS else None
+                self.assertEqual(result.stdout, expected or run_bash(command, env=env).stdout)
         now = run_shell("printf '%(%s)T'")
         self.assertLess(abs(int(now.stdout) - int(time.time())), 5)
 
@@ -304,9 +324,12 @@ class UlimitTests(unittest.TestCase):
     def test_errors(self):
         self.assertEqual(run_shell("ulimit -n abc").returncode, 1)
         self.assertEqual(run_shell("ulimit -z").returncode, 2)
+        if MACOS:
+            self.assertEqual(run_shell("ulimit -i").returncode, 2)
+            self.assertIn(b"User defined signal 1", run_shell("sh -c 'kill -USR1 $$'; :").stderr)
         result = run_shell("ulimit -a")
         self.assertIn(b"open files                          (-n) ", result.stdout)
-        self.assertEqual(result.stdout.count(b"\n"), 17)
+        self.assertEqual(result.stdout.count(b"\n"), 11 if MACOS else 17)
 
 
 class TypeTests(unittest.TestCase):
@@ -414,7 +437,7 @@ class PortsTests(unittest.TestCase):
         fields = result.stdout.decode().split()
         self.assertEqual(fields[0], str(self.port))
         self.assertEqual(fields[1], str(os.getpid()))
-        self.assertIn("python", fields[2])
+        self.assertIn("python", fields[2].lower())
 
     def test_the_listing_holds_every_listener(self):
         result = run_shell("ports")

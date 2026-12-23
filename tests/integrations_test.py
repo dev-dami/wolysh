@@ -10,6 +10,7 @@ import hashlib
 import io
 import json
 import os
+import platform
 import shutil
 import subprocess
 import sys
@@ -23,6 +24,7 @@ from editor_menu_test import Wsh  # noqa: E402  (a pty with a screen)
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 WSH = os.path.join(ROOT, "zig-out", "bin", "wsh")
+PLATFORM = f"macos-{platform.machine()}" if sys.platform == "darwin" else "linux-x86_64"
 HAS_CURL = shutil.which("curl") is not None
 
 
@@ -51,7 +53,7 @@ class UpdateTests(unittest.TestCase):
 
     def release(self, tag, binary_text=None, bad_sum=False):
         """Writes a fake release for `tag` and returns its listing URL."""
-        name = f"wolysh-{tag}-linux-x86_64"
+        name = f"wolysh-{tag}-{PLATFORM}"
         data = (binary_text or f"#!/bin/sh\necho 'wolysh {tag[1:]}'\n").encode()
         archive = io.BytesIO()
         with tarfile.open(fileobj=archive, mode="w:gz") as tar:

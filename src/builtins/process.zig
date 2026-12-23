@@ -1,7 +1,8 @@
 //! Process attributes: `ulimit`, `umask`, `times`, `suspend` and `logout`.
 
 const std = @import("std");
-const linux = std.os.linux;
+const os = @import("../os.zig");
+const linux = os.linux;
 const builtins = @import("../builtins.zig");
 const options = @import("options.zig");
 const sys = @import("../sys.zig");
@@ -20,8 +21,10 @@ const Limit = struct {
     factor: u64,
 };
 
-/// The order `ulimit -a` prints in, matching bash on Linux.
-const limits = [_]Limit{
+/// The order `ulimit -a` prints in, matching bash on each system.
+const limits = if (os.is_darwin) darwin_limits else linux_limits;
+
+const linux_limits = [_]Limit{
     .{ .option = 'R', .description = "real-time non-blocking time", .units = "microseconds", .resource = .RTTIME, .factor = 1 },
     .{ .option = 'c', .description = "core file size", .units = "blocks", .resource = .CORE, .factor = 512 },
     .{ .option = 'd', .description = "data seg size", .units = "kbytes", .resource = .DATA, .factor = 1024 },
@@ -41,10 +44,25 @@ const limits = [_]Limit{
     .{ .option = 'x', .description = "file locks", .units = null, .resource = .LOCKS, .factor = 1 },
 };
 
+/// macOS has no real-time, signal queue, message queue or lock limits.
+const darwin_limits = [_]Limit{
+    .{ .option = 'c', .description = "core file size", .units = "blocks", .resource = .CORE, .factor = 512 },
+    .{ .option = 'd', .description = "data seg size", .units = "kbytes", .resource = .DATA, .factor = 1024 },
+    .{ .option = 'f', .description = "file size", .units = "blocks", .resource = .FSIZE, .factor = 512 },
+    .{ .option = 'l', .description = "max locked memory", .units = "kbytes", .resource = .MEMLOCK, .factor = 1024 },
+    .{ .option = 'm', .description = "max memory size", .units = "kbytes", .resource = .RSS, .factor = 1024 },
+    .{ .option = 'n', .description = "open files", .units = null, .resource = .NOFILE, .factor = 1 },
+    .{ .option = 'p', .description = "pipe size", .units = "512 bytes", .resource = null, .factor = 512 },
+    .{ .option = 's', .description = "stack size", .units = "kbytes", .resource = .STACK, .factor = 1024 },
+    .{ .option = 't', .description = "cpu time", .units = "seconds", .resource = .CPU, .factor = 1 },
+    .{ .option = 'u', .description = "max user processes", .units = null, .resource = .NPROC, .factor = 1 },
+    .{ .option = 'v', .description = "virtual memory", .units = "kbytes", .resource = .AS, .factor = 1024 },
+};
+
 const ulimit_usage = "wsh: ulimit: usage: ulimit [-SHaRcdefilmnpqrstuvx] [limit]\n";
 
 /// `PIPE_BUF` in 512-byte blocks, as bash reports it.
-const pipe_blocks: u64 = 4096 / 512;
+const pipe_blocks: u64 = if (os.is_darwin) 1 else 4096 / 512;
 
 fn findLimit(option: u8) ?*const Limit {
     for (&limits) |*limit| {
@@ -147,7 +165,15 @@ pub fn ulimit(ctx: Ctx) u8 {
                 'H' => hard = true,
                 'S' => soft = true,
                 'a' => all = true,
-                else => selected.append(ctx.sh.gpa, findLimit(c).?) catch return 1,
+                else => {
+                    // macOS has fewer limits than the options name.
+                    const limit = findLimit(c) orelse {
+                        ctx.errFmt("wsh: ulimit: -{c}: invalid option\n", .{c});
+                        ctx.err(ulimit_usage);
+                        return 2;
+                    };
+                    selected.append(ctx.sh.gpa, limit) catch return 1;
+                },
             },
         }
     }
@@ -455,7 +481,8 @@ test "ulimit reads and lowers the open-file limit" {
 
     const both = try capture(&sh, ulimit, &.{ "ulimit", "-n", "-p" }, &status);
     defer testing.allocator.free(both);
-    try testing.expectEqualStrings("open files                          (-n) 64\npipe size                (512 bytes, -p) 8\n", both);
+    const pipe_size = if (os.is_darwin) "1" else "8";
+    try testing.expectEqualStrings("open files                          (-n) 64\npipe size                (512 bytes, -p) " ++ pipe_size ++ "\n", both);
 
     try testing.expectEqual(@as(u8, 1), ulimit(.{ .sh = &sh, .argv = &.{ "ulimit", "-n", "abc" }, .stderr = -1 }));
     try testing.expectEqual(@as(u8, 2), ulimit(.{ .sh = &sh, .argv = &.{ "ulimit", "-z" }, .stderr = -1 }));

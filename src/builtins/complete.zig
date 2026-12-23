@@ -491,7 +491,7 @@ fn writeQuoted(w: *std.Io.Writer, text: []const u8) !void {
 // --- tests --------------------------------------------------------------------------
 
 const testing = std.testing;
-const linux = std.os.linux;
+const linux = @import("../os.zig").linux;
 const sys = @import("../sys.zig");
 const Shell = @import("../shell.zig").Shell;
 
@@ -606,7 +606,7 @@ test "compgen generates words and actions" {
     try testing.expectEqualStrings("<a>\n<b>\n", r.out);
     freeCaptured(r);
 
-    r = try capture(&sh, runCompgen, &.{ "compgen", "-A", "signal", "SIGIN" });
+    r = try capture(&sh, runCompgen, &.{ "compgen", "-A", "signal", "SIGINT" });
     try testing.expectEqualStrings("SIGINT\n", r.out);
     freeCaptured(r);
 

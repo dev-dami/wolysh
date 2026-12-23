@@ -5,7 +5,7 @@
 //! chunks and the unused tail is given back with `lseek`, like bash does.
 
 const std = @import("std");
-const linux = std.os.linux;
+const linux = @import("../os.zig").linux;
 const posix = std.posix;
 const builtins = @import("../builtins.zig");
 const options = @import("options.zig");
@@ -343,7 +343,6 @@ pub fn read(ctx: Ctx) u8 {
 /// Pushes `text` onto the terminal's input queue (`TIOCSTI`), so it appears
 /// on the line being read. Best effort: some kernels disable the ioctl.
 fn queueInput(fd: i32, text: []const u8, limit: ?usize, delim: u8) void {
-    const tiocsti = 0x5412;
     // Only what `read` will consume may be queued: anything past `-n`/`-N`
     // characters or the delimiter would be left for the next command.
     const capped = if (limit) |n| text[0..@min(n, text.len)] else text;
@@ -352,7 +351,7 @@ fn queueInput(fd: i32, text: []const u8, limit: ?usize, delim: u8) void {
         // A control byte would act on the line discipline (newline submits,
         // Ctrl-D ends input) or leave commands queued, so queueing stops there.
         if ((byte.* < 0x20 and byte.* != '\t') or byte.* == 0x7f) return;
-        if (linux.errno(linux.ioctl(fd, tiocsti, @intFromPtr(byte))) != .SUCCESS) return;
+        if (linux.errno(linux.ioctl(fd, linux.T.IOCSTI, @intFromPtr(byte))) != .SUCCESS) return;
     }
 }
 
