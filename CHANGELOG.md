@@ -7,6 +7,17 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ## [Unreleased]
 
+### Added
+
+- `benchmarks/compare.py` times eight jobs in wolysh, fish, Bash and zsh, and
+  the Benchmarks workflow runs it on clean Linux and macOS machines.
+
+### Changed
+
+- The README has badges, an install command that picks the build for your
+  machine, and benchmark charts of all four shells in milliseconds, for Linux
+  and for a Mac, instead of wolysh as a percentage of Bash.
+
 ## [0.9.0] - 2026-12-22
 
 ### Added
