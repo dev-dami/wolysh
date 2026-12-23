@@ -1,5 +1,82 @@
 # Shell benchmarks
 
+## wolysh, fish, Bash and zsh
+
+`compare.py` times eight jobs that all four shells can do, each written in the
+shell's own syntax, and `chart.py` draws the README's charts from the results.
+
+It needs `fish`, `bash` and `zsh` on your `PATH`, and wolysh: the `wsh` in a
+release archive, or in a checkout the one `zig build -Doptimize=ReleaseFast`
+makes. `--wsh PATH` times another.
+
+```sh
+python3 benchmarks/compare.py
+python3 benchmarks/compare.py --runs 41 --json > results.json
+```
+
+The charts are drawn from `results-shells-linux-x86_64.json` and
+`results-shells-macos-arm64.json`, each measured on that system:
+
+```sh
+python3 benchmarks/chart.py --sans Figtree.ttf --serif SourceSerif4.ttf
+```
+
+| Job | What runs |
+| --- | --- |
+| `startup` | `:`, then exit |
+| `first_command` | On a new terminal, a command typed before the shell is ready; timed until its output shows |
+| `loop` | `for` over `$(seq 20000)`, with one `[ ... ]` test per step |
+| `functions` | A function that does nothing, called 10,000 times |
+| `glob` | `*.txt` in a directory of 5,000 files, 10 times |
+| `substitution` | `x=$(echo hi)`, 200 times |
+| `pipelines` | `/bin/echo x \| /bin/cat`, 40 times |
+| `commands` | `/usr/bin/true`, 100 times |
+
+Configuration files are off in every shell. The shells take turns in shuffled
+order, and each number is a median with start-up included. In `first_command`
+the terminal answers the questions a shell asks it, because fish waits for the
+answers. Every run there gets an empty home directory, so fish and wolysh also
+create their state files. Before anything is timed, each shell must show that it
+does each job. Times on the Mac runner vary more from run to run, so read a gap
+under about 20% there as close.
+
+Linux x86_64 (4 vCPUs): wolysh 0.9.0, fish 4.9.3, Bash 5.2.21, zsh 5.9.
+Milliseconds, median of 41 runs on a GitHub Actions runner, 2026-12-23
+([samples](results-shells-linux-x86_64.json)).
+
+| Job | wolysh | fish | Bash | zsh |
+| --- | ---: | ---: | ---: | ---: |
+| `startup` | **0.5** | 1.6 | 0.9 | 1.1 |
+| `first_command` | 8.6 | 12 | **2.4** | 3.1 |
+| `loop` | **23** | 74 | 42 | 44 |
+| `functions` | **19** | 46 | 24 | 83 |
+| `glob` | **31** | 48 | 34 | 38 |
+| `substitution` | 33 | **9.0** | 62 | 51 |
+| `pipelines` | **31** | 33 | 37 | 42 |
+| `commands` | 41 | **37** | 49 | 57 |
+
+macOS 15, Apple silicon: wolysh 0.9.0, fish 4.9.3, Bash 5.3.20, zsh 5.9.2.
+Milliseconds, median of 41 runs on a GitHub Actions runner, 2026-12-23
+([samples](results-shells-macos-arm64.json)).
+
+| Job | wolysh | fish | Bash | zsh |
+| --- | ---: | ---: | ---: | ---: |
+| `startup` | **6.6** | 10 | 14 | 9.9 |
+| `first_command` | **11** | 27 | **11** | 15 |
+| `loop` | **40** | 107 | 77 | 79 |
+| `functions` | **30** | 64 | 56 | 110 |
+| `glob` | **47** | 83 | 86 | 91 |
+| `substitution` | 135 | **16** | 186 | 165 |
+| `pipelines` | 152 | **130** | 154 | 176 |
+| `commands` | 321 | **257** | 365 | 330 |
+
+The [Benchmarks workflow](../.github/workflows/benchmarks.yml) runs this on
+clean Linux and macOS machines. To refresh the charts, take both results from
+there, redraw, and check the numbers in the README's alt text. `chart.py` needs
+`fonttools` and the two fonts, which are free under the OFL.
+
+## wolysh and Bash
+
 Build with `zig build -Doptimize=ReleaseFast`, then run:
 
 ```sh
@@ -63,20 +140,6 @@ Use `--iterations`, `--tasks`, and `--workers` to change the workload sizes.
 Inspect the source before extending claims to another workload, architecture,
 or machine. In particular, CPU-bound external tools, disk, and network delays
 can dominate shell overhead.
-
-## The README chart
-
-`results-linux-x86_64.json` holds the last recorded run, and `chart.py` draws
-the README's chart from it. The chart shows every shell workload and leaves out
-the agent ones, whose Bash counterparts do less work. To refresh both:
-
-```sh
-python3 benchmarks/shell_bench.py --runs 81 --json > benchmarks/results-linux-x86_64.json
-python3 benchmarks/chart.py --sans Figtree.ttf --serif SourceSerif4.ttf
-```
-
-`chart.py` needs `fonttools` and the two fonts, which are free under the OFL.
-Check the percentages in the README's alt text afterwards.
 
 ## Interactive latency
 

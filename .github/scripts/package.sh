@@ -11,7 +11,7 @@ mkdir -p "${stage}/examples" "${stage}/assets" "${stage}/docs/releases" "${stage
 install -m 0755 zig-out/bin/wsh "${stage}/wsh"
 install -m 0644 CHANGELOG.md CONTRIBUTING.md LICENSE "${stage}/"
 install -m 0644 examples/config examples/demo.wsh "${stage}/examples/"
-install -m 0644 assets/benchmarks-light.svg assets/benchmarks-dark.svg assets/sheep.png "${stage}/assets/"
+install -m 0644 assets/benchmarks-*.svg assets/sheep.png "${stage}/assets/"
 # The recordings outweigh the shell, so the archived README links to them.
 sed \
   -e "s#(assets/gifs/#(https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/${RELEASE_TAG}/assets/gifs/#" \

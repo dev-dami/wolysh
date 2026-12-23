@@ -6,17 +6,93 @@
 
 <p align="center">
   <b>A developer-first shell, written in Zig.</b><br>
-  Its own readable scripting language, Bash compatibility, and project tools built in.
+  Its own readable scripting language, Bash compatibility, and project tools built in.<br>
+  Now on macOS as well as Linux.
+</p>
+
+<p align="center">
+  <a href="https://github.com/dev-dami/wolysh/releases/latest"><img src="https://img.shields.io/github/v/release/dev-dami/wolysh?style=flat-square&amp;color=d97757" alt="Latest release"></a>
+  <a href="https://github.com/dev-dami/wolysh/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/dev-dami/wolysh/ci.yml?branch=master&amp;style=flat-square&amp;label=tests" alt="Test status"></a>
+  <a href="#install"><img src="https://img.shields.io/badge/macOS-Apple%20silicon%20%7C%20Intel-4a6fa5?style=flat-square&amp;logo=apple&amp;logoColor=white" alt="macOS, Apple silicon and Intel"></a>
+  <a href="#install"><img src="https://img.shields.io/badge/Linux-x86__64-4a6fa5?style=flat-square&amp;logo=linux&amp;logoColor=white" alt="Linux x86_64"></a>
+  <a href="https://ziglang.org"><img src="https://img.shields.io/badge/built%20with-Zig-f7a41d?style=flat-square&amp;logo=zig&amp;logoColor=white" alt="Built with Zig"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/github/license/dev-dami/wolysh?style=flat-square&amp;color=4a6fa5" alt="MIT license"></a>
 </p>
 
 <p align="center">
   <a href="#install">Install</a> ·
+  <a href="#how-fast">Benchmarks</a> ·
   <a href="docs/language.md">Language guide</a> ·
   <a href="docs/agent-workflows.md">Agent workflows</a> ·
   <a href="CHANGELOG.md">Changelog</a>
 </p>
 
 ![A wolysh session: a suggested test command is accepted and run, Tab picks a git branch, a mistyped cd gets a hint, and a for loop runs over the source files](assets/gifs/hero.gif)
+
+## Install
+
+macOS 13 or later (Apple silicon or Intel), or Linux x86_64. One binary, no
+dependencies. Paste this in a terminal (from fish, start `bash` first); it picks
+the build for your machine:
+
+```sh
+v=v0.9.0
+f=wolysh-$v-$(uname -sm | sed 's/Darwin /macos-/; s/Linux /linux-/')
+u=https://github.com/dev-dami/wolysh/releases/download/$v
+curl -fL -O "$u/$f.tar.gz" -O "$u/$f.tar.gz.sha256" &&
+  { sha256sum -c "$f.tar.gz.sha256" 2>/dev/null || shasum -a 256 -c "$f.tar.gz.sha256"; } &&
+  tar -xzf "$f.tar.gz" &&
+  mkdir -p ~/.local/bin &&
+  install -m 0755 "$f/wsh" ~/.local/bin/wsh &&
+  ~/.local/bin/wsh
+```
+
+With `~/.local/bin` on your `PATH`, start it with `wsh` and get new releases with
+`wsh update`.
+
+On a Mac, use the terminal rather than a browser: the builds are not notarised by
+Apple, and macOS refuses to open one a browser downloaded.
+
+<details>
+<summary>Build from source</summary>
+
+Needs Zig 0.16.0.
+
+```sh
+zig build -Doptimize=ReleaseFast --prefix "$HOME/.local"
+~/.local/bin/wsh --version
+```
+
+</details>
+
+## How fast
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/benchmarks-linux-dark.svg">
+  <img src="assets/benchmarks-linux-light.svg" alt="Bar charts of eight jobs in four shells on Linux, in milliseconds, in the order wolysh, fish, Bash, zsh: start and exit 0.5, 1.6, 0.9, 1.1; open a terminal and run a command 8.6, 12, 2.4, 3.1; a 20,000-step loop 23, 74, 42, 44; 10,000 function calls 19, 46, 24, 83; match 5,000 files 10 times 31, 48, 34, 38; 200 command substitutions 33, 9.0, 62, 51; 40 two-program pipelines 31, 33, 37, 42; start 100 programs 41, 37, 49, 57">
+</picture>
+
+Eight jobs all four shells can do, each written in that shell's own syntax.
+wolysh is quickest at five on Linux and four on a Mac.
+
+fish wins command substitution, because it runs `$(echo hi)` without starting a
+process. It also starts programs quicker and, on a Mac, runs pipelines quicker.
+Bash and zsh reach your first command sooner on Linux: 2.4 and 3.1 ms, against
+8.6. On a Mac, wolysh and Bash tie there.
+
+<details>
+<summary><b>The same jobs on a Mac</b> (Apple silicon)</summary>
+<br>
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/benchmarks-macos-dark.svg">
+  <img src="assets/benchmarks-macos-light.svg" alt="Bar charts of eight jobs in four shells on a Mac, in milliseconds, in the order wolysh, fish, Bash, zsh: start and exit 6.6, 10, 14, 9.9; open a terminal and run a command 11, 27, 11, 15; a 20,000-step loop 40, 107, 77, 79; 10,000 function calls 30, 64, 56, 110; match 5,000 files 10 times 47, 83, 86, 91; 200 command substitutions 135, 16, 186, 165; 40 two-program pipelines 152, 130, 154, 176; start 100 programs 321, 257, 365, 330">
+</picture>
+
+</details>
+
+See [every job and result](benchmarks/README.md), or run
+[the script](benchmarks/compare.py) yourself.
 
 ## It finishes your command
 
@@ -83,49 +159,6 @@ Same script, both shells, same bytes. [What still differs](docs/language.md#know
 **Keep a shell between calls**, with its directory and variables.
 
 ![A named session remembers cd src and a variable from one wsh session exec call to the next](assets/gifs/session.gif)
-
-## Install
-
-Linux x86_64. One binary, no dependencies.
-
-```sh
-v=v0.8.0
-curl -fLO "https://github.com/dev-dami/wolysh/releases/download/$v/wolysh-$v-linux-x86_64.tar.gz"
-curl -fLO "https://github.com/dev-dami/wolysh/releases/download/$v/wolysh-$v-linux-x86_64.tar.gz.sha256"
-sha256sum -c "wolysh-$v-linux-x86_64.tar.gz.sha256"
-tar -xzf "wolysh-$v-linux-x86_64.tar.gz"
-mkdir -p ~/.local/bin
-install -m 0755 "wolysh-$v-linux-x86_64/wsh" ~/.local/bin/wsh
-~/.local/bin/wsh
-```
-
-With `~/.local/bin` on your `PATH`, start it with `wsh` and get new releases with
-`wsh update`.
-
-<details>
-<summary>Build from source</summary>
-
-Needs Zig 0.16.0.
-
-```sh
-zig build -Doptimize=ReleaseFast --prefix "$HOME/.local"
-~/.local/bin/wsh --version
-```
-
-</details>
-
-## How fast
-
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="assets/benchmarks-dark.svg">
-  <img src="assets/benchmarks-light.svg" alt="Bar chart of wolysh's time as a percentage of Bash's, lower is better: parallel loops 13%, a 20,000-step loop 24%, parallel commands 34%, startup 62%, background jobs 77%, pipelines 77%, running 100 commands 98%">
-</picture>
-
-The three fastest use wolysh's own syntax and its `parallel` builtin, against the
-Bash you would write by hand. When other programs do most of the work, the shell
-hardly matters. Bash is quicker at starting a detached job: 5 ms, against 12 ms
-for `wsh run -d`, which also keeps the log and exit status.
-[The suite](benchmarks/README.md) has every result.
 
 ## More
 

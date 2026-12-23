@@ -42,6 +42,7 @@ and tests:
 
 ```sh
 python3 benchmarks/shell_bench.py --runs 15
+python3 benchmarks/compare.py
 ```
 
 To compare against a saved release binary, add
