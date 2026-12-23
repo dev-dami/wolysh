@@ -86,16 +86,20 @@ Same script, both shells, same bytes. [What still differs](docs/language.md#know
 
 ## Install
 
-Linux x86_64. One binary, no dependencies.
+Linux and macOS. One binary, no dependencies.
+
+On a Mac, set `p` to `macos-arm64` (Apple silicon) or `macos-x86_64` (Intel), and
+use `shasum -a 256` in place of `sha256sum`.
 
 ```sh
-v=v0.8.0
-curl -fLO "https://github.com/dev-dami/wolysh/releases/download/$v/wolysh-$v-linux-x86_64.tar.gz"
-curl -fLO "https://github.com/dev-dami/wolysh/releases/download/$v/wolysh-$v-linux-x86_64.tar.gz.sha256"
-sha256sum -c "wolysh-$v-linux-x86_64.tar.gz.sha256"
-tar -xzf "wolysh-$v-linux-x86_64.tar.gz"
-mkdir -p ~/.local/bin
-install -m 0755 "wolysh-$v-linux-x86_64/wsh" ~/.local/bin/wsh
+v=v0.9.0
+p=linux-x86_64
+curl -fLO "https://github.com/dev-dami/wolysh/releases/download/$v/wolysh-$v-$p.tar.gz" &&
+  curl -fLO "https://github.com/dev-dami/wolysh/releases/download/$v/wolysh-$v-$p.tar.gz.sha256" &&
+  sha256sum -c "wolysh-$v-$p.tar.gz.sha256" &&
+  tar -xzf "wolysh-$v-$p.tar.gz" &&
+  mkdir -p ~/.local/bin &&
+  install -m 0755 "wolysh-$v-$p/wsh" ~/.local/bin/wsh
 ~/.local/bin/wsh
 ```
 
@@ -118,14 +122,16 @@ zig build -Doptimize=ReleaseFast --prefix "$HOME/.local"
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/benchmarks-dark.svg">
-  <img src="assets/benchmarks-light.svg" alt="Bar chart of wolysh's time as a percentage of Bash's, lower is better: parallel loops 13%, a 20,000-step loop 24%, parallel commands 34%, startup 62%, background jobs 77%, pipelines 77%, running 100 commands 98%">
+  <img src="assets/benchmarks-light.svg" alt="Bar charts of eight jobs in four shells, in milliseconds, in the order wolysh, fish, Bash, zsh: start and exit 0.4, 1.2, 0.7, 0.9; open a terminal and run a command 6.2, 9.6, 1.9, 2.2; a 20,000-step loop 15, 51, 27, 29; 10,000 function calls 13, 31, 16, 58; match 5,000 files 10 times 21, 36, 23, 27; 200 command substitutions 31, 10, 57, 47; 40 two-program pipelines 22, 24, 28, 32; start 100 programs 34, 30, 41, 47">
 </picture>
 
-The three fastest use wolysh's own syntax and its `parallel` builtin, against the
-Bash you would write by hand. When other programs do most of the work, the shell
-hardly matters. Bash is quicker at starting a detached job: 5 ms, against 12 ms
-for `wsh run -d`, which also keeps the log and exit status.
-[The suite](benchmarks/README.md) has every result.
+Eight jobs every one of these shells can do, each written in that shell's own
+syntax. wolysh is quickest at five. fish wins command substitution, because it
+runs `$(echo hi)` without starting a process, and is a little quicker at starting
+programs. Bash and zsh reach your first command sooner. On a Mac wolysh is
+quickest at four, and only Bash beats it to the first command, but fish takes
+pipelines too. See [every job and result](benchmarks/README.md), or run
+[the script](benchmarks/compare.py) yourself.
 
 ## More
 
