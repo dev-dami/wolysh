@@ -50,7 +50,6 @@ OVERSIZED = {
     "query/output_query/recognizer": 850,
     "shell/arith": 850,
     "shell/expand": 750,
-    "shell/shell": 2350,
     "exec/redirect": 850,
 }
 
