@@ -6,7 +6,7 @@ exists today is in [capabilities.md](capabilities.md).
 **The refactor changes no behaviour.** It moves code, cuts wrong-way references
 and adds a check that stops them coming back. New features start after it.
 
-**Done so far:** steps 1 to 4. The rest of this page uses the file names from
+**Done so far:** steps 1 to 5. The rest of this page uses the file names from
 before step 3; [the last table](#where-every-file-went) says where each one is now.
 
 ## The problem

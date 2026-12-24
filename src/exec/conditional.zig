@@ -10,7 +10,8 @@ const glob = @import("../shell/glob.zig");
 const regex = @import("../base/regex.zig");
 const value = @import("../base/value.zig");
 const strict = @import("../shell/strict.zig");
-const test_ops = @import("../builtins/test.zig");
+const test_names = @import("../lang/test_ops.zig");
+const test_ops = @import("test_ops.zig");
 
 const Shell = shellmod.Shell;
 
@@ -87,7 +88,7 @@ fn binary(sh: *Shell, arena: std.mem.Allocator, op: []const u8, lhs_word: ast.Wo
     }
     const rhs = try expand.expandLiteral(sh, arena, rhs_word);
     try trace(sh, arena, negated, &.{ lhs, op, rhs });
-    if (test_ops.isIntegerOp(op)) {
+    if (test_names.isIntegerOp(op)) {
         // Each side is an arithmetic expression: `[[ n+1 -eq 2 ]]`.
         const a = try arith.evaluateExpanded(sh, arena, lhs);
         const b = try arith.evaluateExpanded(sh, arena, rhs);

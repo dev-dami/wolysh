@@ -17,13 +17,11 @@ const value = @import("../base/value.zig");
 const fs = @import("../base/fs.zig");
 const lexer = @import("../lang/lexer.zig");
 const sys = @import("../base/sys.zig");
-const procsub = @import("../exec/procsub.zig");
 const errnoText = @import("../base/errno.zig").errnoText;
 const arrays = @import("arrays.zig");
 const compound = @import("../base/compound.zig");
 const param_ops = @import("param_ops.zig");
 const special_vars = @import("special_vars.zig");
-const prompt = @import("../interactive/prompt.zig");
 
 pub const Error = error{
     UnterminatedSubstitution,
@@ -40,6 +38,10 @@ pub const Error = error{
     /// has been printed.
     UnboundVariable,
 } || std.mem.Allocator.Error;
+
+/// Renders the prompt string of `${name@P}`. Prompts are several layers up, so
+/// `main` installs this.
+pub var render_prompt: ?*const fn (*shell.Shell, std.mem.Allocator, []const u8, []const u8) anyerror![]const u8 = null;
 
 /// Writes an expansion error to the shell's stderr.
 pub fn printError(sh: *const shell.Shell, comptime fmt: []const u8, args: anytype) void {
@@ -480,8 +482,7 @@ pub const Expander = struct {
                 '<', '>' => {
                     if (i + 1 < word.len and word[i + 1] == '(') {
                         const close = findMatching(word, i + 1, '(', ')') orelse return Error.UnterminatedSubstitution;
-                        const direction: procsub.Direction = if (c == '<') .read else .write;
-                        const path = procsub.open(self.sh, self.arena, word[i + 2 .. close], direction) catch |err| switch (err) {
+                        const path = self.openProcsub(word[i + 2 .. close], if (c == '<') .read else .write) catch |err| switch (err) {
                             error.OutOfMemory => return error.OutOfMemory,
                             error.ProcessSubstitutionFailed => {
                                 self.report("cannot start process substitution", word[i .. close + 1]);
@@ -1168,9 +1169,15 @@ pub const Expander = struct {
             .transform => switch (b.word[0]) {
                 'Q' => param_ops.quoteSingle(a, text),
                 'E' => param_ops.expandEscapes(a, text),
-                'P' => prompt.render(self.sh, a, text, b.name) catch |err| switch (err) {
-                    error.OutOfMemory => return error.OutOfMemory,
-                    else => text,
+                'P' => blk: {
+                    const render = render_prompt orelse {
+                        self.report("cannot render a prompt string", b.name);
+                        return error.ExecutionFailed;
+                    };
+                    break :blk render(self.sh, a, text, b.name) catch |err| switch (err) {
+                        error.OutOfMemory => return error.OutOfMemory,
+                        else => text,
+                    };
                 },
                 'U' => param_ops.caseAll(a, text, true),
                 'L' => param_ops.caseAll(a, text, false),
@@ -1313,6 +1320,11 @@ pub const Expander = struct {
             // The allocating writer fails only when allocation does.
             .int, .float, .list, .map => v.renderAlloc(self.arena) catch error.OutOfMemory,
         };
+    }
+
+    fn openProcsub(self: *Expander, list: []const u8, direction: shell.ProcsubDirection) shell.ProcsubError![]const u8 {
+        const open = self.sh.procsub_opener orelse return error.ProcessSubstitutionFailed;
+        return open(self.sh, self.arena, list, direction);
     }
 
     fn substitute(self: *Expander, src: []const u8, quoted: bool) Error!void {

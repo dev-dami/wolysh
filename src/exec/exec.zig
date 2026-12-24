@@ -18,7 +18,6 @@ const command = @import("command.zig");
 const expression = @import("expression.zig");
 const function = @import("function.zig");
 const pipeline = @import("pipeline.zig");
-const session = @import("../interactive/session.zig");
 const strict = @import("../shell/strict.zig");
 const procsub = @import("procsub.zig");
 const conditional = @import("conditional.zig");
@@ -161,7 +160,7 @@ fn runList(sh: *Shell, stmts: []const ast.Stmt, top: ?ast.Tail) u8 {
         if (sh.options.noexec and !sh.interactive) return status;
         status = runStmt(sh, stmt);
         sh.last_status = status;
-        session.checkDirectory(sh);
+        if (sh.directory_check) |check| check(sh);
         if (stopRequested(sh) or sh.break_pending or sh.continue_pending) break;
     }
     return status;
@@ -892,6 +891,7 @@ pub fn install(sh: *Shell) void {
     sh.subst_runner = substitutionRunner;
     sh.trap_runner = runSourceAt;
     procsub.run_source = runSource;
+    sh.procsub_opener = procsub.open;
 }
 
 // --- tests ------------------------------------------------------------------

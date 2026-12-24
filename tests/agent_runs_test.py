@@ -462,6 +462,9 @@ class SessionTests(AgentTestCase):
         self.assertEqual(result.stdout, b"/tmp\n1\nabab\nw\n")
         status = self.wsh("session", "exec", "w", "--", "echo to-err >&2; false")
         self.assertEqual((status.returncode, status.stdout, status.stderr), (1, b"", b"to-err\n"))
+        # A session's shell is not made by main, but has everything main installs.
+        parts = self.ok("session", "exec", "w", "--", "cat <(echo piped); p='\\s'; echo \"${p@P}\"; type -t read; [[ -d / ]] && echo dir")
+        self.assertEqual(parts.stdout, b"piped\nwsh\nbuiltin\ndir\n")
         piped = self.ok("session", "exec", "w", "cat", input=b"from stdin\n")
         self.assertEqual(piped.stdout, b"from stdin\n")
         jobs = self.ok("session", "exec", "w", "--", "sleep 30 > /dev/null 2>&1 & echo started")

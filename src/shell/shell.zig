@@ -28,6 +28,13 @@ const settings = @import("settings.zig");
 /// the otherwise circular dependency between expansion and execution.
 pub const SubstFn = *const fn (*Shell, []const u8, std.mem.Allocator) anyerror![]const u8;
 
+/// `<(list)`: the command reads what `list` writes. `>(list)`: the reverse.
+pub const ProcsubDirection = enum { read, write };
+pub const ProcsubError = error{ProcessSubstitutionFailed} || std.mem.Allocator.Error;
+/// Starts the list of a process substitution and returns the path that stands
+/// for it.
+pub const ProcsubFn = *const fn (*Shell, std.mem.Allocator, []const u8, ProcsubDirection) ProcsubError![]const u8;
+
 pub const Config = struct {
     /// Prompt prefix override; empty means the built-in prompt is used.
     prompt: []const u8 = "",
@@ -368,6 +375,11 @@ pub const Shell = struct {
     settings_path: [:0]const u8 = "",
 
     subst_runner: ?SubstFn = null,
+    /// Installed by `exec.zig`, like `subst_runner`.
+    procsub_opener: ?ProcsubFn = null,
+    /// Checks for a new working directory after each statement, to run `chpwd`.
+    /// Set only while a prompt is running (see `interactive/session.zig`).
+    directory_check: ?*const fn (*Shell) void = null,
 
     pub const max_call_depth = 256;
     pub const max_signal = os.max_signal;

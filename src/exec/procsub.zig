@@ -18,9 +18,6 @@ pub const RunSource = *const fn (*Shell, []const u8) u8;
 /// Runs the substituted list in the child. Installed by `exec.install`.
 pub var run_source: ?RunSource = null;
 
-/// `<(list)`: the command reads what `list` writes. `>(list)`: the reverse.
-pub const Direction = enum { read, write };
-
 const Pending = struct { fd: i32, pid: i32 };
 
 /// The lists are tiny and live as long as the process, so they use the page
@@ -97,10 +94,8 @@ fn child(ctx_ptr: *anyopaque) noreturn {
     linux.exit(payload.run_source(sh, payload.src));
 }
 
-pub const Error = error{ProcessSubstitutionFailed} || std.mem.Allocator.Error;
-
 /// Starts `list` and returns `/dev/fd/N` for the shell's end of its pipe.
-pub fn open(sh: *Shell, arena: std.mem.Allocator, list: []const u8, direction: Direction) Error![]const u8 {
+pub fn open(sh: *Shell, arena: std.mem.Allocator, list: []const u8, direction: shellmod.ProcsubDirection) shellmod.ProcsubError![]const u8 {
     const runner = run_source orelse return error.ProcessSubstitutionFailed;
     var fds: [2]i32 = undefined;
     if (linux.errno(linux.pipe2(&fds, .{ .CLOEXEC = true })) != .SUCCESS) return error.ProcessSubstitutionFailed;

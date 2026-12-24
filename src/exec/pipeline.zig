@@ -14,7 +14,6 @@ const procsub = @import("procsub.zig");
 const subshell = @import("subshell.zig");
 const assign = @import("assign.zig");
 const timing = @import("timing.zig");
-const session = @import("../interactive/session.zig");
 const strict = @import("../shell/strict.zig");
 const node = @import("node.zig");
 const cmdtext = @import("../lang/cmdtext.zig");
@@ -98,7 +97,7 @@ pub fn runChain(sh: *Shell, chain: ast.Pipeline, runtime: Runtime) u8 {
     for (chain.links, 0..) |link, index| {
         if (sh.interrupted) break;
         // `cd dir && make`: chpwd runs before `make`, as it would in zsh.
-        session.checkDirectory(sh);
+        if (sh.directory_check) |check| check(sh);
         const should_run = switch (link.op) {
             .and_ => status == 0,
             .or_ => status != 0,

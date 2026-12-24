@@ -1,17 +1,17 @@
 //! `test` and `[`. Up to four arguments follow the POSIX argument-count rules;
 //! longer expressions use bash's grammar (`!`, `( )`, `-a` binding tighter than
-//! `-o`). The unary and binary primitives are public so `[[ ]]` can share them.
+//! `-o`). The operators themselves are in `exec/test_ops.zig`, shared with `[[ ]]`.
 
 const std = @import("std");
 const set_options = @import("../shell/set_options.zig");
 const linux = @import("../base/os.zig").linux;
 const Ctx = @import("../exec/builtin.zig").Ctx;
+const test_names = @import("../lang/test_ops.zig");
+const test_ops = @import("../exec/test_ops.zig");
 const shellmod = @import("../shell/shell.zig");
 const sys = @import("../base/sys.zig");
 
 const Shell = shellmod.Shell;
-
-pub const IntegerError = error{IntegerExpected};
 
 /// `test EXPR`.
 pub fn run(ctx: Ctx) u8 {
@@ -35,153 +35,6 @@ fn evaluateArgs(ctx: Ctx, args: []const []const u8) u8 {
         return 2;
     };
     return if (result) 0 else 1;
-}
-
-pub fn isUnaryOp(op: []const u8) bool {
-    if (op.len != 2 or op[0] != '-') return false;
-    return std.mem.indexOfScalar(u8, "abcdefghknoprstuvwxzGLNOS", op[1]) != null;
-}
-
-pub fn isBinaryOp(op: []const u8) bool {
-    const ops = [_][]const u8{ "=", "==", "!=", "<", ">", "-nt", "-ot", "-ef", "-eq", "-ne", "-lt", "-le", "-gt", "-ge" };
-    for (ops) |candidate| {
-        if (std.mem.eql(u8, op, candidate)) return true;
-    }
-    return false;
-}
-
-pub fn isIntegerOp(op: []const u8) bool {
-    const ops = [_][]const u8{ "-eq", "-ne", "-lt", "-le", "-gt", "-ge" };
-    for (ops) |candidate| {
-        if (std.mem.eql(u8, op, candidate)) return true;
-    }
-    return false;
-}
-
-/// A decimal integer with optional sign and surrounding whitespace, as bash's
-/// `test` accepts; null when the text is anything else or overflows.
-pub fn parseInteger(text: []const u8) ?i64 {
-    const trimmed = std.mem.trim(u8, text, " \t\n\r\x0b\x0c");
-    var digits = trimmed;
-    if (digits.len > 0 and (digits[0] == '+' or digits[0] == '-')) digits = digits[1..];
-    if (digits.len == 0) return null;
-    for (digits) |c| if (!std.ascii.isDigit(c)) return null;
-    return std.fmt.parseInt(i64, trimmed, 10) catch null;
-}
-
-/// Applies an integer comparison operator (`isIntegerOp`).
-pub fn compareIntegers(op: []const u8, a: i64, b: i64) bool {
-    if (std.mem.eql(u8, op, "-eq")) return a == b;
-    if (std.mem.eql(u8, op, "-ne")) return a != b;
-    if (std.mem.eql(u8, op, "-lt")) return a < b;
-    if (std.mem.eql(u8, op, "-le")) return a <= b;
-    if (std.mem.eql(u8, op, "-gt")) return a > b;
-    if (std.mem.eql(u8, op, "-ge")) return a >= b;
-    unreachable;
-}
-
-/// Evaluates a unary primary (`isUnaryOp`). Only `-t` with a non-integer
-/// operand fails.
-pub fn unary(sh: *const Shell, op: []const u8, operand: []const u8) IntegerError!bool {
-    switch (op[1]) {
-        'z' => return operand.len == 0,
-        'n' => return operand.len != 0,
-        'v' => return sh.getVar(operand) != null or sh.getEnv(operand) != null,
-        'o' => return optionEnabled(sh, operand),
-        't' => {
-            const fd = parseInteger(operand) orelse return error.IntegerExpected;
-            if (fd < 0 or fd > std.math.maxInt(i32)) return false;
-            var termios: linux.termios = undefined;
-            return linux.errno(linux.tcgetattr(@intCast(fd), &termios)) == .SUCCESS;
-        },
-        'r', 'w', 'x' => {
-            var buf: [linux.PATH_MAX]u8 = undefined;
-            const path = pathZ(&buf, operand) orelse return false;
-            const mode: u32 = switch (op[1]) {
-                'r' => 4,
-                'w' => 2,
-                else => 1,
-            };
-            return sys.canAccess(path, mode);
-        },
-        'h', 'L' => {
-            const st = statPath(operand, false) orelse return false;
-            return linux.S.ISLNK(st.mode);
-        },
-        else => {},
-    }
-    const st = statPath(operand, true) orelse return false;
-    return switch (op[1]) {
-        'a', 'e' => true,
-        'f' => linux.S.ISREG(st.mode),
-        'd' => linux.S.ISDIR(st.mode),
-        'b' => linux.S.ISBLK(st.mode),
-        'c' => linux.S.ISCHR(st.mode),
-        'p' => linux.S.ISFIFO(st.mode),
-        'S' => linux.S.ISSOCK(st.mode),
-        's' => st.size > 0,
-        'g' => st.mode & linux.S.ISGID != 0,
-        'u' => st.mode & linux.S.ISUID != 0,
-        'k' => st.mode & linux.S.ISVTX != 0,
-        'O' => st.uid == linux.geteuid(),
-        'G' => st.gid == linux.getegid(),
-        'N' => timeOrder(st.mtime, st.atime) == .gt,
-        else => unreachable,
-    };
-}
-
-/// Evaluates a binary primary (`isBinaryOp`). Integer operators fail on an
-/// operand `parseInteger` rejects.
-pub fn binary(lhs: []const u8, op: []const u8, rhs: []const u8) IntegerError!bool {
-    if (std.mem.eql(u8, op, "=") or std.mem.eql(u8, op, "==")) return std.mem.eql(u8, lhs, rhs);
-    if (std.mem.eql(u8, op, "!=")) return !std.mem.eql(u8, lhs, rhs);
-    if (std.mem.eql(u8, op, "<")) return std.mem.order(u8, lhs, rhs) == .lt;
-    if (std.mem.eql(u8, op, ">")) return std.mem.order(u8, lhs, rhs) == .gt;
-    if (std.mem.eql(u8, op, "-nt") or std.mem.eql(u8, op, "-ot")) {
-        // A file that exists is newer than one that does not.
-        const left = statPath(lhs, true);
-        const right = statPath(rhs, true);
-        const newer = std.mem.eql(u8, op, "-nt");
-        const a = (if (newer) left else right) orelse return false;
-        const b = (if (newer) right else left) orelse return true;
-        return timeOrder(a.mtime, b.mtime) == .gt;
-    }
-    if (std.mem.eql(u8, op, "-ef")) {
-        const a = statPath(lhs, true) orelse return false;
-        const b = statPath(rhs, true) orelse return false;
-        return a.dev_major == b.dev_major and a.dev_minor == b.dev_minor and a.ino == b.ino;
-    }
-    const a = parseInteger(lhs) orelse return error.IntegerExpected;
-    const b = parseInteger(rhs) orelse return error.IntegerExpected;
-    return compareIntegers(op, a, b);
-}
-
-/// `set -o` names that `test -o` can query.
-fn optionEnabled(sh: *const Shell, name: []const u8) bool {
-    return set_options.get(&sh.options, set_options.byName(name) orelse return false);
-}
-
-fn timeOrder(a: linux.statx_timestamp, b: linux.statx_timestamp) std.math.Order {
-    const by_sec = std.math.order(a.sec, b.sec);
-    return if (by_sec != .eq) by_sec else std.math.order(a.nsec, b.nsec);
-}
-
-fn pathZ(buf: []u8, path: []const u8) ?[:0]const u8 {
-    if (path.len == 0 or path.len + 1 > buf.len) return null;
-    if (std.mem.indexOfScalar(u8, path, 0) != null) return null;
-    @memcpy(buf[0..path.len], path);
-    buf[path.len] = 0;
-    return buf[0..path.len :0];
-}
-
-fn statPath(path: []const u8, follow: bool) ?linux.Statx {
-    var buf: [linux.PATH_MAX]u8 = undefined;
-    const z = pathZ(&buf, path) orelse return null;
-    var st: linux.Statx = undefined;
-    const flags: u32 = if (follow) 0 else linux.AT.SYMLINK_NOFOLLOW;
-    const mask = linux.STATX{ .TYPE = true, .MODE = true, .UID = true, .GID = true, .INO = true, .SIZE = true, .ATIME = true, .MTIME = true };
-    if (linux.errno(linux.statx(linux.AT.FDCWD, z.ptr, flags, mask, &st)) != .SUCCESS) return null;
-    return st;
 }
 
 const Evaluator = struct {
@@ -235,7 +88,7 @@ const Evaluator = struct {
     fn two(self: *Evaluator, i: usize) Error!bool {
         const first = self.args[i];
         if (std.mem.eql(u8, first, "!")) return self.args[i + 1].len == 0;
-        if (isUnaryOp(first)) return self.unaryPrimary(first, self.args[i + 1]);
+        if (test_names.isUnaryOp(first)) return self.unaryPrimary(first, self.args[i + 1]);
         return self.fail("{s}: unary operator expected", .{first});
     }
 
@@ -243,7 +96,7 @@ const Evaluator = struct {
         const left = self.args[i];
         const op = self.args[i + 1];
         const right = self.args[i + 2];
-        if (isBinaryOp(op)) return self.binaryPrimary(left, op, right);
+        if (test_names.isBinaryOp(op)) return self.binaryPrimary(left, op, right);
         if (std.mem.eql(u8, op, "-a")) return left.len != 0 and right.len != 0;
         if (std.mem.eql(u8, op, "-o")) return left.len != 0 or right.len != 0;
         if (std.mem.eql(u8, left, "!")) return !try self.two(i + 1);
@@ -295,12 +148,12 @@ const Evaluator = struct {
             return value;
         }
         const first = args[self.pos];
-        if (self.pos + 3 <= args.len and isBinaryOp(args[self.pos + 1])) {
+        if (self.pos + 3 <= args.len and test_names.isBinaryOp(args[self.pos + 1])) {
             const value = try self.binaryPrimary(first, args[self.pos + 1], args[self.pos + 2]);
             self.pos += 3;
             return value;
         }
-        if (self.pos + 2 <= args.len and isUnaryOp(first)) {
+        if (self.pos + 2 <= args.len and test_names.isUnaryOp(first)) {
             const value = try self.unaryPrimary(first, args[self.pos + 1]);
             self.pos += 2;
             return value;
@@ -310,12 +163,12 @@ const Evaluator = struct {
     }
 
     fn unaryPrimary(self: *Evaluator, op: []const u8, operand: []const u8) Error!bool {
-        return unary(self.sh, op, operand) catch self.fail("{s}: integer expression expected", .{operand});
+        return test_ops.unary(self.sh, op, operand) catch self.fail("{s}: integer expression expected", .{operand});
     }
 
     fn binaryPrimary(self: *Evaluator, lhs: []const u8, op: []const u8, rhs: []const u8) Error!bool {
-        return binary(lhs, op, rhs) catch {
-            const bad = if (parseInteger(lhs) == null) lhs else rhs;
+        return test_ops.binary(lhs, op, rhs) catch {
+            const bad = if (test_ops.parseInteger(lhs) == null) lhs else rhs;
             return self.fail("{s}: integer expression expected", .{bad});
         };
     }
@@ -489,11 +342,11 @@ test "errors name the problem" {
 }
 
 test "integer parsing follows test's rules" {
-    try testing.expectEqual(@as(?i64, 5), parseInteger(" 5\n"));
-    try testing.expectEqual(@as(?i64, -5), parseInteger("-5"));
-    try testing.expectEqual(@as(?i64, 5), parseInteger("+5"));
-    try testing.expectEqual(@as(?i64, null), parseInteger("+"));
-    try testing.expectEqual(@as(?i64, null), parseInteger("1_000"));
-    try testing.expectEqual(@as(?i64, null), parseInteger("--5"));
-    try testing.expectEqual(@as(?i64, std.math.minInt(i64)), parseInteger("-9223372036854775808"));
+    try testing.expectEqual(@as(?i64, 5), test_ops.parseInteger(" 5\n"));
+    try testing.expectEqual(@as(?i64, -5), test_ops.parseInteger("-5"));
+    try testing.expectEqual(@as(?i64, 5), test_ops.parseInteger("+5"));
+    try testing.expectEqual(@as(?i64, null), test_ops.parseInteger("+"));
+    try testing.expectEqual(@as(?i64, null), test_ops.parseInteger("1_000"));
+    try testing.expectEqual(@as(?i64, null), test_ops.parseInteger("--5"));
+    try testing.expectEqual(@as(?i64, std.math.minInt(i64)), test_ops.parseInteger("-9223372036854775808"));
 }

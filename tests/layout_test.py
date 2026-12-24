@@ -30,12 +30,6 @@ RANK = {folder: rank for rank, folders in enumerate(LAYERS) for folder in folder
 
 # The importing file, then what it should not import.
 WRONG_WAY = {
-    ("lang/parser", "builtins/test"),
-    ("shell/expand", "exec/procsub"),
-    ("shell/expand", "interactive/prompt"),
-    ("exec/exec", "interactive/session"),
-    ("exec/conditional", "builtins/test"),
-    ("exec/pipeline", "interactive/session"),
     ("runtime/runs", "builtins/out"),
     ("runtime/sessions", "interactive/editor"),
     ("runtime/sessions", "interactive/prompt"),
@@ -46,9 +40,9 @@ WRONG_WAY = {
 # statements, the editor with its vi mode, and the system calls will stay loops,
 # each inside one folder.
 LOOPS = [
-    """exec/builtin exec/node exec/procsub interactive/highlight interactive/prompt shell/arith shell/arrays
-    shell/autoload shell/expand shell/set_options shell/shell shell/special_vars shell/strict""",
-    "exec/exec exec/pipeline exec/redirect interactive/session",
+    """shell/arith shell/arrays shell/autoload shell/expand shell/set_options shell/shell shell/special_vars
+    shell/strict""",
+    "exec/exec exec/pipeline exec/redirect",
     "interactive/editor interactive/vi",
     "base/fs base/os base/os/darwin base/sys",
     "builtins/complete interactive/complete",

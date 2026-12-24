@@ -19,7 +19,7 @@ const std = @import("std");
 const lexer = @import("lexer.zig");
 const ast = @import("ast.zig");
 const compound_assign = @import("../base/compound.zig");
-const test_ops = @import("../builtins/test.zig");
+const test_ops = @import("test_ops.zig");
 const sys = @import("../base/sys.zig");
 
 pub const Error = error{ SyntaxError, OutOfMemory } || std.mem.Allocator.Error;
