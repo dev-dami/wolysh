@@ -2,7 +2,8 @@
 """Keeps the files in src/ in layers. See docs/architecture/refactor-plan.md.
 
 Each folder is a layer. A file may import its own folder or a lower one, never a
-higher one.
+higher one. A file `x.zig` with a folder `x/` beside it is one module: the file is
+its front door, and the folder holds its parts.
 
 LOOPS and OVERSIZED list what breaks the other rules today. They may only shrink:
 an entry that is no longer needed fails the test until it is removed.
@@ -36,7 +37,7 @@ LOOPS = [
     shell/strict""",
     "exec/exec exec/pipeline exec/redirect",
     "interactive/editor interactive/vi",
-    "base/fs base/os base/os/darwin base/sys",
+    "base/fs base/os base/sys",
 ]
 
 # Files with more code than MAX_LINES, tests not counted, and the most each may
@@ -45,7 +46,6 @@ LOOPS = [
 MAX_LINES = 700
 OVERSIZED = {
     "base/os/darwin": 1050,
-    "base/proc": 1150,
     "base/regex": 1050,
     "lang/lexer": 950,
     "lang/parser": 1950,
@@ -54,7 +54,6 @@ OVERSIZED = {
     "shell/expand": 2150,
     "shell/history": 1450,
     "shell/shell": 2350,
-    "exec/exec": 1000,
     "exec/pipeline": 900,
     "exec/redirect": 850,
     "builtins/builtins": 1150,
@@ -62,7 +61,6 @@ OVERSIZED = {
     "builtins/read": 750,
     "interactive/complete": 3100,
     "interactive/editor": 2800,
-    "main": 800,
 }
 
 
@@ -93,6 +91,13 @@ def folder_of(name):
 
 def allowed(importer, imported):
     return importer == imported or RANK[imported] < RANK[importer]
+
+
+def module_of(name, names):
+    """`a/b/c` is a part of the module `a/b` when there is a file `a/b` too."""
+    while (parent := os.path.dirname(name)) in names:
+        name = parent
+    return name
 
 
 def loops(edges):
@@ -145,6 +150,10 @@ class ReadingTests(unittest.TestCase):
             code = "const c = 1;\n" + block + "const testing = 2;\n"
             self.assertEqual(without_tests(without_comments(code)), "const c = 1;\nconst testing = 2;\n")
 
+    def test_parts_belong_to_the_file_beside_their_folder(self):
+        names = {"a/b", "a/b/c", "a/d/e", "main"}
+        self.assertEqual({name: module_of(name, names) for name in names}, {"a/b": "a/b", "a/b/c": "a/b", "a/d/e": "a/d/e", "main": "main"})
+
     def test_loops_are_found(self):
         edges = {"a": {"b"}, "b": {"c"}, "c": {"a"}, "d": {"a"}, "e": {"f"}, "f": {"e"}, "g": set()}
         self.assertEqual(loops(edges), {frozenset("abc"), frozenset("ef")})
@@ -174,9 +183,20 @@ class LayoutTests(unittest.TestCase):
         edges = {
             name: imports(name, without_tests(text)) & self.sources.keys() - {name} for name, text in self.sources.items()
         }
-        found = sorted(" ".join(sorted(loop)) for loop in loops(edges))
+        module = {name: module_of(name, edges) for name in edges}
+        between = {}
+        for name, imported in edges.items():
+            between.setdefault(module[name], set()).update({module[other] for other in imported} - {module[name]})
+        found = sorted(" ".join(sorted(loop)) for loop in loops(between))
         known = sorted(" ".join(loop.split()) for loop in LOOPS)
         self.assertEqual(found, known, "a new loop must go; a loop that shrank or went must be updated in LOOPS")
+        # The parts of a struct's module import the struct, which holds their functions.
+        within = {
+            name: {other for other in imported if module[other] == module[name] and other != module[name]}
+            for name, imported in edges.items()
+            if name != module[name]
+        }
+        self.assertEqual([sorted(loop) for loop in loops(within)], [], "the parts of a module must not import each other in a loop")
 
     def test_files_stay_small(self):
         sizes = {name: without_tests(text).count("\n") for name, text in self.sources.items()}

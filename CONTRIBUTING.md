@@ -54,7 +54,10 @@ one, never a higher one. From high to low:
 | `base` | system calls, files, clock, processes, text helpers |
 
 `context` and `runtime` may not import each other, nor may `lang` and `query`.
-A file holds at most 700 lines of code, not counting tests.
+A file holds at most 700 lines of code, not counting tests. To split a larger
+one, put its parts in a folder of the same name: `history.zig` stays the file
+others import, and `history/` holds its parts. The parts must not import each
+other in a loop.
 
 `python3 tests/layout_test.py` checks all this in under a second, without a
 build. It lists the files that still break a rule. Remove a file from the list
