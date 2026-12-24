@@ -11,6 +11,10 @@ set -eu
 main() {
   repo=https://github.com/dev-dami/wolysh
   dir=${WSH_INSTALL_DIR:-$HOME/.local/bin}
+  case $dir in
+    /*) ;;
+    *) dir=$PWD/$dir ;;
+  esac
 
   case $(uname -sm) in
     'Linux x86_64') machine=linux-x86_64 ;;
@@ -47,7 +51,8 @@ main() {
   tar -xzf "$name.tar.gz"
   mkdir -p "$dir"
   install -m 0755 "$name/wsh" "$dir/wsh"
-  echo "Installed $("$dir/wsh" --version) in $dir"
+  installed=$("$dir/wsh" --version) || fail "$dir/wsh was installed but doesn't run"
+  echo "Installed $installed in $dir"
 
   case :$PATH: in
     *":$dir:"*) echo 'Start it with: wsh' ;;

@@ -46,9 +46,8 @@ class InstallTests(unittest.TestCase):
             file.write(text)
         os.chmod(path, 0o755)
 
-    def serve(self, machine, checksum=None):
+    def serve(self, machine, checksum=None, wsh=b"#!/bin/sh\necho wolysh 1.2.3\n"):
         name = f"wolysh-v1.2.3-{machine}"
-        wsh = b"#!/bin/sh\necho wolysh 1.2.3\n"
         archive = os.path.join(self.served, f"{name}.tar.gz")
         with tarfile.open(archive, "w:gz") as tar:
             entry = tarfile.TarInfo(f"{name}/wsh")
@@ -68,6 +67,7 @@ class InstallTests(unittest.TestCase):
                 capture_output=True,
                 text=True,
                 timeout=30,
+                cwd=self.home,
                 env={
                     "PATH": f"{self.bin}:{os.environ['PATH']}",
                     "HOME": self.home,
@@ -100,6 +100,19 @@ class InstallTests(unittest.TestCase):
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertTrue(done.stdout.endswith("Start it with: wsh\n"), done.stdout)
         self.assertFalse(os.path.exists(self.installed()))
+
+    def test_a_relative_folder_is_kept(self):
+        self.serve("linux-x86_64")
+        done = self.install(WSH_INSTALL_DIR="tools/bin")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertTrue(os.access(os.path.join(self.home, "tools/bin/wsh"), os.X_OK))
+
+    def test_a_binary_that_does_not_run_is_reported(self):
+        self.serve("linux-x86_64", wsh=b"#!/bin/sh\nexit 1\n")
+        done = self.install()
+        self.assertEqual(done.returncode, 1)
+        self.assertIn("doesn't run", done.stderr)
+        self.assertNotIn("Installed", done.stdout)
 
     def test_nothing_is_installed_when_something_is_wrong(self):
         self.serve("linux-x86_64", checksum="0" * 64)

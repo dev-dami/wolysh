@@ -16,7 +16,9 @@ install -m 0644 assets/benchmarks-*.svg assets/sheep.png "${stage}/assets/"
 sed \
   -e "s#(assets/gifs/#(https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/${RELEASE_TAG}/assets/gifs/#" \
   -e "s#(docs/gifs)#(https://github.com/${GITHUB_REPOSITORY}/tree/${RELEASE_TAG}/docs/gifs)#" \
-  -e "s#(\(src/[a-z]*\|install.sh\|docs/architecture/[^)]*\))#(https://github.com/${GITHUB_REPOSITORY}/blob/${RELEASE_TAG}/\1)#g" \
+  -e "s#(src/#(https://github.com/${GITHUB_REPOSITORY}/blob/${RELEASE_TAG}/src/#g" \
+  -e "s#(install.sh#(https://github.com/${GITHUB_REPOSITORY}/blob/${RELEASE_TAG}/install.sh#g" \
+  -e "s#(docs/architecture/#(https://github.com/${GITHUB_REPOSITORY}/blob/${RELEASE_TAG}/docs/architecture/#g" \
   README.md > "${stage}/README.md"
 install -m 0644 docs/language.md docs/agent-workflows.md "${stage}/docs/"
 notes_file="docs/releases/${RELEASE_TAG}.md"
