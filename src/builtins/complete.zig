@@ -6,7 +6,10 @@
 
 const std = @import("std");
 const Ctx = @import("../exec/builtin.zig").Ctx;
-const completion = @import("../interactive/complete.zig");
+
+/// Appends the candidates a specification produces for a word. Completion is a
+/// layer up, so `main` installs this.
+pub var generate: ?*const fn (*Shell, std.mem.Allocator, Spec, []const u8, *std.ArrayList([]const u8)) anyerror!void = null;
 
 pub const Actions = struct {
     alias: bool = false,
@@ -414,7 +417,11 @@ pub fn runCompgen(ctx: Ctx) u8 {
     const arena = arena_state.allocator();
 
     var candidates: std.ArrayList([]const u8) = .empty;
-    completion.generate(ctx.sh, arena, parsed.spec, .{ .word = word }, &candidates) catch {
+    const run = generate orelse {
+        ctx.err("wsh: compgen: completion is not installed\n");
+        return 1;
+    };
+    run(ctx.sh, arena, parsed.spec, word, &candidates) catch {
         ctx.err("wsh: compgen: out of memory\n");
         return 1;
     };
@@ -580,6 +587,7 @@ test "complete rejects what it does not support" {
 }
 
 test "compgen generates words and actions" {
+    @import("../interactive/complete.zig").install();
     var sh = try testShell();
     defer sh.deinit();
 

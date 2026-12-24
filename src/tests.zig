@@ -16,8 +16,9 @@ test {
     _ = @import("shell/autoload.zig");
     _ = @import("base/fuzzy.zig");
     _ = @import("query/output_query.zig");
+    _ = @import("query/log_args.zig");
     _ = @import("builtins/out.zig");
-    _ = @import("builtins/ports.zig");
+    _ = @import("context/ports.zig");
     _ = @import("exec/command_suggest.zig");
     _ = @import("base/gitbranch.zig");
     _ = @import("shell/history.zig");

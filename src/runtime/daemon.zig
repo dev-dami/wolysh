@@ -25,44 +25,6 @@ const sessions = @import("sessions.zig");
 
 const Context = state.Context;
 
-/// A request from a client. Which fields matter depends on `op`.
-pub const Request = struct {
-    op: []const u8,
-    name: ?[]const u8 = null,
-    source: ?[]const u8 = null,
-    cwd: ?[]const u8 = null,
-    env: ?[]const []const u8 = null,
-    rows: ?u16 = null,
-    cols: ?u16 = null,
-    signal: ?[]const u8 = null,
-};
-
-pub const SessionInfo = struct {
-    name: []const u8,
-    pid: i32,
-    cwd: []const u8,
-    created_ms: i64,
-    last_used_ms: i64,
-    busy: bool,
-};
-
-pub const Reply = struct {
-    ok: bool,
-    @"error": ?[]const u8 = null,
-    status: ?u8 = null,
-    sessions: ?[]const SessionInfo = null,
-};
-
-/// A message from a host to the daemon. `done` ends a routed request or a
-/// command typed at the attached terminal (which `busy` starts), `cwd`
-/// reports a new directory, and `relay` brings the socket of the session's
-/// terminal relay, which takes later attaches. Every message refreshes the
-/// session's idle clock.
-pub const HostMessage = struct {
-    op: []const u8,
-    cwd: ?[]const u8 = null,
-};
-
 /// Default idle time before the daemon exits: 10 minutes, or
 /// `WSH_DAEMON_IDLE` seconds.
 const default_idle_s: i64 = 600;
@@ -331,7 +293,7 @@ fn hostMessage(self: *Daemon, session: *Session) bool {
     const arena = arena_state.allocator();
     var frame = (wire.recv(session.ctl, arena) catch return false) orelse return false;
     defer frame.closeFds();
-    const message = wire.parseJson(HostMessage, arena, frame.body) orelse return true;
+    const message = wire.parseJson(wire.HostMessage, arena, frame.body) orelse return true;
     if (message.cwd) |cwd| setCwd(self, arena, session, cwd);
     // Any report shows the session in use.
     session.last_used_ms = clock.nowMs();
@@ -399,7 +361,7 @@ fn stopSession(self: *Daemon, arena: std.mem.Allocator, session: *Session) bool 
     return true;
 }
 
-fn reply(conn: i32, arena: std.mem.Allocator, value: Reply) void {
+fn reply(conn: i32, arena: std.mem.Allocator, value: wire.Reply) void {
     _ = wire.sendJson(conn, arena, value, &.{});
 }
 
@@ -418,7 +380,7 @@ fn handleClient(self: *Daemon, conn: i32) bool {
     wire.setReceiveTimeout(conn, 5000);
     var frame = (wire.recv(conn, arena) catch return false) orelse return false;
     defer frame.closeFds();
-    const req = wire.parseJson(Request, arena, frame.body) orelse {
+    const req = wire.parseJson(wire.Request, arena, frame.body) orelse {
         reply(conn, arena, .{ .ok = false, .@"error" = "malformed request" });
         return false;
     };
@@ -491,7 +453,7 @@ fn handleClient(self: *Daemon, conn: i32) bool {
 }
 
 fn listSessions(self: *Daemon, conn: i32, arena: std.mem.Allocator) void {
-    var infos: std.ArrayList(SessionInfo) = .empty;
+    var infos: std.ArrayList(wire.SessionInfo) = .empty;
     for (self.sessions.items) |session| {
         if (session.dying or session.ended) continue;
         infos.append(arena, .{
@@ -503,8 +465,8 @@ fn listSessions(self: *Daemon, conn: i32, arena: std.mem.Allocator) void {
             .busy = session.busy != 0,
         }) catch return;
     }
-    std.mem.sort(SessionInfo, infos.items, {}, struct {
-        fn lessThan(_: void, a: SessionInfo, b: SessionInfo) bool {
+    std.mem.sort(wire.SessionInfo, infos.items, {}, struct {
+        fn lessThan(_: void, a: wire.SessionInfo, b: wire.SessionInfo) bool {
             return std.mem.lessThan(u8, a.name, b.name);
         }
     }.lessThan);
@@ -521,7 +483,7 @@ fn writeSessionMeta(self: *Daemon, arena: std.mem.Allocator, session: *Session) 
     if (atomic_file.publishUnsynced(arena, meta_path, meta)) session.meta_dirty = false;
 }
 
-fn newSession(self: *Daemon, conn: i32, arena: std.mem.Allocator, name: []const u8, req: Request) void {
+fn newSession(self: *Daemon, conn: i32, arena: std.mem.Allocator, name: []const u8, req: wire.Request) void {
     if (self.find(name) != null) return reply(conn, arena, .{ .ok = false, .@"error" = "already exists" });
     const cwd = req.cwd orelse "/";
     const cwd_z = arena.dupeZ(u8, cwd) catch return;

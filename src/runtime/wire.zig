@@ -14,6 +14,44 @@ pub const max_frame: u32 = 16 << 20;
 /// The most descriptors one frame carries: a connection and three stdio.
 pub const max_fds = 4;
 
+/// A request from a client. Which fields matter depends on `op`.
+pub const Request = struct {
+    op: []const u8,
+    name: ?[]const u8 = null,
+    source: ?[]const u8 = null,
+    cwd: ?[]const u8 = null,
+    env: ?[]const []const u8 = null,
+    rows: ?u16 = null,
+    cols: ?u16 = null,
+    signal: ?[]const u8 = null,
+};
+
+pub const SessionInfo = struct {
+    name: []const u8,
+    pid: i32,
+    cwd: []const u8,
+    created_ms: i64,
+    last_used_ms: i64,
+    busy: bool,
+};
+
+pub const Reply = struct {
+    ok: bool,
+    @"error": ?[]const u8 = null,
+    status: ?u8 = null,
+    sessions: ?[]const SessionInfo = null,
+};
+
+/// A message from a host to the daemon. `done` ends a routed request or a
+/// command typed at the attached terminal (which `busy` starts), `cwd`
+/// reports a new directory, and `relay` brings the socket of the session's
+/// terminal relay, which takes later attaches. Every message refreshes the
+/// session's idle clock.
+pub const HostMessage = struct {
+    op: []const u8,
+    cwd: ?[]const u8 = null,
+};
+
 pub const FrameError = error{ FrameTooLarge, Truncated, ReadFailed } || std.mem.Allocator.Error;
 
 fn header(len: usize) [4]u8 {
@@ -372,8 +410,8 @@ test "frames and descriptors cross a socket pair" {
 
     var first = (try recv(pair[1], arena)).?;
     try testing.expectEqual(@as(usize, 1), first.fd_count);
-    const Request = struct { op: []const u8, name: ?[]const u8 = null, source: ?[]const u8 = null };
-    const request = parseJson(Request, arena, first.body).?;
+    const Sample = struct { op: []const u8, name: ?[]const u8 = null, source: ?[]const u8 = null };
+    const request = parseJson(Sample, arena, first.body).?;
     try testing.expectEqualStrings("exec", request.op);
     try testing.expectEqualStrings("w", request.name.?);
     try testing.expect(request.source == null);

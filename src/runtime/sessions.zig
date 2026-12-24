@@ -19,19 +19,16 @@ const proc = @import("../base/proc.zig");
 const exec = @import("../exec/exec.zig");
 const strict = @import("../shell/strict.zig");
 const Shell = @import("../shell/shell.zig").Shell;
-const editor_mod = @import("../interactive/editor.zig");
-const prompt = @import("../interactive/prompt.zig");
 const term = @import("../base/term.zig");
 const clock = @import("../base/clock.zig");
 const state = @import("state.zig");
 const wire = @import("wire.zig");
 const pty = @import("pty.zig");
 const runs = @import("runs.zig");
-const daemon = @import("daemon.zig");
 
 const Context = state.Context;
-const Request = daemon.Request;
-const Reply = daemon.Reply;
+const Request = wire.Request;
+const Reply = wire.Reply;
 
 const usage =
     \\usage: session new NAME
@@ -50,6 +47,29 @@ const ended_status: u8 = 125;
 
 /// Ctrl-\ followed by `d` detaches from `session attach`.
 const detach_prefix: u8 = 0x1c;
+
+/// The line editor of a session's terminal. It is a layer up, so `main`
+/// installs it (see `interactive/attached.zig`).
+pub const Prompt = struct {
+    /// Starts editing on `tty`. The editor lasts as long as the terminal, so a
+    /// line typed when a request interrupts the prompt comes back after it.
+    open: *const fn (sh: *Shell, tty: i32) void,
+    /// Shows the prompt of session `name` and reads one command.
+    read: *const fn (sh: *Shell, name: []const u8) Input,
+    close: *const fn () void,
+
+    pub const Input = union(enum) {
+        command: []const u8,
+        /// An empty line, or one given up with Ctrl-C.
+        nothing,
+        /// A request from the daemon is waiting.
+        woken,
+        /// Ctrl-D on an empty line, or the terminal is gone.
+        end,
+    };
+};
+
+pub var prompt: ?Prompt = null;
 
 pub fn command(ctx: Context, argv: []const []const u8) u8 {
     if (argv.len < 2) return usageError(ctx);
@@ -485,6 +505,7 @@ const Ring = struct {
 /// first attach it also keeps a terminal and a prompt on it for the rest of
 /// its life; requests from the daemon interrupt the prompt.
 pub fn host(gpa: std.mem.Allocator, ctl: i32, name: []const u8, cwd: []const u8, env: []const []const u8) noreturn {
+    const editing = prompt orelse linux.exit(1);
     _ = sys.setsid();
     state.nullStdio();
     var arena_state = std.heap.ArenaAllocator.init(gpa);
@@ -515,13 +536,10 @@ pub fn host(gpa: std.mem.Allocator, ctl: i32, name: []const u8, cwd: []const u8,
     term.wake_fd = ctl;
 
     var tty: i32 = -1;
-    // One editor for the terminal's life, so a line typed when a request
-    // interrupts the prompt comes back after it.
-    var editor: editor_mod.Editor = undefined;
     while (!sh.should_exit) {
         if (tty >= 0) {
-            if (repl(&sh, &editor, tty, name, ctl) == .hangup) {
-                closeTerminal(&sh, &editor, tty);
+            if (repl(&sh, editing, tty, name, ctl) == .hangup) {
+                closeTerminal(&sh, editing, tty);
                 tty = -1;
             }
             if (sh.should_exit) break;
@@ -538,9 +556,9 @@ pub fn host(gpa: std.mem.Allocator, ctl: i32, name: []const u8, cwd: []const u8,
         } else if (eql(op, "attach") and frame.fd_count >= 1) {
             // The relay of an older terminal is gone, or the daemon would
             // have sent the attach there.
-            if (tty >= 0) closeTerminal(&sh, &editor, tty);
+            if (tty >= 0) closeTerminal(&sh, editing, tty);
             tty = openTerminal(&sh, arena, ctl, frame.fds[0], req.?.rows orelse 24, req.?.cols orelse 80);
-            if (tty >= 0) editor = editor_mod.Editor.init(&sh, tty, tty);
+            if (tty >= 0) editing.open(&sh, tty);
             reportDone(&sh, arena, ctl);
         } else reportDone(&sh, arena, ctl);
     }
@@ -551,7 +569,7 @@ pub fn host(gpa: std.mem.Allocator, ctl: i32, name: []const u8, cwd: []const u8,
 
 /// Tells the daemon a request is finished, with the directory it left.
 fn reportDone(sh: *Shell, arena: std.mem.Allocator, ctl: i32) void {
-    _ = wire.sendJson(ctl, arena, daemon.HostMessage{ .op = "done", .cwd = sh.cwd }, &.{});
+    _ = wire.sendJson(ctl, arena, wire.HostMessage{ .op = "done", .cwd = sh.cwd }, &.{});
 }
 
 fn hostExec(sh: *Shell, arena: std.mem.Allocator, ctl: i32, fds: []const i32, source: []const u8, tty: i32) void {
@@ -608,7 +626,7 @@ fn openTerminal(sh: *Shell, arena: std.mem.Allocator, ctl: i32, conn: i32, rows:
     if (linux.errno(rc) == .SUCCESS) _ = proc.waitPid(@intCast(rc), 0);
     _ = linux.close(pair.master);
     _ = linux.close(channel[1]);
-    _ = wire.sendJson(ctl, arena, daemon.HostMessage{ .op = "relay" }, &.{channel[0]});
+    _ = wire.sendJson(ctl, arena, wire.HostMessage{ .op = "relay" }, &.{channel[0]});
     _ = linux.close(channel[0]);
 
     const controlling = pty.makeControlling(pair.slave);
@@ -625,8 +643,8 @@ fn openTerminal(sh: *Shell, arena: std.mem.Allocator, ctl: i32, conn: i32, rows:
     return tty;
 }
 
-fn closeTerminal(sh: *Shell, editor: *editor_mod.Editor, tty: i32) void {
-    editor.deinit();
+fn closeTerminal(sh: *Shell, editing: Prompt, tty: i32) void {
+    editing.close();
     if (sh.job_control) pty.releaseControlling(tty);
     sh.interactive = false;
     sh.job_control = false;
@@ -640,43 +658,36 @@ const ReplEnd = enum { request, hangup };
 /// The attached shell's prompt loop. It returns when the daemon has a
 /// request (the prompt comes back after it), when the terminal is gone, or
 /// when a command runs `exit`.
-fn repl(sh: *Shell, editor: *editor_mod.Editor, tty: i32, name: []const u8, ctl: i32) ReplEnd {
-    var prompt_text: std.Io.Writer.Allocating = .init(sh.gpa);
-    defer prompt_text.deinit();
+fn repl(sh: *Shell, editing: Prompt, tty: i32, name: []const u8, ctl: i32) ReplEnd {
     while (!sh.should_exit) {
         sh.resetLineArena();
         sh.reapJobs();
         sh.notifyFinishedJobs(2);
         sh.interrupted = false;
-        prompt_text.writer.end = 0;
-        prompt_text.writer.print("[{s}] ", .{name}) catch {};
-        prompt.write(&prompt_text.writer, sh) catch {};
-        const full = prompt_text.writer.buffered();
-        const last_line = if (std.mem.lastIndexOfScalar(u8, full, '\n')) |newline| newline + 1 else 0;
-        // A resumed line is still on screen under the earlier prompt lines.
-        if (!editor.woken) sys.writeStr(2, full[0..last_line]);
-        const source = editor.readCommand(full[last_line..], exec.isComplete, prompt.writeContinuation) orelse {
-            if (editor.woken or term.wakePending()) return .request;
-            if (hungUp(tty)) return .hangup;
-            // Ctrl-D on an empty line: the session stays, as it does when
-            // the client detaches.
-            sys.writeStr(2, "wsh: session: type `exit` to end the session, or Ctrl-\\ then d to detach\n");
-            continue;
+        const source = switch (editing.read(sh, name)) {
+            .command => |line| line,
+            .nothing => continue,
+            .woken => return .request,
+            .end => {
+                if (hungUp(tty)) return .hangup;
+                // Ctrl-D on an empty line: the session stays, as it does when
+                // the client detaches.
+                sys.writeStr(2, "wsh: session: type `exit` to end the session, or Ctrl-\\ then d to detach\n");
+                continue;
+            },
         };
-        sh.interrupted = false;
-        if (editor.interrupted or source.len == 0) continue;
         _ = sh.hist.record(sh.gpa, source, .{}) catch null;
         // A command typed at the terminal keeps the session busy, so idle
         // cleanup never stops it, even after the client detaches.
         var arena_state = std.heap.ArenaAllocator.init(sh.gpa);
         defer arena_state.deinit();
-        _ = wire.sendJson(ctl, arena_state.allocator(), daemon.HostMessage{ .op = "busy" }, &.{});
+        _ = wire.sendJson(ctl, arena_state.allocator(), wire.HostMessage{ .op = "busy" }, &.{});
         _ = exec.runSource(sh, source);
         if (sh.interrupted) {
             sh.last_status = 130;
             sys.writeStr(2, "\n");
         }
-        _ = wire.sendJson(ctl, arena_state.allocator(), daemon.HostMessage{ .op = "done", .cwd = sh.cwd }, &.{});
+        _ = wire.sendJson(ctl, arena_state.allocator(), wire.HostMessage{ .op = "done", .cwd = sh.cwd }, &.{});
     }
     _ = strict.finish(sh, sh.exit_code);
     return .request;

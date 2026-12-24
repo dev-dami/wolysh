@@ -4,7 +4,7 @@
 Each folder is a layer. A file may import its own folder or a lower one, never a
 higher one.
 
-WRONG_WAY, LOOPS and OVERSIZED list what breaks the rules today. They may only shrink:
+LOOPS and OVERSIZED list what breaks the other rules today. They may only shrink:
 an entry that is no longer needed fails the test until it is removed.
 
 It reads the sources as text and needs no build."""
@@ -28,14 +28,6 @@ LAYERS = [
 ]
 RANK = {folder: rank for rank, folders in enumerate(LAYERS) for folder in folders}
 
-# The importing file, then what it should not import.
-WRONG_WAY = {
-    ("runtime/runs", "builtins/out"),
-    ("runtime/sessions", "interactive/editor"),
-    ("runtime/sessions", "interactive/prompt"),
-    ("builtins/complete", "interactive/complete"),
-}
-
 # Files that import each other in a loop. The language core, the running of
 # statements, the editor with its vi mode, and the system calls will stay loops,
 # each inside one folder.
@@ -45,8 +37,6 @@ LOOPS = [
     "exec/exec exec/pipeline exec/redirect",
     "interactive/editor interactive/vi",
     "base/fs base/os base/os/darwin base/sys",
-    "builtins/complete interactive/complete",
-    "runtime/daemon runtime/sessions",
 ]
 
 # Files with more code than MAX_LINES, tests not counted, and the most each may
@@ -71,7 +61,6 @@ OVERSIZED = {
     "runtime/runs": 1350,
     "runtime/sessions": 950,
     "builtins/builtins": 1150,
-    "builtins/out": 950,
     "builtins/printf": 1000,
     "builtins/read": 750,
     "interactive/complete": 3100,
@@ -182,9 +171,7 @@ class LayoutTests(unittest.TestCase):
             for imported in imports(name, without_tests(text))
             if imported in self.sources and not allowed(folder_of(name), folder_of(imported))
         }
-        new = [f"{a} imports {b}" for a, b in sorted(wrong - WRONG_WAY)]
-        self.assertEqual(new, [], "a file may only import its own folder or a lower one")
-        self.assertEqual(sorted(WRONG_WAY - wrong), [], "fixed; remove these from WRONG_WAY")
+        self.assertEqual([f"{a} imports {b}" for a, b in sorted(wrong)], [], "a file may only import its own folder or a lower one")
 
     def test_no_new_import_loops(self):
         edges = {

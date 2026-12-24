@@ -1663,10 +1663,19 @@ fn programmable(sh: *Shell, arena: Allocator, line: []const u8, cursor: usize, c
     return !opts.nosort;
 }
 
+/// Gives `compgen` the same candidates as Tab.
+pub fn install() void {
+    compspec.generate = generateWord;
+}
+
+fn generateWord(sh: *Shell, arena: Allocator, spec: Spec, word: []const u8, out: *std.ArrayList([]const u8)) anyerror!void {
+    return generate(sh, arena, spec, .{ .word = word }, out);
+}
+
 /// The candidates a specification produces for `request.word`, in bash's
 /// order: actions, `-G`, `-W`, `-F`, `-C`, then the `-X` filter and the
 /// `-P`/`-S` affixes. Shared by Tab and `compgen`.
-pub fn generate(sh: *Shell, arena: Allocator, spec: Spec, request: Request, out: *std.ArrayList([]const u8)) !void {
+fn generate(sh: *Shell, arena: Allocator, spec: Spec, request: Request, out: *std.ArrayList([]const u8)) !void {
     const word = request.word;
     const actions = spec.actions;
     var generated: std.ArrayList([]const u8) = .empty;

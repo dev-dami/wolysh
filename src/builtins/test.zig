@@ -3,13 +3,11 @@
 //! `-o`). The operators themselves are in `exec/test_ops.zig`, shared with `[[ ]]`.
 
 const std = @import("std");
-const set_options = @import("../shell/set_options.zig");
 const linux = @import("../base/os.zig").linux;
 const Ctx = @import("../exec/builtin.zig").Ctx;
 const test_names = @import("../lang/test_ops.zig");
 const test_ops = @import("../exec/test_ops.zig");
 const shellmod = @import("../shell/shell.zig");
-const sys = @import("../base/sys.zig");
 
 const Shell = shellmod.Shell;
 

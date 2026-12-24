@@ -26,8 +26,7 @@ const atomic_file = @import("../base/atomic_file.zig");
 const state = @import("state.zig");
 const wire = @import("wire.zig");
 const pty = @import("pty.zig");
-const out_builtin = @import("../builtins/out.zig");
-const Shell = @import("../shell/shell.zig").Shell;
+const log_query = @import("../query/log_query.zig");
 
 const Context = state.Context;
 
@@ -1109,15 +1108,7 @@ const Query = struct {
         if (json) argv.append(arena, "--json") catch return 1;
         argv.appendSlice(arena, &.{ "--file", log_path }) catch return 1;
 
-        // On the CLI fast path there is no shell; `out` only needs one for
-        // its allocator and environment, so a bare one will do.
-        var bare: ?Shell = null;
-        defer if (bare) |*sh| sh.deinit();
-        const sh = ctx.sh orelse blk: {
-            bare = Shell.initBare(ctx.gpa) catch return 1;
-            break :blk &bare.?;
-        };
-        return out_builtin.run(.{ .sh = sh, .argv = argv.items, .stdin = ctx.stdin, .stdout = ctx.stdout, .stderr = ctx.stderr });
+        return log_query.run(.{ .gpa = ctx.gpa, .argv = argv.items, .stdin = ctx.stdin, .stdout = ctx.stdout, .stderr = ctx.stderr });
     }
 };
 
