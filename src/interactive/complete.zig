@@ -19,6 +19,7 @@ const os = @import("../os.zig");
 const linux = os.linux;
 const posix = std.posix;
 const shellmod = @import("../shell.zig");
+const validName = @import("../base/names.zig").validName;
 const builtins = @import("../builtins.zig");
 const compspec = @import("../builtins/complete.zig");
 const fs = @import("../fs.zig");
@@ -301,7 +302,7 @@ fn isCommandPrefix(word: []const u8) bool {
 
 fn isAssignment(word: []const u8) bool {
     const eq = std.mem.indexOfScalar(u8, word, '=') orelse return false;
-    return eq > 0 and builtins.validName(word[0..eq]);
+    return eq > 0 and validName(word[0..eq]);
 }
 
 pub fn parseLine(arena: Allocator, line: []const u8, cursor: usize) Allocator.Error!Context {

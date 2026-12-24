@@ -14,6 +14,7 @@ const linux = @import("os.zig").linux;
 const fs = @import("fs.zig");
 const sys = @import("sys.zig");
 const history = @import("history.zig");
+const atomic_file = @import("base/atomic_file.zig");
 const state = @import("agent/state.zig");
 const settings = @import("settings.zig");
 const theme = @import("interactive/theme.zig");
@@ -514,7 +515,7 @@ fn writeSettings(arena: Allocator, path: []const u8, own: Own) Allocator.Error!b
         _ = fail(try std.fmt.allocPrint(arena, "cannot create the directory of {s}", .{path}));
         return false;
     };
-    if (!state.writeAtomic(arena, path, bytes)) {
+    if (!atomic_file.writeAtomic(arena, path, bytes)) {
         _ = fail(try std.fmt.allocPrint(arena, "cannot write {s}", .{path}));
         return false;
     }

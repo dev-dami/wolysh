@@ -7,6 +7,7 @@
 const std = @import("std");
 const os = @import("os.zig");
 const linux = os.linux;
+const validName = @import("base/names.zig").validName;
 const sys = @import("sys.zig");
 const autoload = @import("autoload.zig");
 const shellmod = @import("shell.zig");
@@ -1157,15 +1158,6 @@ fn markExecFailure(ctx: Ctx, status: u8) u8 {
         ctx.sh.exit_code = status;
     }
     return status;
-}
-
-pub fn validName(name: []const u8) bool {
-    if (name.len == 0) return false;
-    if (!std.ascii.isAlphabetic(name[0]) and name[0] != '_') return false;
-    for (name[1..]) |c| {
-        if (!std.ascii.isAlphanumeric(c) and c != '_') return false;
-    }
-    return true;
 }
 
 const table = [_]Builtin{

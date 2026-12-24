@@ -1,6 +1,7 @@
 //! `getopts optstring name [args]`: POSIX option parsing for scripts.
 
 const std = @import("std");
+const validName = @import("../base/names.zig").validName;
 const builtins = @import("../builtins.zig");
 const shellmod = @import("../shell.zig");
 
@@ -28,7 +29,7 @@ pub fn run(ctx: Ctx) u8 {
     }
     var optstring = ctx.argv[1];
     const name = ctx.argv[2];
-    if (!builtins.validName(name)) {
+    if (!validName(name)) {
         ctx.errFmt("wsh: getopts: `{s}': not a valid identifier\n", .{name});
         return 1;
     }

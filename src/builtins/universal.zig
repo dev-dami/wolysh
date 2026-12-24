@@ -3,6 +3,7 @@
 //! universal variable `wsh_user_paths`). The store is `src/universal.zig`.
 
 const std = @import("std");
+const validName = @import("../base/names.zig").validName;
 const builtins = @import("../builtins.zig");
 const options = @import("options.zig");
 const workspace = @import("../workspace.zig");
@@ -70,7 +71,7 @@ pub fn universal(ctx: Ctx) u8 {
         }
         var status: u8 = 0;
         for (args) |name| {
-            if (!builtins.validName(name)) {
+            if (!validName(name)) {
                 ctx.errFmt("wsh: universal: `{s}': not a valid identifier\n", .{name});
                 status = 1;
                 continue;
@@ -107,7 +108,7 @@ pub fn universal(ctx: Ctx) u8 {
         ctx.err(universal_usage);
         return 2;
     }
-    if (!builtins.validName(name)) {
+    if (!validName(name)) {
         ctx.errFmt("wsh: universal: `{s}': not a valid identifier\n", .{name});
         return 1;
     }

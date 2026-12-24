@@ -18,7 +18,7 @@ const fs = @import("fs.zig");
 const lexer = @import("lexer.zig");
 const sys = @import("sys.zig");
 const procsub = @import("executor/procsub.zig");
-const redirect = @import("executor/redirect.zig");
+const errnoText = @import("base/errno.zig").errnoText;
 const arrays = @import("arrays.zig");
 const compound = @import("compound.zig");
 const param_ops = @import("param_ops.zig");
@@ -1334,7 +1334,7 @@ pub const Expander = struct {
         const rc = linux.openat(linux.AT.FDCWD, z.ptr, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
         const err = linux.errno(rc);
         if (err != .SUCCESS) {
-            self.report(path, redirect.errnoText(err));
+            self.report(path, errnoText(err));
             self.sh.last_status = 1;
             return;
         }

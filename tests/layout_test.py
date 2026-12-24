@@ -52,18 +52,12 @@ FOLDER_OF = {name: folder for folder, names in FILES.items() for name in names.s
 # The importing file, then what it should not import. Grouped by the folder of
 # the importing file, so that branches working on different folders don't collide.
 WRONG_WAY = {
-    "base": {
-        ("proc", "agent/state"),
-    },
     "lang": {
         ("parser", "builtins/test"),
     },
     "shell": {
         ("expand", "executor/procsub"),
-        ("expand", "executor/redirect"),
         ("expand", "interactive/prompt"),
-        ("history", "agent/state"),
-        ("universal", "agent/state"),
     },
     "exec": {
         ("command_suggest", "builtins"),
@@ -71,8 +65,6 @@ WRONG_WAY = {
         ("executor/command", "builtins"),
         ("executor/conditional", "builtins/test"),
         ("executor/pipeline", "interactive/session"),
-        ("login", "builtins"),
-        ("node", "update"),
     },
     "runtime": {
         ("agent/runs", "builtins/out"),

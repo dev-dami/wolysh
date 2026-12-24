@@ -14,7 +14,7 @@ const std = @import("std");
 const fs = @import("fs.zig");
 const sys = @import("sys.zig");
 const proc = @import("proc.zig");
-const update = @import("update.zig");
+const compareVersions = @import("base/version.zig").compareVersions;
 const shellmod = @import("shell.zig");
 
 const Shell = shellmod.Shell;
@@ -136,7 +136,7 @@ pub fn pick(sh: *Shell, arena: Allocator, available: []const Install, spec_in: [
         const fits = isNewest(spec) or std.mem.eql(u8, install.version, wanted) or
             (std.mem.startsWith(u8, install.version, wanted) and install.version.len > wanted.len and install.version[wanted.len] == '.');
         if (!fits) continue;
-        if (best == null or update.compareVersions(install.version, best.?.version) == .gt) best = install;
+        if (best == null or compareVersions(install.version, best.?.version) == .gt) best = install;
     }
     return best;
 }

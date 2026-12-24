@@ -16,6 +16,8 @@ const linux = @import("../os.zig").linux;
 const sys = @import("../sys.zig");
 const fs = @import("../fs.zig");
 const proc = @import("../proc.zig");
+const clock = @import("../base/clock.zig");
+const atomic_file = @import("../base/atomic_file.zig");
 const state = @import("state.zig");
 const wire = @import("wire.zig");
 const runs = @import("runs.zig");
@@ -188,7 +190,7 @@ pub fn main(ctx: Context) u8 {
         return 1;
     };
     const pid_path = std.fmt.allocPrint(ctx.arena, "{s}/daemon.pid", .{root}) catch return 1;
-    _ = state.writeAtomic(ctx.arena, pid_path, std.fmt.allocPrint(ctx.arena, "{d}\n", .{linux.getpid()}) catch return 1);
+    _ = atomic_file.writeAtomic(ctx.arena, pid_path, std.fmt.allocPrint(ctx.arena, "{d}\n", .{linux.getpid()}) catch return 1);
 
     var ignore = std.mem.zeroes(linux.Sigaction);
     ignore.handler = .{ .handler = linux.SIG.IGN };
@@ -202,7 +204,7 @@ pub fn main(ctx: Context) u8 {
         .runs_dir = runs_dir,
         .sessions_dir = sessions_dir,
         .listen_fd = listen_fd,
-        .last_activity_ms = state.monotonicMs(),
+        .last_activity_ms = clock.monotonicMs(),
         .run_ttl_ms = state.envSeconds(ctx.envp, "WSH_RUN_TTL", runs.default_ttl_s) * 1000,
         .session_ttl_ms = state.envSeconds(ctx.envp, "WSH_SESSION_TTL", sessions.default_ttl_s) * 1000,
         .idle_ms = state.envSeconds(ctx.envp, "WSH_DAEMON_IDLE", default_idle_s) * 1000,
@@ -220,7 +222,7 @@ fn clearStaleSessions(self: *Daemon, arena: std.mem.Allocator) void {
     defer dir.close();
     while (dir.next()) |entry| {
         const path = self.sessionDir(arena, entry.name) orelse continue;
-        _ = state.removeTree(arena, path);
+        _ = fs.removeTree(arena, path);
     }
 }
 
@@ -234,13 +236,13 @@ fn sweepInterval(self: *const Daemon) i64 {
 const Target = struct { session: usize, relay: bool };
 
 fn serve(self: *Daemon) void {
-    var next_sweep = state.monotonicMs();
+    var next_sweep = clock.monotonicMs();
     var pollfds: std.ArrayList(linux.pollfd) = .empty;
     defer pollfds.deinit(self.gpa);
     var targets: std.ArrayList(Target) = .empty;
     defer targets.deinit(self.gpa);
     while (true) {
-        const now = state.monotonicMs();
+        const now = clock.monotonicMs();
         if (now >= next_sweep) {
             housekeeping(self);
             next_sweep = now + sweepInterval(self);
@@ -284,7 +286,7 @@ fn serve(self: *Daemon) void {
             if (linux.errno(conn_rc) == .SUCCESS) {
                 const conn: i32 = @intCast(conn_rc);
                 if (!handleClient(self, conn)) _ = linux.close(conn);
-                self.last_activity_ms = state.monotonicMs();
+                self.last_activity_ms = clock.monotonicMs();
             }
         }
         // Hosts are reaped when their socket closes; this catches anything else.
@@ -305,7 +307,7 @@ fn housekeeping(self: *Daemon) void {
     var arena_state = std.heap.ArenaAllocator.init(self.gpa);
     defer arena_state.deinit();
     _ = runs.sweep(arena_state.allocator(), self.runs_dir, self.run_ttl_ms, false);
-    const now = state.nowMs();
+    const now = clock.nowMs();
     for (self.sessions.items) |*session| {
         if (session.meta_dirty and !session.dying) writeSessionMeta(self, arena_state.allocator(), session);
         if (session.dying or session.busy != 0 or session.to_host.pending()) continue;
@@ -332,7 +334,7 @@ fn hostMessage(self: *Daemon, session: *Session) bool {
     const message = wire.parseJson(HostMessage, arena, frame.body) orelse return true;
     if (message.cwd) |cwd| setCwd(self, arena, session, cwd);
     // Any report shows the session in use.
-    session.last_used_ms = state.nowMs();
+    session.last_used_ms = clock.nowMs();
     if (std.mem.eql(u8, message.op, "done")) {
         session.busy -|= 1;
     } else if (std.mem.eql(u8, message.op, "busy")) {
@@ -378,7 +380,7 @@ fn endSession(self: *Daemon, index: usize) void {
     if (!session.dying) {
         var arena_state = std.heap.ArenaAllocator.init(self.gpa);
         defer arena_state.deinit();
-        if (self.sessionDir(arena_state.allocator(), session.name)) |dir| _ = state.removeTree(arena_state.allocator(), dir);
+        if (self.sessionDir(arena_state.allocator(), session.name)) |dir| _ = fs.removeTree(arena_state.allocator(), dir);
     }
     self.gpa.free(session.name);
     self.gpa.free(session.cwd);
@@ -393,7 +395,7 @@ fn stopSession(self: *Daemon, arena: std.mem.Allocator, session: *Session) bool 
     if (!state.signalSession(session.pid, session.pid, null, @intFromEnum(linux.SIG.HUP), null)) return false;
     _ = linux.kill(session.pid, .KILL);
     session.dying = true;
-    if (self.sessionDir(arena, session.name)) |dir| _ = state.removeTree(arena, dir);
+    if (self.sessionDir(arena, session.name)) |dir| _ = fs.removeTree(arena, dir);
     return true;
 }
 
@@ -463,7 +465,7 @@ fn handleClient(self: *Daemon, conn: i32) bool {
         };
         frame.fd_count = 0;
         if (!to_relay) session.busy += 1;
-        session.last_used_ms = state.nowMs();
+        session.last_used_ms = clock.nowMs();
         // Whatever the socket does not take now, the poll loop sends later.
         if (to_relay) {
             if (!queue.drain(self.gpa, session.relay)) dropRelay(self, session);
@@ -516,7 +518,7 @@ fn writeSessionMeta(self: *Daemon, arena: std.mem.Allocator, session: *Session) 
     const dir = self.sessionDir(arena, session.name) orelse return;
     const meta_path = std.fmt.allocPrint(arena, "{s}/meta.json", .{dir}) catch return;
     const meta = std.json.Stringify.valueAlloc(arena, .{ .name = session.name, .pid = session.pid, .cwd = session.cwd, .created_ms = session.created_ms }, .{}) catch return;
-    if (state.publishUnsynced(arena, meta_path, meta)) session.meta_dirty = false;
+    if (atomic_file.publishUnsynced(arena, meta_path, meta)) session.meta_dirty = false;
 }
 
 fn newSession(self: *Daemon, conn: i32, arena: std.mem.Allocator, name: []const u8, req: Request) void {
@@ -531,14 +533,14 @@ fn newSession(self: *Daemon, conn: i32, arena: std.mem.Allocator, name: []const 
 
     var pair: [2]i32 = undefined;
     if (linux.errno(linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0, &pair)) != .SUCCESS) {
-        _ = state.removeTree(arena, dir);
+        _ = fs.removeTree(arena, dir);
         return reply(conn, arena, .{ .ok = false, .@"error" = "cannot create a socket pair" });
     }
     const rc = linux.fork();
     if (linux.errno(rc) != .SUCCESS) {
         _ = linux.close(pair[0]);
         _ = linux.close(pair[1]);
-        _ = state.removeTree(arena, dir);
+        _ = fs.removeTree(arena, dir);
         return reply(conn, arena, .{ .ok = false, .@"error" = "cannot fork" });
     }
     if (rc == 0) {
@@ -549,7 +551,7 @@ fn newSession(self: *Daemon, conn: i32, arena: std.mem.Allocator, name: []const 
         sessions.host(self.gpa, pair[1], name, cwd, req.env orelse &.{});
     }
     _ = linux.close(pair[1]);
-    const now = state.nowMs();
+    const now = clock.nowMs();
     const owned_name = self.gpa.dupe(u8, name) catch return;
     const owned_cwd = self.gpa.dupe(u8, cwd) catch return;
     self.sessions.append(self.gpa, .{

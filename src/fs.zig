@@ -285,6 +285,17 @@ pub fn removeFile(path: [:0]const u8) bool {
     return linux.errno(rc) == .SUCCESS;
 }
 
+/// Deletes `path` and the files directly inside it.
+pub fn removeTree(arena: std.mem.Allocator, path: [:0]const u8) bool {
+    var dir = openDir(path) orelse return false;
+    defer dir.close();
+    while (dir.next()) |entry| {
+        const child = std.fmt.allocPrintSentinel(arena, "{s}/{s}", .{ path, entry.name }, 0) catch return false;
+        _ = linux.unlinkat(linux.AT.FDCWD, child.ptr, 0);
+    }
+    return linux.errno(linux.unlinkat(linux.AT.FDCWD, path.ptr, linux.AT.REMOVEDIR)) == .SUCCESS;
+}
+
 pub fn appendFile(path: [:0]const u8, bytes: []const u8) bool {
     const fd = sys.openWrite(path.ptr, true) orelse return false;
     defer _ = linux.close(fd);

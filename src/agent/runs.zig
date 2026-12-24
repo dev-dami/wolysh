@@ -21,6 +21,8 @@ const fs = @import("../fs.zig");
 const proc = @import("../proc.zig");
 const regex = @import("../regex.zig");
 const strict = @import("../strict.zig");
+const clock = @import("../base/clock.zig");
+const atomic_file = @import("../base/atomic_file.zig");
 const state = @import("state.zig");
 const wire = @import("wire.zig");
 const pty = @import("pty.zig");
@@ -118,7 +120,7 @@ fn decodeMeta(arena: std.mem.Allocator, bytes: []const u8) ?Meta {
 fn writeMeta(arena: std.mem.Allocator, dir: []const u8, meta: Meta) bool {
     const path = std.fmt.allocPrint(arena, "{s}/meta.json", .{dir}) catch return false;
     const bytes = encodeMeta(arena, meta) catch return false;
-    return state.publish(arena, path, bytes);
+    return atomic_file.publish(arena, path, bytes);
 }
 
 /// Loads `<runs>/<name>`. Null when the run does not exist or has not
@@ -219,7 +221,7 @@ fn lockLoaded(arena: std.mem.Allocator, run: Run, block: bool) ?Locked {
 fn removeLoaded(arena: std.mem.Allocator, run: Run, block: bool) bool {
     const held = lockLoaded(arena, run, block) orelse return false;
     defer _ = linux.close(held.fd);
-    return state.removeTree(arena, run.dir);
+    return fs.removeTree(arena, run.dir);
 }
 
 /// Deletes finished runs that ended at least `ttl_ms` ago, and records
@@ -231,7 +233,7 @@ fn removeLoaded(arena: std.mem.Allocator, run: Run, block: bool) bool {
 /// (the daemon, whose event loop must not stall behind a paused CLI holding
 /// the runs directory lock) a run whose lock is busy is left for a later pass.
 pub fn sweep(arena: std.mem.Allocator, runs: [:0]const u8, ttl_ms: i64, block: bool) []Run {
-    const now = state.nowMs();
+    const now = clock.nowMs();
     const all = loadAll(arena, runs);
     var kept: usize = 0;
     for (all) |run| {
@@ -437,7 +439,7 @@ fn start(ctx: Context, args: []const []const u8) u8 {
     const log_rc = linux.openat(linux.AT.FDCWD, log_path.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .APPEND = true, .CLOEXEC = true }, 0o600);
     if (linux.errno(log_rc) != .SUCCESS) {
         ctx.errFmt("wsh: run: {s}: cannot create the output log\n", .{log_path});
-        _ = state.removeTree(arena, dir);
+        _ = fs.removeTree(arena, dir);
         return 1;
     }
     const log_fd: i32 = @intCast(log_rc);
@@ -459,13 +461,13 @@ fn start(ctx: Context, args: []const []const u8) u8 {
         .ready_fd = ready[1],
         .tty = options.tty,
         .session = ctx.getEnv("WSH_SESSION"),
-        .started_ms = state.nowMs(),
+        .started_ms = clock.nowMs(),
     };
     const rc = linux.fork();
     if (linux.errno(rc) != .SUCCESS) {
         _ = linux.close(ready[1]);
         ctx.err("wsh: run: cannot fork\n");
-        _ = state.removeTree(arena, dir);
+        _ = fs.removeTree(arena, dir);
         return 1;
     }
     if (rc == 0) detach(&launch);
@@ -475,7 +477,7 @@ fn start(ctx: Context, args: []const []const u8) u8 {
     var byte: [1]u8 = undefined;
     if (sys.readAll(ready[0], &byte) != 1) {
         ctx.errFmt("wsh: run: {s}: the run did not start\n", .{name});
-        _ = state.removeTree(arena, dir);
+        _ = fs.removeTree(arena, dir);
         return 1;
     }
     ctx.outFmt("{s}\n", .{name});
@@ -573,7 +575,7 @@ fn supervise(launch: *const Launch) noreturn {
     _ = linux.close(ready_fd);
 
     const outcome = if (pair) |p| relay(p.master, log_fd, pid) else proc.waitPid(pid, 0);
-    meta.ended_ms = state.nowMs();
+    meta.ended_ms = clock.nowMs();
     if (outcome) |st| {
         meta.status = st.exitCode();
         if (st.kind == .signaled) {
@@ -688,7 +690,7 @@ fn status(ctx: Context, args: []const []const u8) u8 {
             name = arg;
         } else return usageError(ctx);
     }
-    const now = state.nowMs();
+    const now = clock.nowMs();
     if (name) |one| {
         const run = loadNamed(ctx, one) orelse return 1;
         if (json) printJson(ctx, run, now) else printRow(ctx, run, now);
@@ -859,7 +861,7 @@ fn wait(ctx: Context, args: []const []const u8) u8 {
     var watch_tried = false;
     defer if (notify >= 0) sys.closeFd(notify);
 
-    const deadline = if (timeout_ms) |ms| state.deadlineAfterMs(ms) else null;
+    const deadline = if (timeout_ms) |ms| clock.deadlineAfterMs(ms) else null;
     while (true) {
         if (matcher) |*m| {
             if (scanner.fd >= 0) {
@@ -872,7 +874,7 @@ fn wait(ctx: Context, args: []const []const u8) u8 {
         if (run.state.finished()) break;
         var wait_ms: i64 = 500;
         if (deadline) |limit| {
-            const left = limit - state.monotonicMs();
+            const left = limit - clock.monotonicMs();
             if (left <= 0) {
                 ctx.errFmt("wsh: run: {s}: timed out\n", .{run_name});
                 return timeout_status;
@@ -897,7 +899,7 @@ fn wait(ctx: Context, args: []const []const u8) u8 {
             while (sys.readSome(notify, &events)) |n| {
                 if (n == 0) break;
             }
-        } else state.sleepMs(@intCast(@min(wait_ms, 50)));
+        } else clock.sleepMs(@intCast(@min(wait_ms, 50)));
         if (interrupted(ctx)) return 130;
         const next = load(arena, runs, run_name) orelse {
             ctx.errFmt("wsh: run: {s}: removed while waiting\n", .{run_name});
@@ -1316,7 +1318,7 @@ fn remove(ctx: Context, args: []const []const u8) u8 {
             continue;
         };
         defer _ = linux.close(held.fd);
-        if (!state.removeTree(ctx.arena, run.dir)) {
+        if (!fs.removeTree(ctx.arena, run.dir)) {
             ctx.errFmt("wsh: run: {s}: cannot remove {s}\n", .{ name, run.dir });
             result = 1;
         }
@@ -1416,12 +1418,12 @@ test "a finished run without an end time is kept for the whole interval" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const runs = try std.fmt.allocPrintSentinel(arena, "/tmp/wsh-runs-{d}-endms", .{linux.getpid()}, 0);
-    _ = state.removeTree(arena, runs);
+    _ = fs.removeTree(arena, runs);
     try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.mkdirat(linux.AT.FDCWD, runs.ptr, 0o700)));
-    defer _ = state.removeTree(arena, runs);
+    defer _ = fs.removeTree(arena, runs);
     const dir = try std.fmt.allocPrintSentinel(arena, "{s}/quiet", .{runs}, 0);
     try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.mkdirat(linux.AT.FDCWD, dir.ptr, 0o700)));
-    const now = state.nowMs();
+    const now = clock.nowMs();
     // Started a day ago, wrote nothing, and its final record never landed:
     // the supervisor is gone (no lock), so the run is lost.
     const meta = Meta{ .name = "quiet", .command = "x", .cwd = "/", .pid = 1, .pgid = 1, .started_ms = now - 86_400_000 };
@@ -1440,9 +1442,9 @@ test "a sweep leaves a run alone when its directory now holds a different run" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const runs = try std.fmt.allocPrintSentinel(arena, "/tmp/wsh-runs-{d}-reuse", .{linux.getpid()}, 0);
-    _ = state.removeTree(arena, runs);
+    _ = fs.removeTree(arena, runs);
     try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.mkdirat(linux.AT.FDCWD, runs.ptr, 0o700)));
-    defer _ = state.removeTree(arena, runs);
+    defer _ = fs.removeTree(arena, runs);
     const dir = try std.fmt.allocPrintSentinel(arena, "{s}/job", .{runs}, 0);
     try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.mkdirat(linux.AT.FDCWD, dir.ptr, 0o700)));
     const old = Meta{ .name = "job", .command = "x", .cwd = "/", .pid = 1, .pgid = 1, .supervisor = 1, .started_ms = 1000, .ended_ms = 2000, .status = 0, .state = "exited" };
@@ -1450,7 +1452,7 @@ test "a sweep leaves a run alone when its directory now holds a different run" {
     const loaded = loadAll(arena, runs);
     try std.testing.expectEqual(@as(usize, 1), loaded.len);
     // Another actor removes that run and a new one takes the name.
-    try std.testing.expect(state.removeTree(arena, dir));
+    try std.testing.expect(fs.removeTree(arena, dir));
     try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.mkdirat(linux.AT.FDCWD, dir.ptr, 0o700)));
     // A directory with no meta data yet (a run being created) is skipped.
     try std.testing.expect(!removeLoaded(arena, loaded[0], true));
@@ -1473,9 +1475,9 @@ test "a sweep keeps an end another sweep recorded after its load" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const runs = try std.fmt.allocPrintSentinel(arena, "/tmp/wsh-runs-{d}-race", .{linux.getpid()}, 0);
-    _ = state.removeTree(arena, runs);
+    _ = fs.removeTree(arena, runs);
     try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.mkdirat(linux.AT.FDCWD, runs.ptr, 0o700)));
-    defer _ = state.removeTree(arena, runs);
+    defer _ = fs.removeTree(arena, runs);
     const dir = try std.fmt.allocPrintSentinel(arena, "{s}/orphan", .{runs}, 0);
     try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.mkdirat(linux.AT.FDCWD, dir.ptr, 0o700)));
     const meta = Meta{ .name = "orphan", .command = "x", .cwd = "/", .pid = 1, .pgid = 1, .supervisor = 1, .started_ms = 1000 };
@@ -1497,9 +1499,9 @@ test "a sweep acting on an orphan never makes it look running" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const runs = try std.fmt.allocPrintSentinel(arena, "/tmp/wsh-runs-{d}-probe", .{linux.getpid()}, 0);
-    _ = state.removeTree(arena, runs);
+    _ = fs.removeTree(arena, runs);
     try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.mkdirat(linux.AT.FDCWD, runs.ptr, 0o700)));
-    defer _ = state.removeTree(arena, runs);
+    defer _ = fs.removeTree(arena, runs);
     const dir = try std.fmt.allocPrintSentinel(arena, "{s}/orphan", .{runs}, 0);
     try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.mkdirat(linux.AT.FDCWD, dir.ptr, 0o700)));
     // Its supervisor died before recording a status.
@@ -1581,7 +1583,7 @@ test "run kill accepts a zombie or reaped leader while its supervisor lives" {
         if (state.processStat(child)) |ids| {
             if (ids.zombie) break;
         }
-        state.sleepMs(1);
+        clock.sleepMs(1);
     }
     try std.testing.expect(state.processStat(child).?.zombie);
     var meta = Meta{ .name = "k", .command = "x", .cwd = "/", .started_ms = 1 };
@@ -1599,9 +1601,9 @@ test "a sweep that must not wait skips runs while another actor holds the lock" 
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const runs = try std.fmt.allocPrintSentinel(arena, "/tmp/wsh-runs-{d}-nowait", .{linux.getpid()}, 0);
-    _ = state.removeTree(arena, runs);
+    _ = fs.removeTree(arena, runs);
     try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.mkdirat(linux.AT.FDCWD, runs.ptr, 0o700)));
-    defer _ = state.removeTree(arena, runs);
+    defer _ = fs.removeTree(arena, runs);
     const dir = try std.fmt.allocPrintSentinel(arena, "{s}/done", .{runs}, 0);
     try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.mkdirat(linux.AT.FDCWD, dir.ptr, 0o700)));
     const meta = Meta{ .name = "done", .command = "x", .cwd = "/", .pid = 1, .pgid = 1, .started_ms = 1000, .ended_ms = 2000, .status = 0, .state = "exited" };

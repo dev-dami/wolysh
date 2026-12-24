@@ -6,6 +6,7 @@
 //! `%g` and `%a` print the same digits bash does.
 
 const std = @import("std");
+const validName = @import("../base/names.zig").validName;
 const builtins = @import("../builtins.zig");
 const strftime = @import("strftime.zig");
 
@@ -52,7 +53,7 @@ pub fn run(ctx: Ctx) u8 {
         return 2;
     }
     if (target) |name| {
-        if (!builtins.validName(name) and builtins.splitElementName(name) == null) {
+        if (!validName(name) and builtins.splitElementName(name) == null) {
             ctx.errFmt("wsh: printf: `{s}': not a valid identifier\n", .{name});
             return 2;
         }

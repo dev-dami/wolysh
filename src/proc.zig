@@ -2,7 +2,7 @@
 
 const std = @import("std");
 const os = @import("os.zig");
-const state = @import("agent/state.zig");
+const clock = @import("base/clock.zig");
 const linux = os.linux;
 const sys = @import("sys.zig");
 const fs = @import("fs.zig");
@@ -470,7 +470,7 @@ var reaped_children: u32 = 0;
 pub fn countReaped(status: Status) void {
     if (status.kind != .exited and status.kind != .signaled) return;
     reaped_children +|= 1;
-    if (os.is_darwin) last_reap_ms = state.monotonicMs();
+    if (os.is_darwin) last_reap_ms = clock.monotonicMs();
 }
 
 /// macOS lets a parent reap a child before it sends the SIGCHLD for it. That
@@ -487,7 +487,7 @@ const late_signal_ms = 50;
 pub fn lateChildSignal() bool {
     if (!os.is_darwin) return false;
     defer sent_child_signal = false;
-    return !sent_child_signal and state.monotonicMs() - last_reap_ms < late_signal_ms;
+    return !sent_child_signal and clock.monotonicMs() - last_reap_ms < late_signal_ms;
 }
 
 /// Returns and clears the number of children reaped since the last call.

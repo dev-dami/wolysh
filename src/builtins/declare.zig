@@ -7,6 +7,7 @@
 //! bash; `local` is only valid there.
 
 const std = @import("std");
+const validName = @import("../base/names.zig").validName;
 const builtins = @import("../builtins.zig");
 const shellmod = @import("../shell.zig");
 const value = @import("../value.zig");
@@ -150,7 +151,7 @@ fn declareOne(ctx: Ctx, arg: []const u8, opts: Options, is_local: bool) !void {
     const sh = ctx.sh;
     const arena = sh.scratch();
     const spec = parseSpec(arg);
-    if (!builtins.validName(spec.name) or (spec.list and spec.subscript != null)) {
+    if (!validName(spec.name) or (spec.list and spec.subscript != null)) {
         ctx.errFmt("wsh: {s}: `{s}': not a valid identifier\n", .{ ctx.argv[0], arg[@intFromBool(spec.list)..] });
         return error.Reported;
     }
@@ -274,7 +275,7 @@ fn declareNameref(ctx: Ctx, spec: Spec, on: bool) !void {
         try sh.setAttrs(name, attrs);
         return;
     }
-    if (!builtins.validName(text)) {
+    if (!validName(text)) {
         ctx.errFmt("wsh: {s}: `{s}': invalid variable name for name reference\n", .{ ctx.argv[0], text });
         return error.Reported;
     }

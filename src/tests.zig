@@ -1,6 +1,10 @@
 //! Aggregates the unit tests. `zig build test` runs this.
 
 test {
+    _ = @import("base/atomic_file.zig");
+    _ = @import("base/clock.zig");
+    _ = @import("base/names.zig");
+    _ = @import("base/version.zig");
     _ = @import("lexer.zig");
     _ = @import("parser.zig");
     _ = @import("value.zig");

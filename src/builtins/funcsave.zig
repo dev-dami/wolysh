@@ -8,7 +8,7 @@ const builtins = @import("../builtins.zig");
 const options = @import("options.zig");
 const autoload = @import("../autoload.zig");
 const fs = @import("../fs.zig");
-const state = @import("../agent/state.zig");
+const atomic_file = @import("../base/atomic_file.zig");
 
 const Ctx = builtins.Ctx;
 
@@ -68,7 +68,7 @@ fn save(ctx: Ctx, arena: std.mem.Allocator, dir: []const u8, name: []const u8) b
         source
     else
         std.mem.concat(arena, u8, &.{ source, "\n" }) catch return false;
-    if (!state.writeAtomicMode(arena, path, text, 0o644)) {
+    if (!atomic_file.writeAtomicMode(arena, path, text, 0o644)) {
         ctx.errFmt("wsh: funcsave: {s}: cannot write\n", .{path});
         return false;
     }

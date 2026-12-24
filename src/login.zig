@@ -6,12 +6,12 @@
 const std = @import("std");
 const linux = @import("os.zig").linux;
 const posix = std.posix;
+const validName = @import("base/names.zig").validName;
 const sys = @import("sys.zig");
 const fs = @import("fs.zig");
 const proc = @import("proc.zig");
 const shellmod = @import("shell.zig");
 const exec = @import("exec.zig");
-const builtins = @import("builtins.zig");
 
 const Shell = shellmod.Shell;
 
@@ -328,7 +328,7 @@ pub fn applyEnvironment(
     var env_it = sh.env.iterator();
     while (env_it.next()) |entry| {
         const name = entry.key_ptr.*;
-        if (seen.contains(name) or isShellManaged(name) or !builtins.validName(name)) continue;
+        if (seen.contains(name) or isShellManaged(name) or !validName(name)) continue;
         try removed.append(arena, try arena.dupe(u8, name));
     }
     for (removed.items) |name| {

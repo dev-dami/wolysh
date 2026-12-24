@@ -19,10 +19,11 @@
 const std = @import("std");
 const linux = @import("os.zig").linux;
 const posix = std.posix;
+const validName = @import("base/names.zig").validName;
 const sys = @import("sys.zig");
 const Shell = @import("shell.zig").Shell;
 const fs = @import("fs.zig");
-const state = @import("agent/state.zig");
+const atomic_file = @import("base/atomic_file.zig");
 const history = @import("history.zig");
 const timed_lock = @import("timed_lock.zig");
 const strict = @import("strict.zig");
@@ -84,13 +85,6 @@ fn unescape(arena: Allocator, text: []const u8) Allocator.Error![]const u8 {
         }
     }
     return out.items;
-}
-
-fn validName(name: []const u8) bool {
-    if (name.len == 0) return false;
-    if (!std.ascii.isAlphabetic(name[0]) and name[0] != '_') return false;
-    for (name[1..]) |c| if (!std.ascii.isAlphanumeric(c) and c != '_') return false;
-    return true;
 }
 
 fn lessThan(_: void, a: Entry, b: Entry) bool {
@@ -167,7 +161,7 @@ pub fn writeEntries(sh: *const Shell, arena: Allocator, entries: []Entry) error{
     history.makeParents(arena, path) catch return error.CannotWrite;
     const text = serialize(arena, entries) catch return error.CannotWrite;
     if (text.len > max_store_bytes) return error.StoreTooLarge;
-    if (!state.writeAtomic(arena, path, text)) return error.CannotWrite;
+    if (!atomic_file.writeAtomic(arena, path, text)) return error.CannotWrite;
 }
 
 // --- shell state -------------------------------------------------------------

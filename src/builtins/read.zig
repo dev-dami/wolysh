@@ -7,6 +7,7 @@
 const std = @import("std");
 const linux = @import("../os.zig").linux;
 const posix = std.posix;
+const validName = @import("../base/names.zig").validName;
 const builtins = @import("../builtins.zig");
 const options = @import("options.zig");
 const printf = @import("printf.zig");
@@ -277,13 +278,13 @@ pub fn read(ctx: Ctx) u8 {
 
     const names = parser.rest();
     for (names) |name| {
-        if (!builtins.validName(name)) {
+        if (!validName(name)) {
             ctx.errFmt("wsh: read: `{s}': not a valid identifier\n", .{name});
             return 1;
         }
     }
     if (array) |name| {
-        if (!builtins.validName(name)) {
+        if (!validName(name)) {
             ctx.errFmt("wsh: read: `{s}': not a valid identifier\n", .{name});
             return 1;
         }
@@ -597,7 +598,7 @@ pub fn mapfile(ctx: Ctx) u8 {
         return 2;
     }
     const name = if (operands.len == 1) operands[0] else "MAPFILE";
-    if (!builtins.validName(name)) {
+    if (!validName(name)) {
         ctx.errFmt("wsh: {s}: `{s}': not a valid identifier\n", .{ ctx.argv[0], name });
         return 1;
     }

@@ -35,7 +35,7 @@ const std = @import("std");
 const linux = @import("os.zig").linux;
 const fs = @import("fs.zig");
 const sys = @import("sys.zig");
-const state = @import("agent/state.zig");
+const atomic_file = @import("base/atomic_file.zig");
 const gitbranch = @import("gitbranch.zig");
 const timed_lock = @import("timed_lock.zig");
 
@@ -760,7 +760,7 @@ fn writeFeedbackTable(allocator: std.mem.Allocator, path: []const u8, records: [
     // and an `fsync` here would hold up the first prompt.
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
-    if (!state.publishUnsynced(arena.allocator(), path, out.items)) return error.HistoryFileUnwritable;
+    if (!atomic_file.publishUnsynced(arena.allocator(), path, out.items)) return error.HistoryFileUnwritable;
 }
 
 /// The last `max` bytes of the file, starting at a line boundary. Null when
@@ -1312,7 +1312,7 @@ fn replaceFile(allocator: std.mem.Allocator, path: []const u8, bytes: []const u8
     // O_EXCL | O_NOFOLLOW, so a planted file or symlink is never written through.
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
-    if (!state.writeAtomic(arena.allocator(), path, bytes)) return error.HistoryFileUnwritable;
+    if (!atomic_file.writeAtomic(arena.allocator(), path, bytes)) return error.HistoryFileUnwritable;
 }
 
 test "history add, dedupe and search" {

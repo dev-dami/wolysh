@@ -22,6 +22,7 @@ const Shell = @import("../shell.zig").Shell;
 const editor_mod = @import("../interactive/editor.zig");
 const prompt = @import("../interactive/prompt.zig");
 const term = @import("../interactive/term.zig");
+const clock = @import("../base/clock.zig");
 const state = @import("state.zig");
 const wire = @import("wire.zig");
 const pty = @import("pty.zig");
@@ -105,7 +106,7 @@ fn connect(ctx: Context, spawn: bool) ?i32 {
     var delay: u64 = 1;
     var waited: u64 = 0;
     while (waited < 5000) : (waited += delay) {
-        state.sleepMs(delay);
+        clock.sleepMs(delay);
         if (wire.connect(path)) |fd| return fd else |_| {}
         delay = @min(delay * 2, 50);
     }
@@ -187,7 +188,7 @@ fn list(ctx: Context, args: []const []const u8) u8 {
         return 1;
     }
     const all = reply.sessions orelse &.{};
-    const now = state.nowMs();
+    const now = clock.nowMs();
     if (!json and all.len != 0) ctx.out("NAME             PID      STATE  IDLE      CWD\n");
     for (all) |info| {
         if (json) {
@@ -771,7 +772,7 @@ const Relay = struct {
             };
             rest = rest[n..];
             // The stall clock starts when output begins to wait.
-            self.progress_ms = state.monotonicMs();
+            self.progress_ms = clock.monotonicMs();
         }
         if (rest.len == 0) return;
         self.out.push(self.gpa, rest) catch return self.dropClient();
@@ -785,7 +786,7 @@ const Relay = struct {
                 error.Failed => return self.dropClient(),
             };
             self.out.consume(n);
-            self.progress_ms = state.monotonicMs();
+            self.progress_ms = clock.monotonicMs();
         }
         if (self.paused and self.out.len() < pause_backlog / 2) self.paused = false;
     }
@@ -794,7 +795,7 @@ const Relay = struct {
     /// no output waits.
     fn stallTimeout(self: *const Relay) i32 {
         if (self.client < 0 or self.out.len() == 0) return -1;
-        return @intCast(std.math.clamp(self.progress_ms + self.stall_ms - state.monotonicMs(), 0, std.math.maxInt(i32)));
+        return @intCast(std.math.clamp(self.progress_ms + self.stall_ms - clock.monotonicMs(), 0, std.math.maxInt(i32)));
     }
 
     fn flushInput(self: *Relay) void {

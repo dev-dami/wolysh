@@ -1,6 +1,7 @@
 //! `export`, `readonly` and the reusable listings they and `alias -p` print.
 
 const std = @import("std");
+const validName = @import("../base/names.zig").validName;
 const builtins = @import("../builtins.zig");
 const options = @import("options.zig");
 const printf = @import("printf.zig");
@@ -224,7 +225,7 @@ pub fn exportBuiltin(ctx: Ctx) u8 {
         // `export NAME+=value` appends, as an assignment would.
         const append = if (at) |i| i > 0 and spec[i - 1] == '+' else false;
         const name = if (at) |i| spec[0 .. i - @intFromBool(append)] else spec;
-        if (!builtins.validName(name)) {
+        if (!validName(name)) {
             ctx.errFmt("wsh: export: `{s}': not a valid identifier\n", .{spec});
             status = 1;
             continue;
@@ -267,7 +268,7 @@ pub fn readonlyBuiltin(ctx: Ctx) u8 {
     for (specs) |spec| {
         const at = std.mem.indexOfScalar(u8, spec, '=');
         const name = if (at) |i| spec[0..i] else spec;
-        if (!builtins.validName(name)) {
+        if (!validName(name)) {
             ctx.errFmt("wsh: readonly: `{s}': not a valid identifier\n", .{spec});
             status = 1;
             continue;

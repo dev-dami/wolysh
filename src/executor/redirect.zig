@@ -5,6 +5,7 @@ const ast = @import("../ast.zig");
 const expand_mod = @import("../expand.zig");
 const proc = @import("../proc.zig");
 const shellmod = @import("../shell.zig");
+const errnoText = @import("../base/errno.zig").errnoText;
 const sys = @import("../sys.zig");
 const value_mod = @import("../value.zig");
 
@@ -424,28 +425,6 @@ fn reportPath(sh: *Shell, path: []const u8, reason: []const u8) void {
     var buf: [640]u8 = undefined;
     const message = std.fmt.bufPrint(&buf, "wsh: {s}: {s}\n", .{ path, reason }) catch "wsh: cannot open file\n";
     sys.writeStr(sh.default_err, message);
-}
-
-/// The text bash prints for the errors a redirection can hit.
-pub fn errnoText(err: linux.E) []const u8 {
-    return switch (err) {
-        .NOENT => "No such file or directory",
-        .ACCES => "Permission denied",
-        .ISDIR => "Is a directory",
-        .NOTDIR => "Not a directory",
-        .BADF => "Bad file descriptor",
-        .EXIST => "File exists",
-        .MFILE, .NFILE => "Too many open files",
-        .ROFS => "Read-only file system",
-        .NOSPC => "No space left on device",
-        .LOOP => "Too many levels of symbolic links",
-        .NAMETOOLONG => "File name too long",
-        .PERM => "Operation not permitted",
-        .TXTBSY => "Text file busy",
-        .NXIO => "No such device or address",
-        .NODEV => "No such device",
-        else => "cannot open file",
-    };
 }
 
 /// Opens the file, here-document or here-string a redirection names, as a
