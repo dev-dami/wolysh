@@ -1,7 +1,7 @@
 //! `help [-ds] [pattern ...]`: the language overview and builtin reference.
 
 const std = @import("std");
-const builtins = @import("../builtins.zig");
+const builtins = @import("builtins.zig");
 const options = @import("options.zig");
 const describe = @import("describe.zig");
 const out = @import("out.zig");

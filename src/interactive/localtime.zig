@@ -4,8 +4,8 @@
 //! its last transition. `TZ` may also be a POSIX rule itself.
 
 const std = @import("std");
-const linux = @import("../os.zig").linux;
-const fs = @import("../fs.zig");
+const linux = @import("../base/os.zig").linux;
+const fs = @import("../base/fs.zig");
 
 pub const Time = struct {
     year: i32,

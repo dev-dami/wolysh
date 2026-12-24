@@ -1,6 +1,6 @@
 //! What to print for a failed system call.
 
-const linux = @import("../os.zig").linux;
+const linux = @import("os.zig").linux;
 
 /// The text bash prints for the errors a redirection can hit.
 /// `proc.errorText` words some of them differently, so the two stay apart.

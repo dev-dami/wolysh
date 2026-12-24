@@ -3,11 +3,11 @@
 //! `-o`). The unary and binary primitives are public so `[[ ]]` can share them.
 
 const std = @import("std");
-const set_options = @import("../set_options.zig");
-const linux = @import("../os.zig").linux;
-const builtins = @import("../builtins.zig");
-const shellmod = @import("../shell.zig");
-const sys = @import("../sys.zig");
+const set_options = @import("../shell/set_options.zig");
+const linux = @import("../base/os.zig").linux;
+const builtins = @import("builtins.zig");
+const shellmod = @import("../shell/shell.zig");
+const sys = @import("../base/sys.zig");
 
 const Ctx = builtins.Ctx;
 const Shell = shellmod.Shell;

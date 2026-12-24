@@ -9,10 +9,10 @@
 //! `*` is not a glob the user is about to run.
 
 const std = @import("std");
-const os = @import("../os.zig");
+const os = @import("../base/os.zig");
 const linux = os.linux;
-const glob = @import("../glob.zig");
-const fs = @import("../fs.zig");
+const glob = @import("../shell/glob.zig");
+const fs = @import("../base/fs.zig");
 
 /// Counting stops after this many matches.
 pub const count_limit = 1000;
@@ -182,7 +182,7 @@ fn skipNetworkDir(dir: [:0]const u8) bool {
     return os.onNetworkFs(dir.ptr);
 }
 
-/// The shell options the real expansion reads (`src/expand.zig`), so the
+/// The shell options the real expansion reads (`src/shell/expand.zig`), so the
 /// preview counts what pressing Enter would expand to.
 pub const Opts = struct {
     dotglob: bool = false,

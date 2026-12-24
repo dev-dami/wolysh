@@ -3,11 +3,11 @@
 //! (see `autoload.zig`). The text is what `declare -f NAME` prints.
 
 const std = @import("std");
-const linux = @import("../os.zig").linux;
-const builtins = @import("../builtins.zig");
+const linux = @import("../base/os.zig").linux;
+const builtins = @import("builtins.zig");
 const options = @import("options.zig");
-const autoload = @import("../autoload.zig");
-const fs = @import("../fs.zig");
+const autoload = @import("../shell/autoload.zig");
+const fs = @import("../base/fs.zig");
 const atomic_file = @import("../base/atomic_file.zig");
 
 const Ctx = builtins.Ctx;
@@ -90,7 +90,7 @@ fn makeDirs(arena: std.mem.Allocator, dir: []const u8) !void {
 }
 
 const testing = std.testing;
-const Shell = @import("../shell.zig").Shell;
+const Shell = @import("../shell/shell.zig").Shell;
 
 test "funcsave writes the source and refuses a non-function" {
     var sh = try Shell.initBare(testing.allocator);

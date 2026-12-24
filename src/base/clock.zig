@@ -1,7 +1,7 @@
 //! The time, and waiting for it.
 
 const std = @import("std");
-const linux = @import("../os.zig").linux;
+const linux = @import("os.zig").linux;
 
 /// Milliseconds since the Unix epoch.
 pub fn nowMs() i64 {

@@ -1,14 +1,14 @@
 //! `universal` (variables that persist and are shared between shells) and
 //! `path` (`add`, `remove` and `list` for PATH, persisting through the
-//! universal variable `wsh_user_paths`). The store is `src/universal.zig`.
+//! universal variable `wsh_user_paths`). The store is `src/shell/universal.zig`.
 
 const std = @import("std");
 const validName = @import("../base/names.zig").validName;
-const builtins = @import("../builtins.zig");
+const builtins = @import("builtins.zig");
 const options = @import("options.zig");
-const workspace = @import("../workspace.zig");
-const store = @import("../universal.zig");
-const fs = @import("../fs.zig");
+const workspace = @import("../context/workspace.zig");
+const store = @import("../shell/universal.zig");
+const fs = @import("../base/fs.zig");
 
 const Ctx = builtins.Ctx;
 const Allocator = std.mem.Allocator;
@@ -386,7 +386,7 @@ fn pathList(ctx: Ctx, arena: Allocator) u8 {
 }
 
 test "path add prepends, appends and skips duplicates" {
-    var sh = try @import("../shell.zig").Shell.initBare(std.testing.allocator);
+    var sh = try @import("../shell/shell.zig").Shell.initBare(std.testing.allocator);
     defer sh.deinit();
     try sh.setEnv("PATH", "/usr/bin:/bin");
     const none = [_][]const u8{ "path", "add", "--session", "/x", "/usr/bin", "/y" };

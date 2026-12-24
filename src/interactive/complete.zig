@@ -15,29 +15,29 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
-const os = @import("../os.zig");
+const os = @import("../base/os.zig");
 const linux = os.linux;
 const posix = std.posix;
-const shellmod = @import("../shell.zig");
+const shellmod = @import("../shell/shell.zig");
 const validName = @import("../base/names.zig").validName;
-const builtins = @import("../builtins.zig");
+const builtins = @import("../builtins/builtins.zig");
 const compspec = @import("../builtins/complete.zig");
-const fs = @import("../fs.zig");
-const sys = @import("../sys.zig");
-const proc = @import("../proc.zig");
-const helper_proc = @import("../helper_proc.zig");
-const glob = @import("../glob.zig");
-const value = @import("../value.zig");
-const expand = @import("../expand.zig");
-const command_suggest = @import("../command_suggest.zig");
-const autoload = @import("../autoload.zig");
-const bindings = @import("bindings.zig");
+const fs = @import("../base/fs.zig");
+const sys = @import("../base/sys.zig");
+const proc = @import("../base/proc.zig");
+const helper_proc = @import("../base/helper_proc.zig");
+const glob = @import("../shell/glob.zig");
+const value = @import("../base/value.zig");
+const expand = @import("../shell/expand.zig");
+const command_suggest = @import("../exec/command_suggest.zig");
+const autoload = @import("../shell/autoload.zig");
+const bindings = @import("../shell/bindings.zig");
 const set_builtin = @import("../builtins/set.zig");
 const shopt_builtin = @import("../builtins/shopt.zig");
 const type_builtin = @import("../builtins/describe.zig");
-const fuzzy = @import("../fuzzy.zig");
-const node = @import("../node.zig");
-const workspace = @import("../workspace.zig");
+const fuzzy = @import("../base/fuzzy.zig");
+const node = @import("../exec/node.zig");
+const workspace = @import("../context/workspace.zig");
 const globhint = @import("globhint.zig");
 
 const Shell = shellmod.Shell;
@@ -3032,9 +3032,9 @@ test "completion finds files and commands" {
     try testing.expect(found_echo);
 
     // A path position completes against the filesystem.
-    const paths = try complete(&sh, arena, "cat src/lex", 11);
+    const paths = try complete(&sh, arena, "cat src/lang/lex", 16);
     try testing.expect(paths.items.len >= 1);
-    try testing.expectEqualStrings("src/lexer.zig ", paths.items[0]);
+    try testing.expectEqualStrings("src/lang/lexer.zig ", paths.items[0]);
     try testing.expectEqual(@as(usize, 4), paths.start);
 
     const case_paths = try complete(&sh, arena, "cat readme", 10);
@@ -3070,7 +3070,7 @@ test "a command position offers directories and runnable files, not plain files"
     }
     try testing.expect(found_src);
     // Inside a directory, only executables and directories.
-    for ((try complete(&sh, arena, "./src/l", 7)).items) |item| {
+    for ((try complete(&sh, arena, "./src/lang/l", 12)).items) |item| {
         try testing.expect(!std.mem.endsWith(u8, item, ".zig "));
     }
 }
@@ -3130,7 +3130,7 @@ test "line parsing finds the command and the current word" {
 }
 
 test "programmable completion with word lists and functions" {
-    const exec = @import("../exec.zig");
+    const exec = @import("../exec/exec.zig");
     var sh = try Shell.initBare(testing.allocator);
     defer sh.deinit();
     exec.install(&sh);
@@ -3491,13 +3491,13 @@ test "a word that is no prefix matches without case, then inside, then fuzzily" 
     const arena = arena_state.allocator();
 
     // A substring of one file name.
-    var res = try complete(&sh, arena, "cat src/xer", 11);
+    var res = try complete(&sh, arena, "cat src/lang/xer", 16);
     try testing.expectEqual(@as(usize, 1), res.items.len);
-    try testing.expectEqualStrings("src/lexer.zig ", res.items[0]);
+    try testing.expectEqualStrings("src/lang/lexer.zig ", res.items[0]);
     // A subsequence, best match first.
-    res = try complete(&sh, arena, "cat src/lxr", 11);
+    res = try complete(&sh, arena, "cat src/lang/lxr", 16);
     try testing.expect(res.items.len >= 1);
-    try testing.expectEqualStrings("src/lexer.zig ", res.items[0]);
+    try testing.expectEqualStrings("src/lang/lexer.zig ", res.items[0]);
     // A variable without case.
     try sh.setVar("greeting", .{ .string = "hi" });
     res = try complete(&sh, arena, "echo $GREE", 10);
@@ -3528,12 +3528,12 @@ test "the value after = completes as a path" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    var res = try complete(&sh, arena, "tool --config=src/lex", 21);
-    try testing.expectEqualStrings("--config=src/lexer.zig ", res.items[0]);
+    var res = try complete(&sh, arena, "tool --config=src/lang/lex", 26);
+    try testing.expectEqualStrings("--config=src/lang/lexer.zig ", res.items[0]);
     res = try complete(&sh, arena, "dd if=READ", 10);
     try testing.expectEqualStrings("if=README.md ", res.items[0]);
-    res = try complete(&sh, arena, "PREFIX=src/lex", 14);
-    try testing.expectEqualStrings("PREFIX=src/lexer.zig ", res.items[0]);
+    res = try complete(&sh, arena, "PREFIX=src/lang/lex", 19);
+    try testing.expectEqualStrings("PREFIX=src/lang/lexer.zig ", res.items[0]);
 }
 
 test "unset offers variable names with their values" {
@@ -3602,7 +3602,7 @@ test "inline hints come from unambiguous completions" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    try testing.expectEqualStrings("er.zig", (try suggest(&sh, arena, "cat src/lex")).?);
+    try testing.expectEqualStrings("er.zig", (try suggest(&sh, arena, "cat src/lang/lex")).?);
     try testing.expectEqualStrings("c/", (try suggest(&sh, arena, "cd sr")).?);
     // Ambiguous, after a blank, or matched without case: no hint.
     try testing.expect((try suggest(&sh, arena, "cat src/")) == null);

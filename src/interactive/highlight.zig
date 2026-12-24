@@ -5,13 +5,13 @@
 //! keeps the rendered line byte-identical to what the user typed.
 
 const std = @import("std");
-const lexer = @import("../lexer.zig");
-const shellmod = @import("../shell.zig");
-const builtins = @import("../builtins.zig");
-const autoload = @import("../autoload.zig");
-const proc = @import("../proc.zig");
-const sys = @import("../sys.zig");
-const theme_mod = @import("theme.zig");
+const lexer = @import("../lang/lexer.zig");
+const shellmod = @import("../shell/shell.zig");
+const builtins = @import("../builtins/builtins.zig");
+const autoload = @import("../shell/autoload.zig");
+const proc = @import("../base/proc.zig");
+const sys = @import("../base/sys.zig");
+const theme_mod = @import("../shell/theme.zig");
 
 const Shell = shellmod.Shell;
 
@@ -477,17 +477,17 @@ fn isExecBuiltin(name: []const u8) bool {
 fn resolves(sh: *Shell, name: []const u8) bool {
     if (std.mem.indexOfScalar(u8, name, '/') != null) {
         // An explicit path: no need to allocate, just test it.
-        var buf: [@import("../os.zig").linux.PATH_MAX]u8 = undefined;
+        var buf: [@import("../base/os.zig").linux.PATH_MAX]u8 = undefined;
         if (name.len + 1 > buf.len) return false;
         @memcpy(buf[0..name.len], name);
         buf[name.len] = 0;
-        const fs = @import("../fs.zig");
+        const fs = @import("../base/fs.zig");
         return fs.isExecutable(buf[0..name.len :0]);
     }
 
     var arena_state = std.heap.ArenaAllocator.init(sh.gpa);
     defer arena_state.deinit();
-    const resolved = @import("../node.zig").resolve(sh, arena_state.allocator(), name) catch return false;
+    const resolved = @import("../exec/node.zig").resolve(sh, arena_state.allocator(), name) catch return false;
     return resolved != null;
 }
 
@@ -513,7 +513,7 @@ fn namesExistingPath(ctx: *Ctx, word: []const u8) bool {
             else => {},
         }
     }
-    var buf: [@import("../os.zig").linux.PATH_MAX]u8 = undefined;
+    var buf: [@import("../base/os.zig").linux.PATH_MAX]u8 = undefined;
     var n: usize = 0;
     if (word[0] == '~') {
         if (word.len > 1 and word[1] != '/') return false;
@@ -530,7 +530,7 @@ fn namesExistingPath(ctx: *Ctx, word: []const u8) bool {
     }
     buf[n] = 0;
     ctx.checks_left.* -= 1;
-    return @import("../fs.zig").exists(buf[0..n :0]);
+    return @import("../base/fs.zig").exists(buf[0..n :0]);
 }
 
 /// Whether an operand comes next, and not the end of the condition.

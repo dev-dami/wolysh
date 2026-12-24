@@ -2,12 +2,12 @@
 
 const std = @import("std");
 const validName = @import("../base/names.zig").validName;
-const builtins = @import("../builtins.zig");
+const builtins = @import("builtins.zig");
 const options = @import("options.zig");
 const printf = @import("printf.zig");
-const arrays = @import("../arrays.zig");
-const special_vars = @import("../special_vars.zig");
-const value = @import("../value.zig");
+const arrays = @import("../shell/arrays.zig");
+const special_vars = @import("../shell/special_vars.zig");
+const value = @import("../base/value.zig");
 
 const Ctx = builtins.Ctx;
 const Allocator = std.mem.Allocator;
@@ -289,8 +289,8 @@ pub fn readonlyBuiltin(ctx: Ctx) u8 {
 // --- tests -----------------------------------------------------------------
 
 const testing = std.testing;
-const shellmod = @import("../shell.zig");
-const linux = @import("../os.zig").linux;
+const shellmod = @import("../shell/shell.zig");
+const linux = @import("../base/os.zig").linux;
 
 fn capture(sh: *shellmod.Shell, run: *const fn (Ctx) u8, argv: []const []const u8) ![]u8 {
     var fds: [2]i32 = undefined;

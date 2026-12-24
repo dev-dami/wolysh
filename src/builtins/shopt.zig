@@ -1,10 +1,10 @@
 //! `shopt`: the bash-style switches wsh implements, backed by `Shell.options`.
 
 const std = @import("std");
-const linux = @import("../os.zig").linux;
-const builtins = @import("../builtins.zig");
-const shellmod = @import("../shell.zig");
-const sys = @import("../sys.zig");
+const linux = @import("../base/os.zig").linux;
+const builtins = @import("builtins.zig");
+const shellmod = @import("../shell/shell.zig");
+const sys = @import("../base/sys.zig");
 const set_builtin = @import("set.zig");
 
 const Options = shellmod.Options;

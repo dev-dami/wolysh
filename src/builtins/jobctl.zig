@@ -1,10 +1,10 @@
 //! `jobs` and `disown`.
 
 const std = @import("std");
-const builtins = @import("../builtins.zig");
+const builtins = @import("builtins.zig");
 const options = @import("options.zig");
-const jobs = @import("../jobs.zig");
-const sys = @import("../sys.zig");
+const jobs = @import("../shell/jobs.zig");
+const sys = @import("../base/sys.zig");
 
 const Ctx = builtins.Ctx;
 const Job = jobs.Job;
@@ -188,7 +188,7 @@ pub fn disownBuiltin(ctx: Ctx) u8 {
 // --- tests -----------------------------------------------------------------
 
 const testing = std.testing;
-const shellmod = @import("../shell.zig");
+const shellmod = @import("../shell/shell.zig");
 
 test "disown removes or marks jobs and reports unknown specs" {
     var sh = try shellmod.Shell.initBare(testing.allocator);

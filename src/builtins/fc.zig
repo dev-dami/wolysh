@@ -4,11 +4,11 @@
 //!     fc -s [old=new] [command]
 
 const std = @import("std");
-const linux = @import("../os.zig").linux;
-const builtins = @import("../builtins.zig");
+const linux = @import("../base/os.zig").linux;
+const builtins = @import("builtins.zig");
 const options = @import("options.zig");
-const sys = @import("../sys.zig");
-const fs = @import("../fs.zig");
+const sys = @import("../base/sys.zig");
+const fs = @import("../base/fs.zig");
 
 const Ctx = builtins.Ctx;
 

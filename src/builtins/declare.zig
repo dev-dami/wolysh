@@ -8,11 +8,11 @@
 
 const std = @import("std");
 const validName = @import("../base/names.zig").validName;
-const builtins = @import("../builtins.zig");
-const shellmod = @import("../shell.zig");
-const value = @import("../value.zig");
-const arrays = @import("../arrays.zig");
-const compound = @import("../compound.zig");
+const builtins = @import("builtins.zig");
+const shellmod = @import("../shell/shell.zig");
+const value = @import("../base/value.zig");
+const arrays = @import("../shell/arrays.zig");
+const compound = @import("../base/compound.zig");
 
 const Ctx = builtins.Ctx;
 const Shell = shellmod.Shell;
@@ -422,7 +422,7 @@ const testing = std.testing;
 
 fn capture(sh: *Shell, argv: []const []const u8, is_local: bool) ![]u8 {
     var fds: [2]i32 = undefined;
-    const linux = @import("../os.zig").linux;
+    const linux = @import("../base/os.zig").linux;
     if (linux.errno(linux.pipe2(&fds, .{ .CLOEXEC = true })) != .SUCCESS) return error.PipeFailed;
     _ = run(.{ .sh = sh, .argv = argv, .stdout = fds[1], .stderr = -1 }, is_local);
     _ = linux.close(fds[1]);

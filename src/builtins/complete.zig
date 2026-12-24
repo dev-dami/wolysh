@@ -5,7 +5,7 @@
 //! prints what a specification generates for a word.
 
 const std = @import("std");
-const builtins = @import("../builtins.zig");
+const builtins = @import("builtins.zig");
 const completion = @import("../interactive/complete.zig");
 
 const Ctx = builtins.Ctx;
@@ -491,9 +491,9 @@ fn writeQuoted(w: *std.Io.Writer, text: []const u8) !void {
 // --- tests --------------------------------------------------------------------------
 
 const testing = std.testing;
-const linux = @import("../os.zig").linux;
-const sys = @import("../sys.zig");
-const Shell = @import("../shell.zig").Shell;
+const linux = @import("../base/os.zig").linux;
+const sys = @import("../base/sys.zig");
+const Shell = @import("../shell/shell.zig").Shell;
 
 const Captured = struct { status: u8, out: []u8, err: []u8 };
 

@@ -3,10 +3,10 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
-const os = @import("../os.zig");
+const os = @import("os.zig");
 const linux = os.linux;
-const sys = @import("../sys.zig");
-const fs = @import("../fs.zig");
+const sys = @import("sys.zig");
+const fs = @import("fs.zig");
 
 /// Writes `bytes` to `path` through a temporary file and `rename(2)`, so a
 /// reader sees either the old content or the new, never a partial file. The

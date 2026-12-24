@@ -5,10 +5,10 @@
 //! sequences longer than one key and keyboard macros are not supported.
 
 const std = @import("std");
-const builtins = @import("../builtins.zig");
+const builtins = @import("builtins.zig");
 const options = @import("options.zig");
-const bindings = @import("../interactive/bindings.zig");
-const fs = @import("../fs.zig");
+const bindings = @import("../shell/bindings.zig");
+const fs = @import("../base/fs.zig");
 
 const Ctx = builtins.Ctx;
 const Chord = bindings.Chord;

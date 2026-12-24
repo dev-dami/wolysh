@@ -1,7 +1,7 @@
 //! `caller [expr]`: where the current function was called from.
 
 const std = @import("std");
-const builtins = @import("../builtins.zig");
+const builtins = @import("builtins.zig");
 
 const Ctx = builtins.Ctx;
 

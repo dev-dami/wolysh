@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Packs zig-out/bin/wsh into dist/wolysh-$RELEASE_TAG-PLATFORM.tar.gz with its
-# checksum. `wsh update` expects the same names (src/update.zig).
+# checksum. `wsh update` expects the same names (src/app/update.zig).
 set -euo pipefail
 platform="${1:?usage: package.sh PLATFORM}"
 : "${RELEASE_TAG:?}" "${GITHUB_REPOSITORY:?}"

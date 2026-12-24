@@ -5,7 +5,7 @@
 
 const std = @import("std");
 const editor_mod = @import("editor.zig");
-const wcwidth = @import("wcwidth.zig");
+const wcwidth = @import("../base/wcwidth.zig");
 
 const Editor = editor_mod.Editor;
 const Key = editor_mod.Key;
@@ -474,7 +474,7 @@ fn search(ed: *Editor, direction: u8, n: usize) void {
 // --- tests ------------------------------------------------------------------------
 
 const testing = std.testing;
-const Shell = @import("../shell.zig").Shell;
+const Shell = @import("../shell/shell.zig").Shell;
 
 fn keys(ed: *Editor, sequence: []const u8) void {
     for (sequence) |b| {

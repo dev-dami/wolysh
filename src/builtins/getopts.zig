@@ -2,8 +2,8 @@
 
 const std = @import("std");
 const validName = @import("../base/names.zig").validName;
-const builtins = @import("../builtins.zig");
-const shellmod = @import("../shell.zig");
+const builtins = @import("builtins.zig");
+const shellmod = @import("../shell/shell.zig");
 
 const Ctx = builtins.Ctx;
 const Shell = shellmod.Shell;

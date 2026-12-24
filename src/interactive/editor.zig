@@ -16,19 +16,19 @@
 //! correctly. Control characters are drawn in caret notation (`^I`).
 
 const std = @import("std");
-const linux = @import("../os.zig").linux;
-const sys = @import("../sys.zig");
-const fs = @import("../fs.zig");
-const shellmod = @import("../shell.zig");
-const term = @import("term.zig");
-const proc = @import("../proc.zig");
+const linux = @import("../base/os.zig").linux;
+const sys = @import("../base/sys.zig");
+const fs = @import("../base/fs.zig");
+const shellmod = @import("../shell/shell.zig");
+const term = @import("../base/term.zig");
+const proc = @import("../base/proc.zig");
 const highlight = @import("highlight.zig");
 const complete = @import("complete.zig");
 const confidence = @import("confidence.zig");
-const wcwidth = @import("wcwidth.zig");
-const histexpand = @import("histexpand.zig");
+const wcwidth = @import("../base/wcwidth.zig");
+const histexpand = @import("../shell/histexpand.zig");
 const vi = @import("vi.zig");
-const bindings = @import("bindings.zig");
+const bindings = @import("../shell/bindings.zig");
 const abbr = @import("abbr.zig");
 const pager = @import("pager.zig");
 const globhint = @import("globhint.zig");
@@ -3017,19 +3017,19 @@ test "a completion is the hint when history has none, and Alt-F takes a word of 
 test "accepting a completion hint does not credit an earlier history hint" {
     var sh = try Shell.initBare(testing.allocator);
     defer sh.deinit();
-    try sh.hist.add(sh.gpa, "cat src/lexical");
+    try sh.hist.add(sh.gpa, "cat src/lang/lexical");
 
     var ed = Editor.init(&sh, -1, -1);
     defer ed.deinit();
 
-    ed.setLine("cat src/lex");
+    ed.setLine("cat src/lang/lex");
     try testing.expectEqualStrings("ical", ed.currentSuggestion().?);
     // One more character leaves the history entry behind; the completion of
-    // `src/lexer.zig` is what Right takes now.
-    ed.setLine("cat src/lexe");
+    // `src/lang/lexer.zig` is what Right takes now.
+    ed.setLine("cat src/lang/lexe");
     try testing.expectEqualStrings("r.zig", ed.currentSuggestion().?);
     try testing.expect(ed.acceptSuggestion());
-    try testing.expectEqualStrings("cat src/lexer.zig", ed.buf.items);
+    try testing.expectEqualStrings("cat src/lang/lexer.zig", ed.buf.items);
     try testing.expect(!ed.hint_taken);
     try testing.expectEqual(@as(usize, 0), sh.hist.feedback_len);
     // Running the line then tells the history its hint was passed over.

@@ -1,29 +1,29 @@
 //! wolysh (`wsh`) — a modern Unix shell with a sane scripting language.
 
 const std = @import("std");
-const linux = @import("os.zig").linux;
+const linux = @import("base/os.zig").linux;
 const build_options = @import("build_options");
-const sys = @import("sys.zig");
-const shellmod = @import("shell.zig");
-const exec = @import("exec.zig");
-const strict = @import("strict.zig");
+const sys = @import("base/sys.zig");
+const shellmod = @import("shell/shell.zig");
+const exec = @import("exec/exec.zig");
+const strict = @import("shell/strict.zig");
 const set_builtin = @import("builtins/set.zig");
-const fs = @import("fs.zig");
-const builtins = @import("builtins.zig");
-const proc = @import("proc.zig");
+const fs = @import("base/fs.zig");
+const builtins = @import("builtins/builtins.zig");
+const proc = @import("base/proc.zig");
 const editor_mod = @import("interactive/editor.zig");
 const prompt = @import("interactive/prompt.zig");
 const session = @import("interactive/session.zig");
-const history = @import("history.zig");
-const login = @import("login.zig");
-const universal = @import("universal.zig");
-const stdin_script = @import("stdin_script.zig");
-const histexpand = @import("interactive/histexpand.zig");
+const history = @import("shell/history.zig");
+const login = @import("exec/login.zig");
+const universal = @import("shell/universal.zig");
+const stdin_script = @import("exec/stdin_script.zig");
+const histexpand = @import("shell/histexpand.zig");
 const recover = @import("interactive/recover.zig");
-const agent = @import("agent/cli.zig");
-const update = @import("update.zig");
-const config_cmd = @import("config_cmd.zig");
-const settings = @import("settings.zig");
+const agent = @import("builtins/agent.zig");
+const update = @import("app/update.zig");
+const config_cmd = @import("app/config_cmd.zig");
+const settings = @import("shell/settings.zig");
 
 const Shell = shellmod.Shell;
 

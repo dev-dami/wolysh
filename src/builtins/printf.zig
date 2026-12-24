@@ -7,7 +7,7 @@
 
 const std = @import("std");
 const validName = @import("../base/names.zig").validName;
-const builtins = @import("../builtins.zig");
+const builtins = @import("builtins.zig");
 const strftime = @import("strftime.zig");
 
 const Ctx = builtins.Ctx;
@@ -280,8 +280,8 @@ const Printer = struct {
         var seconds: i64 = -1;
         if (self.next < self.args.len) seconds = self.signedArg();
         if (seconds == -1) {
-            var ts: @import("../os.zig").linux.timespec = undefined;
-            _ = @import("../os.zig").linux.clock_gettime(.REALTIME, &ts);
+            var ts: @import("../base/os.zig").linux.timespec = undefined;
+            _ = @import("../base/os.zig").linux.clock_gettime(.REALTIME, &ts);
             seconds = ts.sec;
         } else if (seconds == -2) {
             self.ctx.err("wsh: printf: -2: the shell start time is not recorded\n");
@@ -962,13 +962,13 @@ fn finishHex(arena: Allocator, out: *std.ArrayList(u8), exponent: i64, upper: bo
 // --- tests -----------------------------------------------------------------
 
 const testing = std.testing;
-const shellmod = @import("../shell.zig");
+const shellmod = @import("../shell/shell.zig");
 
 fn expectPrintf(expected: []const u8, expected_status: u8, argv: []const []const u8) !void {
     var sh = try shellmod.Shell.initBare(testing.allocator);
     defer sh.deinit();
     var fds: [2]i32 = undefined;
-    const linux = @import("../os.zig").linux;
+    const linux = @import("../base/os.zig").linux;
     try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.pipe2(&fds, .{ .CLOEXEC = true })));
     const status = run(.{ .sh = &sh, .argv = argv, .stdout = fds[1], .stderr = -1 });
     _ = linux.close(fds[1]);

@@ -2,10 +2,10 @@
 //! see `Shell.changeDir`.
 
 const std = @import("std");
-const linux = @import("../os.zig").linux;
-const builtins = @import("../builtins.zig");
-const proc = @import("../proc.zig");
-const shellmod = @import("../shell.zig");
+const linux = @import("../base/os.zig").linux;
+const builtins = @import("builtins.zig");
+const proc = @import("../base/proc.zig");
+const shellmod = @import("../shell/shell.zig");
 
 const Ctx = builtins.Ctx;
 

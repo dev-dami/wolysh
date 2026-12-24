@@ -6,11 +6,11 @@
 //! named a busy port failed.
 
 const std = @import("std");
-const os = @import("../os.zig");
+const os = @import("../base/os.zig");
 const linux = os.linux;
-const builtins = @import("../builtins.zig");
-const fs = @import("../fs.zig");
-const sys = @import("../sys.zig");
+const builtins = @import("builtins.zig");
+const fs = @import("../base/fs.zig");
+const sys = @import("../base/sys.zig");
 
 const Ctx = builtins.Ctx;
 

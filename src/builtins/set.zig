@@ -1,10 +1,10 @@
 //! `set`: shell options, the positional parameters and the variable listing.
 
 const std = @import("std");
-const builtins = @import("../builtins.zig");
-const shellmod = @import("../shell.zig");
-const quote = @import("../quote.zig");
-const value = @import("../value.zig");
+const builtins = @import("builtins.zig");
+const shellmod = @import("../shell/shell.zig");
+const quote = @import("../base/quote.zig");
+const value = @import("../base/value.zig");
 
 const Ctx = builtins.Ctx;
 const Shell = shellmod.Shell;
@@ -12,7 +12,7 @@ const Options = shellmod.Options;
 
 const usage = "wsh: set: usage: set [-aefuxCEH] [-o option-name] [--] [-] [arg ...]\n";
 
-const option_table = @import("../set_options.zig");
+const option_table = @import("../shell/set_options.zig");
 const options = option_table.options;
 pub const get = option_table.get;
 pub const put = option_table.put;

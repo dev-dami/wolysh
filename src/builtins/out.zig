@@ -5,15 +5,15 @@
 //! queries themselves live in `output_query.zig`.
 
 const std = @import("std");
-const agent_state = @import("../agent/state.zig");
-const os = @import("../os.zig");
+const agent_state = @import("../runtime/state.zig");
+const os = @import("../base/os.zig");
 const linux = os.linux;
-const builtins = @import("../builtins.zig");
-const sys = @import("../sys.zig");
-const fs = @import("../fs.zig");
-const proc = @import("../proc.zig");
-const regex = @import("../regex.zig");
-const oq = @import("../output_query.zig");
+const builtins = @import("builtins.zig");
+const sys = @import("../base/sys.zig");
+const fs = @import("../base/fs.zig");
+const proc = @import("../base/proc.zig");
+const regex = @import("../base/regex.zig");
+const oq = @import("../query/output_query.zig");
 const put = oq.put;
 const putByte = oq.putByte;
 

@@ -2,13 +2,13 @@
 //! pseudo-signals, with bash's listing formats.
 
 const std = @import("std");
-const os = @import("../os.zig");
+const os = @import("../base/os.zig");
 const linux = os.linux;
-const builtins = @import("../builtins.zig");
-const shellmod = @import("../shell.zig");
-const proc = @import("../proc.zig");
-const quote = @import("../quote.zig");
-const strict = @import("../strict.zig");
+const builtins = @import("builtins.zig");
+const shellmod = @import("../shell/shell.zig");
+const proc = @import("../base/proc.zig");
+const quote = @import("../base/quote.zig");
+const strict = @import("../shell/strict.zig");
 
 const Ctx = builtins.Ctx;
 const Shell = shellmod.Shell;

@@ -4,16 +4,16 @@
 //! jobs on SIGHUP.
 
 const std = @import("std");
-const linux = @import("../os.zig").linux;
-const shellmod = @import("../shell.zig");
-const exec = @import("../exec.zig");
-const sys = @import("../sys.zig");
-const proc = @import("../proc.zig");
-const jobs = @import("../jobs.zig");
+const linux = @import("../base/os.zig").linux;
+const shellmod = @import("../shell/shell.zig");
+const exec = @import("../exec/exec.zig");
+const sys = @import("../base/sys.zig");
+const proc = @import("../base/proc.zig");
+const jobs = @import("../shell/jobs.zig");
 const prompt = @import("prompt.zig");
-const node = @import("../node.zig");
-const universal = @import("../universal.zig");
-const workspace = @import("../workspace.zig");
+const node = @import("../exec/node.zig");
+const universal = @import("../shell/universal.zig");
+const workspace = @import("../context/workspace.zig");
 
 const Shell = shellmod.Shell;
 

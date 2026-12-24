@@ -7,18 +7,18 @@
 //! reads a package index and prints what it found.
 
 const std = @import("std");
-const linux = @import("../os.zig").linux;
-const shellmod = @import("../shell.zig");
-const builtins = @import("../builtins.zig");
+const linux = @import("../base/os.zig").linux;
+const shellmod = @import("../shell/shell.zig");
+const builtins = @import("../builtins/builtins.zig");
 const ports = @import("../builtins/ports.zig");
-const command_suggest = @import("../command_suggest.zig");
-const fs = @import("../fs.zig");
-const fuzzy = @import("../fuzzy.zig");
-const helper_proc = @import("../helper_proc.zig");
+const command_suggest = @import("../exec/command_suggest.zig");
+const fs = @import("../base/fs.zig");
+const fuzzy = @import("../base/fuzzy.zig");
+const helper_proc = @import("../base/helper_proc.zig");
 const highlight = @import("highlight.zig");
-const param_ops = @import("../param_ops.zig");
-const proc = @import("../proc.zig");
-const sys = @import("../sys.zig");
+const param_ops = @import("../shell/param_ops.zig");
+const proc = @import("../base/proc.zig");
+const sys = @import("../base/sys.zig");
 
 const Shell = shellmod.Shell;
 

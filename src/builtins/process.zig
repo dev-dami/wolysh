@@ -1,11 +1,11 @@
 //! Process attributes: `ulimit`, `umask`, `times`, `suspend` and `logout`.
 
 const std = @import("std");
-const os = @import("../os.zig");
+const os = @import("../base/os.zig");
 const linux = os.linux;
-const builtins = @import("../builtins.zig");
+const builtins = @import("builtins.zig");
 const options = @import("options.zig");
-const sys = @import("../sys.zig");
+const sys = @import("../base/sys.zig");
 
 const Ctx = builtins.Ctx;
 
@@ -410,7 +410,7 @@ pub fn logout(ctx: Ctx) u8 {
 // --- tests -----------------------------------------------------------------
 
 const testing = std.testing;
-const shellmod = @import("../shell.zig");
+const shellmod = @import("../shell/shell.zig");
 
 fn capture(sh: *shellmod.Shell, run: *const fn (Ctx) u8, argv: []const []const u8, status: *u8) ![]u8 {
     var fds: [2]i32 = undefined;
