@@ -139,7 +139,7 @@ words. Tests move with the code they test.
 | `proc` (1,108) | `signals`, `lookup`, `wait`, `supervisor`, and launching |
 | `exec` (986, plus 861 of tests) | `errors`, `loops`, `tests`, and running statements |
 | `agent/sessions` (923) | `client`, `frames`, `host`, `relay` |
-| `agent/state` (516) | `base/clock`, `base/atomic_file`, `procinfo`, and the state folder |
+| `agent/state` (516) | `procinfo`, and the state folder. The clock and file writes left in step 2 |
 | `main` (790) | `app/args`, `app/startup`, `interactive/repl` |
 
 Second pass, with clear seams but less urgent:
@@ -174,18 +174,18 @@ Each step is one pull request that passes on its own.
 
 | # | Step | Needs | Result |
 | --- | --- | --- | --- |
-| 1 | **Guard.** A test that knows the layer of every file, from the map at the end. Today's wrong-way references and oversized files are listed as exceptions, and the lists may only shrink. Code inside `test` blocks is exempt | – | It can't get worse |
+| 1 | **Guard.** A test that knows the layer of every file, from the map at the end. Today's wrong-way references and oversized files are listed as exceptions, and the lists may only shrink. With the final map the first list starts at 18: the 24, less the eight misplaced files and `ports`, plus the three calls into `agent/state`. Code inside `test` blocks is exempt | – | It can't get worse |
 | 2 | **Base.** Clock, safe file writes, names, versions and error text move out of `agent/state` and others | 1 | `proc` and `history` no longer reach `Shell` |
 | 3 | **Folders.** A script moves every file and rewrites its imports. Update `AGENTS.md` and `CONTRIBUTING.md`. `tests/pty_test.py` completes `src/lex` to `src/lexer.zig`, so give it a fixture file | 2 | Final paths, moved once |
 | 4 | **Builtins.** `exec/builtin.zig`, the table pointer, the shared test helper | 3 | The 28-file loop is gone |
 | 5 | **Shell and exec.** The `test` operators, then the directory, process substitution and prompt string pointers | 4 | |
-| 6 | **Runtime.** The log query, the attached prompt and `compgen` pointers, and message types into `wire` | 4 | No exceptions left |
-| 7 | Split `output_query` and `workspace` | 6 | |
-| 8 | Split `runs`, `sessions` and `state` | 6 | |
-| 9 | Split `proc`, `exec` and `main` | 6 | |
-| 10 | Split `expand` and `parser` | 6 | |
-| 11 | Split `history` | 6 | |
-| 12 | Split `complete`, put its 14 variables in one struct, and move candidates to `context/completion/` | 6 | Ready for async suggestions |
+| 6 | **Runtime.** The log query, the attached prompt and `compgen` pointers, and message types into `wire`. Port listing moves to `context/ports.zig` | 4 | With step 5, no wrong-way references left |
+| 7 | Split `output_query` and `workspace` | 5, 6 | |
+| 8 | Split `runs`, `sessions` and `state` | 5, 6 | |
+| 9 | Split `proc`, `exec` and `main` | 5, 6 | |
+| 10 | Split `expand` and `parser` | 5, 6 | |
+| 11 | Split `history` | 5, 6 | |
+| 12 | Split `complete`, put its 14 variables in one struct, and move candidates to `context/completion/` | 5, 6 | Ready for async suggestions |
 | 13 | Split `editor` | 12 | |
 | 14 | Split `builtins`, then the second-pass files | 9 | |
 | 15 | Split the `Shell` methods into files | 9, 10 | |
@@ -196,8 +196,8 @@ file stays as the front door: it re-exports its parts and imports their tests, s
 callers and `src/tests.zig` don't change. The guard keeps one exception list per
 folder, so branches don't collide.
 
-Before step 12 moves the candidates down, four things they use must go to `shell`
-or `lang`: completion specs, `shopt` names, `set` option names and keywords.
+Before step 12 moves the candidates down, three things they use must go to
+`shell` or `lang`: `shopt` names, `set` option names and keywords.
 
 Step 16 is the riskiest, since it edits about 60 files. It is also optional: no
 planned feature is blocked on it.
