@@ -30,21 +30,37 @@ macOS ships is 3.2.
 ## Linux and macOS
 
 The shell is written against Linux system calls. Import `linux` from
-`src/os.zig`, never from `std.os`: on macOS that name is `src/os/darwin.zig`,
+`src/base/os.zig`, never from `std.os`: on macOS that name is `src/base/os/darwin.zig`,
 which offers the same calls on top of libSystem. A call that only Linux has
 needs a counterpart there. `zig build test-exe -Dtarget=aarch64-macos` compiles
 the macOS build, tests included, on any machine.
 
 ## Where code goes
 
-`src/` is being sorted into layers, following the
-[refactor plan](docs/architecture/refactor-plan.md). A file may import its own
-layer or a lower one, and holds at most 700 lines of code, not counting tests.
-`python3 tests/layout_test.py` checks this in under a second, without a build.
+Each folder in `src/` is a layer. A file may import its own folder or a lower
+one, never a higher one. From high to low:
 
-- **New file:** add it to `FILES` in that test, under its layer. If it has tests,
-  import it in `src/tests.zig` too.
-- **Fixed an old exception:** remove it from the test's lists. Don't add new ones.
+| Folder | Holds |
+| --- | --- |
+| `app` | the settings command and updates |
+| `interactive` | line editor, menus, prompt, hints, recovery |
+| `builtins` | one file per larger builtin, and the table of all of them |
+| `context` | what surrounds you: the project and its tasks |
+| `runtime` | background runs, sessions, the daemon |
+| `exec` | statements, pipelines, redirections, functions, `parallel` |
+| `shell` | shell state, variables, expansion, arithmetic, history, traps |
+| `lang` | lexer, parser, syntax tree |
+| `query` | the engine behind `out` |
+| `base` | system calls, files, clock, processes, text helpers |
+
+`context` and `runtime` may not import each other, nor may `lang` and `query`.
+A file holds at most 700 lines of code, not counting tests.
+
+`python3 tests/layout_test.py` checks all this in under a second, without a
+build. It lists the files that still break a rule. Remove a file from the list
+once it is fixed, and don't add new ones. A file with unit tests must also be
+imported in `src/tests.zig`, or Zig may skip them. The
+[refactor plan](docs/architecture/refactor-plan.md) says what comes next.
 
 ## Measure performance
 

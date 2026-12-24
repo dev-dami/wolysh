@@ -6,6 +6,9 @@ exists today is in [capabilities.md](capabilities.md).
 **The refactor changes no behaviour.** It moves code, cuts wrong-way references
 and adds a check that stops them coming back. New features start after it.
 
+**Done so far:** steps 1 to 3. The rest of this page uses the file names from
+before step 3; [the last table](#where-every-file-went) says where each one is now.
+
 ## The problem
 
 `src/` has 113 files and 70,833 lines, 12,959 of them tests. File length is the
@@ -265,13 +268,14 @@ agents would otherwise each invent their own.
 - **Reboot survival** needs a service manager (systemd or launchd) and storage
   outside the runtime folder. Decide before the task format is fixed.
 
-## Where every file goes
+## Where every file went
 
-The guard's table. Paths are today's names, without `src/` and `.zig`.
+Step 3 moved the files. Names on the right are the old ones, without `src/` and
+`.zig`. Each file kept its own name, except `agent/cli`, now `builtins/agent`.
 
 | Folder | Files |
 | --- | --- |
-| `base` | `compound`, `fs`, `fuzzy`, `gitbranch`, `helper_proc`, `interactive/term`, `interactive/wcwidth`, `os`, `os/darwin`, `proc`, `quote`, `regex`, `sys`, `timed_lock`, `value`. New: `clock`, `atomic_file`, `names`, `version` |
+| `base` | `compound`, `fs`, `fuzzy`, `gitbranch`, `helper_proc`, `interactive/term`, `interactive/wcwidth`, `os`, `os/darwin`, `proc`, `quote`, `regex`, `sys`, `timed_lock`, `value`. New: `atomic_file`, `clock`, `errno`, `names`, `version` |
 | `lang` | `ast`, `lexer`, `parser`, `executor/completeness`, `executor/cmdtext`. New: `test_ops` |
 | `query` | `output_query`, and the log query from `builtins/out` |
 | `shell` | `shell`, `arith`, `arrays`, `autoload`, `command_cache`, `expand`, `glob`, `history`, `jobs`, `param_ops`, `set_options`, `settings`, `special_vars`, `strict`, `universal`, `interactive/bindings`, `interactive/histexpand`, `interactive/theme` |
