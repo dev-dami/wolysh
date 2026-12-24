@@ -7,7 +7,6 @@ const std = @import("std");
 const Ctx = @import("../exec/builtin.zig").Ctx;
 const fs = @import("../base/fs.zig");
 
-
 /// A `+N` / `-N` operand: N counts from the left (0 is the current
 /// directory) or from the right.
 const Index = struct {
