@@ -57,8 +57,6 @@ OVERSIZED = {
     "exec/exec": 1000,
     "exec/pipeline": 900,
     "exec/redirect": 850,
-    "runtime/runs": 1350,
-    "runtime/sessions": 950,
     "builtins/builtins": 1150,
     "builtins/printf": 1000,
     "builtins/read": 750,

@@ -1,12 +1,12 @@
 //! The prompt of an attached session: the line editor on the session's
-//! terminal, for `runtime/sessions.zig`.
+//! terminal, for `runtime/sessions/host.zig`.
 
 const std = @import("std");
 const sys = @import("../base/sys.zig");
 const term = @import("../base/term.zig");
 const Shell = @import("../shell/shell.zig").Shell;
 const exec = @import("../exec/exec.zig");
-const sessions = @import("../runtime/sessions.zig");
+const session_host = @import("../runtime/sessions/host.zig");
 const Editor = @import("editor.zig").Editor;
 const prompt = @import("prompt.zig");
 
@@ -14,7 +14,7 @@ const prompt = @import("prompt.zig");
 var editor: Editor = undefined;
 
 pub fn install() void {
-    sessions.prompt = .{ .open = open, .read = read, .close = close };
+    session_host.prompt = .{ .open = open, .read = read, .close = close };
 }
 
 fn open(sh: *Shell, tty: i32) void {
@@ -25,7 +25,7 @@ fn close() void {
     editor.deinit();
 }
 
-fn read(sh: *Shell, name: []const u8) sessions.Prompt.Input {
+fn read(sh: *Shell, name: []const u8) session_host.Prompt.Input {
     var text: std.Io.Writer.Allocating = .init(sh.gpa);
     defer text.deinit();
     text.writer.print("[{s}] ", .{name}) catch {};
