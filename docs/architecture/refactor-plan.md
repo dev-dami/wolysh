@@ -6,8 +6,10 @@ exists today is in [capabilities.md](capabilities.md).
 **The refactor changes no behaviour.** It moves code, cuts wrong-way references
 and adds a check that stops them coming back. New features start after it.
 
-**Done so far:** steps 1 to 6: no file imports a higher layer any more. The rest of this page uses the file names from
-before step 3; [the last table](#where-every-file-went) says where each one is now.
+**Done:** steps 1 to 15. No file imports a higher layer, and 6 files hold more than
+700 lines of code, down from 22 when the check began. Step 16 waits until a feature
+needs it. The rest of this page is the plan as written, with the file names from
+before step 3; [the last tables](#where-every-file-went) say where each one is now.
 
 ## The problem
 
@@ -280,9 +282,42 @@ Step 3 moved the files. Names on the right are the old ones, without `src/` and
 | `query` | `output_query`, and the log query from `builtins/out` |
 | `shell` | `shell`, `arith`, `arrays`, `autoload`, `command_cache`, `expand`, `glob`, `history`, `jobs`, `param_ops`, `set_options`, `settings`, `special_vars`, `strict`, `universal`, `interactive/bindings`, `interactive/histexpand`, `interactive/theme` |
 | `exec` | `exec`, `command_suggest`, `login`, `node`, `parallel`, `stdin_script`, and the rest of `executor/`. New: `builtin`, `test_ops` |
-| `context` | `workspace`. New: `ports`, later `completion/` |
+| `context` | `workspace`. New: `ports`, `completion/` |
 | `runtime` | `agent/daemon`, `agent/pty`, `agent/runs`, `agent/sessions`, `agent/state`, `agent/wire` |
 | `builtins` | `builtins`, `agent/cli`, everything in `builtins/` |
 | `interactive` | the rest of `interactive/` |
 | `app` | `config_cmd`, `update` |
 | `src` | `main`, `tests` |
+
+Steps 7 to 15 then split the large ones. A file that was split keeps its name and
+what it exports, and its parts are in a folder of the same name:
+
+| File | Parts |
+| --- | --- |
+| `base/proc` | `launch`, `lookup`, `signals`, `supervisor`, `wait` |
+| `base/regex` | `backtrack`, `chars`, `compile`, `parse`, `vm` |
+| `lang/parser` | `command`, `compound`, `cond`, `expr`, `function`, `heredoc`, `words` |
+| `query/output_query` | `budget`, `classify`, `failure`, `failures`, `format`, `lines`, `recognizer`, `recognizer_text`, `search`, `text` |
+| `shell/expand` | `brace`, `fields`, `param`, `param_syntax`, `scan`, `substitute` |
+| `shell/history` | `feedback`, `format`, `rank`, `store` |
+| `shell/shell` | `cwd`, `env`, `funcs`, `options`, `reap`, `traps`, `vars`, `wait` |
+| `exec/exec` | `errors`, `loops`, `tests` |
+| `exec/pipeline` | `background`, `coproc` |
+| `context/workspace` | `parse`, `project`, `steps`, `summary`, `types`, `venv` |
+| `runtime/runs` | `common`, `logs`, `manage`, `start`, `wait` |
+| `runtime/sessions` | `client`, `common`, `frames`, `host`, `relay` |
+| `runtime/state` | `procinfo` |
+| `builtins/printf` | `escapes`, `float`, `numbers`, `quoting` |
+| `builtins/read` | `input`, `mapfile` |
+| `interactive/complete` | `arguments`, `describe`, `git`, `options`, `processes`, `tools` |
+| `interactive/editor` | `dispatch`, `edit`, `frame`, `history`, `keys`, `menu`, `render`, `suggest` |
+
+Four went elsewhere:
+
+- `main` became `app/args`, `app/startup`, `interactive/config` and `interactive/repl`.
+- `builtins/builtins` keeps the table. `echo`, `names`, `job_wait`, `kill` and
+  `control` are beside it.
+- The sources of completion candidates are in `context/completion/`, without the
+  editor: `candidates`, `generate`, `helper`, `helptext`, `line`, `match`, `names`, `paths`, `spec`.
+- The reserved words are in `lang/keywords`, and the `shopt` names in
+  `shell/shopt_names`.

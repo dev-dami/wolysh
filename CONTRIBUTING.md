@@ -45,7 +45,7 @@ one, never a higher one. From high to low:
 | `app` | the settings command and updates |
 | `interactive` | line editor, menus, prompt, hints, recovery |
 | `builtins` | one file per larger builtin, and the table of all of them |
-| `context` | what surrounds you: the project and its tasks |
+| `context` | what surrounds you: the project, its tasks, what a word could complete to |
 | `runtime` | background runs, sessions, the daemon |
 | `exec` | statements, pipelines, redirections, functions, `parallel` |
 | `shell` | shell state, variables, expansion, arithmetic, history, traps |

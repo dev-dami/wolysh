@@ -93,8 +93,8 @@ this is in [refactor-plan.md](refactor-plan.md).
 
 ## What to build on
 
-- **Runs** (`agent/runs.zig`): supervisor, metadata and log per task. The start of the task runtime.
-- **The session protocol** (`agent/wire.zig`): framed JSON that can also pass open files. Enough for an event stream.
+- **Runs** (`runtime/runs.zig`): supervisor, metadata and log per task. The start of the task runtime.
+- **The session protocol** (`runtime/wire.zig`): framed JSON that can also pass open files. Enough for an event stream.
 - **The project model** (`workspace.zig`): cached per folder, already used by completion and the prompt.
 - **History metadata** (`history.zig`): most of an execution record is on disk already.
 - **The background helper** (`helper_proc.zig`): time-limited child processes, the base for asynchronous suggestions.
