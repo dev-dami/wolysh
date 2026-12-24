@@ -773,6 +773,8 @@ keyboard macros are not supported.
   `$name`; a Bash array gives element 0, as in Bash.
 - Regular expressions with back-references give up (no match) after a fixed
   amount of work instead of running for exponential time.
+- `BASH_ENV` is ignored: a non-interactive wolysh reads no startup file. Load
+  one yourself with `source FILE`, or run the script with Bash.
 - `read -e` uses the terminal driver's line editing, not the line editor.
 - `<` and `>` in `[[ ]]` compare bytes; Bash orders them by the current
   locale's collation.

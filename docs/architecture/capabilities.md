@@ -34,7 +34,7 @@ this is in [refactor-plan.md](refactor-plan.md).
 | Learns from failures | Have | A command that failed last time ranks below one that worked (`history.zig:100`) | Worked or failed only. The kind of failure isn't kept |
 | Knows active services | Missing | `ports` lists listeners and owners | Never consulted while typing |
 | "Detected development script · Last used yesterday" | Missing | Both facts are stored already (`workspace.summary`, history time) | A hint is a bare text suffix. It can't carry a reason, and nothing draws a second line |
-| Never slows typing | Partly | Helper programs run only on Tab, with time limits; `zig build -l` runs in the background | Work happens inside the key handler. A late answer waits for your next key |
+| Never slows typing | Partly | Helper programs run only on Tab, with time limits; `zig build -l` runs in the background | Work happens inside the key handler. A late answer waits for your next key. Your own completion functions (`complete -F`) have no time limit |
 
 ## Errors: from exit codes to diagnostics
 
@@ -57,7 +57,7 @@ this is in [refactor-plan.md](refactor-plan.md).
 
 | Target | State | What exists | Gap |
 | --- | --- | --- | --- |
-| Tasks outlive the shell | Have | Each run has its own supervisor | Nothing survives a reboot. State lives in the runtime folder and is deleted after 24 hours |
+| Tasks outlive the shell | Have | Each run has its own supervisor | Nothing survives a reboot. State lives in the runtime folder, and finished runs are cleaned up after 24 hours by default (`WSH_RUN_TTL`) |
 | One list of tasks | Partly | `wsh run status` shows name, state, status, time and command | `&` jobs and runs are separate lists with separate IDs |
 | Wait until ready | Partly | `run wait --match TEXT` waits for a log line | No wait for a port, URL or file |
 | CPU and memory per task | Missing | `time` and `times` measure a command | Nothing samples a run |
@@ -98,4 +98,4 @@ this is in [refactor-plan.md](refactor-plan.md).
 - **The project model** (`workspace.zig`): cached per folder, already used by completion and the prompt.
 - **History metadata** (`history.zig`): most of an execution record is on disk already.
 - **The background helper** (`helper_proc.zig`): time-limited child processes, the base for asynchronous suggestions.
-- **Two launch points**: a user's program starts in `tryExec` (`proc.zig:667`) or in the `exec` builtin (`builtins.zig:1129`). A policy on programs has only those to cover. A policy on paths must also cover redirections and builtins, which never start a program.
+- **Two launch points**: a user's program starts in `tryExec` (`proc.zig:667`) or in the `exec` builtin (`builtins.zig:1129`). wolysh also starts programs of its own: the login and `import-env` helper (`login.zig:181`), the editor for `wsh config edit` (`config_cmd.zig:531`), and the supervisor and daemon. A policy on programs must decide on each of these. A policy on paths must also cover redirections and builtins, which never start a program.
