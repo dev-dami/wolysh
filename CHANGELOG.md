@@ -17,6 +17,11 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 - The README has badges, an install command that picks the build for your
   machine, and benchmark charts of all four shells in milliseconds, for Linux
   and for a Mac, instead of wolysh as a percentage of Bash.
+- The README's install command finds the newest release by itself. New
+  recordings show the command line catching mistakes before Enter, and getting
+  a cancelled or older line back.
+- The source is organised in layers, one folder each, and the largest files are
+  split. Nothing changes in how the shell behaves.
 
 ## [0.9.0] - 2026-12-22
 
