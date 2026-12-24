@@ -85,7 +85,7 @@ pub fn completeProcesses(arena: Allocator, word: []const u8, what: enum { pids, 
     for (try ownProcesses(arena)) |process| {
         switch (what) {
             .pids => {
-                if (!wordMatches(process.pid, word) and !(match_mod.match_mode != .prefix and wordMatches(process.name, word))) continue;
+                if (!wordMatches(process.pid, word) and !(match_mod.scan.match_mode != .prefix and wordMatches(process.name, word))) continue;
                 const text = try std.mem.concat(arena, u8, &.{ process.pid, " " });
                 try items.append(arena, text);
                 try note(arena, notes, text, process.name);

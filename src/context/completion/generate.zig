@@ -51,7 +51,7 @@ pub const Request = struct {
 };
 
 pub fn programmable(sh: *Shell, arena: Allocator, line: []const u8, cursor: usize, ctx: Context, spec: Spec, items: *std.ArrayList([]const u8)) !bool {
-    if (!match_mod.helpers_allowed) return true;
+    if (!match_mod.scan.helpers_allowed) return true;
     // No command index: the word being completed is the command name itself,
     // so the function sees every word of the line.
     const first = ctx.command_index orelse 0;

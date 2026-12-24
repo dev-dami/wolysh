@@ -107,7 +107,7 @@ pub fn completeArgument(sh: *Shell, arena: Allocator, line: []const u8, cursor: 
     }
     // Sources that need a helper process offer nothing for a hint or the
     // live list, rather than files that do not belong there.
-    if (!match_mod.helpers_allowed and (eql(name, "git") or eql(name, "cargo") or eql(name, "zig") or eql(name, "systemctl"))) return true;
+    if (!match_mod.scan.helpers_allowed and (eql(name, "git") or eql(name, "cargo") or eql(name, "zig") or eql(name, "systemctl"))) return true;
     if (try completeKnownCommand(sh, arena, ctx, name, previous, items, notes, kind)) |sort| return sort;
     // `zig build` evaluates build.zig for anything it is asked, `--help`
     // included, so with `workspace_exec` off its arguments are handled here

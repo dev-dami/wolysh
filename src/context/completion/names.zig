@@ -103,12 +103,12 @@ pub fn commandNames(sh: *Shell, arena: Allocator, prefix: []const u8, out: *std.
         defer handle.close();
 
         while (handle.next()) |entry| {
-            if (match_mod.live_bound) {
-                if (match_mod.path_left == 0) {
-                    match_mod.path_exceeded = true;
+            if (match_mod.scan.live_bound) {
+                if (match_mod.scan.path_left == 0) {
+                    match_mod.scan.path_exceeded = true;
                     return;
                 }
-                match_mod.path_left -= 1;
+                match_mod.scan.path_left -= 1;
             }
             if (!wordMatches(entry.name, prefix)) continue;
             if (entry.kind != .file and entry.kind != .unknown and entry.kind != .symlink) continue;
@@ -238,7 +238,7 @@ pub fn completeJobs(sh: *Shell, arena: Allocator, word: []const u8, items: *std.
 pub fn accountNames(arena: Allocator, of: enum { users, groups }, prefix: []const u8, out: *std.ArrayList([]const u8)) !void {
     // macOS asks a directory service, which may be a company's and take
     // seconds: Tab may wait for that, a typed key may not.
-    if (os.is_darwin and !match_mod.helpers_allowed) return;
+    if (os.is_darwin and !match_mod.scan.helpers_allowed) return;
     const text = ((if (of == .users) os.passwdText(arena, .all) else os.groupText(arena)) catch null) orelse return;
     var lines = std.mem.splitScalar(u8, text, '\n');
     while (lines.next()) |line| {

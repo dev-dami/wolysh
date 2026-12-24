@@ -46,13 +46,13 @@ fn gitLines(sh: *Shell, arena: Allocator, argv: []const []const u8) ![]const []c
 }
 
 fn gitSubcommands(sh: *Shell, arena: Allocator) ![]const []const u8 {
-    if (helper.git_commands) |names| return names;
+    if (helper.cache.git_commands) |names| return names;
     const names = try gitLines(sh, arena, &.{ "git", "--list-cmds=main,others,alias,nohelpers" });
     // Cache only a real answer, so a timeout is retried next time.
     if (names.len == 0) return names;
-    if (helper.cache_gpa == null) helper.cache_gpa = std.heap.smp_allocator;
-    helper.git_commands = try ownLines(helper.cache_gpa.?, names);
-    return helper.git_commands.?;
+    if (helper.cache.gpa == null) helper.cache.gpa = std.heap.smp_allocator;
+    helper.cache.git_commands = try ownLines(helper.cache.gpa.?, names);
+    return helper.cache.git_commands.?;
 }
 
 pub fn completeGit(sh: *Shell, arena: Allocator, ctx: Context, items: *std.ArrayList([]const u8), notes: *Notes) !void {

@@ -12,13 +12,37 @@ pub const max_entries = 5000;
 /// How the built-in sources compare a name with the typed word. `complete`
 /// widens it pass by pass when the word matches nothing.
 pub const MatchMode = enum { prefix, prefix_icase, substring, subsequence };
-pub var match_mode: MatchMode = .prefix;
-/// False while `suggest` works out an inline hint on a key press: no helper
-/// process, no completion function and nothing slower than a directory read.
-pub var helpers_allowed = true;
+
+/// What the scan under way may do and has used up. There is one at a time.
+pub const Scan = struct {
+    match_mode: MatchMode = .prefix,
+    /// False while `suggest` works out an inline hint on a key press: no helper
+    /// process, no completion function and nothing slower than a directory read.
+    helpers_allowed: bool = true,
+    /// Directory entries a live call may still read, and whether it ran out.
+    /// Only `live` sets them (`live_bound`); other callers leave the scan
+    /// unbounded.
+    live_bound: bool = false,
+    scan_left: usize = std.math.maxInt(usize),
+    scan_exceeded: bool = false,
+    /// Entries of `PATH` directories a live call may still read. A `PATH` is
+    /// read in full (it is not a "directory too big"), so running out only
+    /// stops the list there.
+    /// A variable so a test can lower it.
+    path_scan_limit: usize = 4 * max_entries,
+    path_left: usize = 0,
+    /// Set when the `PATH` budget ran out: the list may lack later matches, so
+    /// the result is partial and offers no inline extension.
+    path_exceeded: bool = false,
+    /// Test counters: directory listings opened and entries read by the path
+    /// completers.
+    dir_listings: usize = 0,
+    listed_entries: usize = 0,
+};
+pub var scan: Scan = .{};
 
 pub fn wordMatches(name: []const u8, typed: []const u8) bool {
-    return switch (match_mode) {
+    return switch (scan.match_mode) {
         .prefix => std.mem.startsWith(u8, name, typed),
         .prefix_icase => startsWithIgnoreCase(name, typed),
         .substring => containsIgnoreCase(name, typed),
@@ -28,7 +52,7 @@ pub fn wordMatches(name: []const u8, typed: []const u8) bool {
 
 /// `matches` for file names, which match without case even on the first pass.
 pub fn pathMatches(name: []const u8, typed: []const u8) bool {
-    return if (match_mode == .prefix) startsWithIgnoreCase(name, typed) else wordMatches(name, typed);
+    return if (scan.match_mode == .prefix) startsWithIgnoreCase(name, typed) else wordMatches(name, typed);
 }
 
 fn containsIgnoreCase(text: []const u8, part: []const u8) bool {
@@ -61,39 +85,18 @@ pub fn startsWithIgnoreCase(text: []const u8, prefix: []const u8) bool {
 
 // --- entry point ----------------------------------------------------------------------
 
-/// Directory entries a live call may still read, and whether it ran out.
-/// Only `live` sets them (`live_bound`); other callers leave the scan
-/// unbounded.
-pub var live_bound = false;
-pub var scan_left: usize = std.math.maxInt(usize);
-pub var scan_exceeded = false;
-/// Entries of `PATH` directories a live call may still read. A `PATH` is
-/// read in full (it is not a "directory too big"), so running out only
-/// stops the list there.
-/// A variable so a test can lower it.
-pub var path_scan_limit: usize = 4 * max_entries;
-pub var path_left: usize = 0;
-/// Set when the `PATH` budget ran out: the list may lack later matches, so
-/// the result is partial and offers no inline extension.
-pub var path_exceeded = false;
-
-/// Test counters: directory listings opened and entries read by the path
-/// completers.
-pub var dir_listings: usize = 0;
-pub var listed_entries: usize = 0;
-
 pub fn countListing() void {
-    if (builtin.is_test) dir_listings += 1;
+    if (builtin.is_test) scan.dir_listings += 1;
 }
 
 /// Counts one entry read and reports whether the scan may go on.
 pub fn scanEntry() bool {
-    if (builtin.is_test) listed_entries += 1;
-    if (!live_bound) return true;
-    if (scan_left == 0) {
-        scan_exceeded = true;
+    if (builtin.is_test) scan.listed_entries += 1;
+    if (!scan.live_bound) return true;
+    if (scan.scan_left == 0) {
+        scan.scan_exceeded = true;
         return false;
     }
-    scan_left -= 1;
+    scan.scan_left -= 1;
     return true;
 }

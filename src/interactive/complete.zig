@@ -92,9 +92,9 @@ pub fn complete(sh: *Shell, arena: Allocator, line: []const u8, cursor: usize) !
     if (pass.result.items.len > 0 or !pass.widen) return pass.result;
     // Nothing starts with the word: try it without case, then anywhere in
     // a name, then as a subsequence, as fish does.
-    defer match_mod.match_mode = .prefix;
+    defer match_mod.scan.match_mode = .prefix;
     for ([_]MatchMode{ .prefix_icase, .substring, .subsequence }) |mode| {
-        match_mod.match_mode = mode;
+        match_mod.scan.match_mode = mode;
         pass = try completePass(sh, arena, line, cursor);
         if (pass.result.items.len == 0) continue;
         if (mode == .subsequence) try rankFuzzy(arena, &pass.result, try parseLine(arena, line, cursor));
@@ -108,8 +108,8 @@ pub fn complete(sh: *Shell, arena: Allocator, line: []const u8, cursor: usize) !
 /// take part (paths, commands, variables); nothing runs.
 pub fn suggest(sh: *Shell, arena: Allocator, line: []const u8) !?[]const u8 {
     if (line.len == 0 or isBlankByte(line[line.len - 1]) or line[line.len - 1] == '\n') return null;
-    match_mod.helpers_allowed = false;
-    defer match_mod.helpers_allowed = true;
+    match_mod.scan.helpers_allowed = false;
+    defer match_mod.scan.helpers_allowed = true;
     return hintOf((try completePass(sh, arena, line, line.len)).result, line);
 }
 
@@ -136,38 +136,38 @@ pub fn live(sh: *Shell, arena: Allocator, line: []const u8) !Result {
     if (globhint.wordAt(line, line.len)) |w| {
         if (hasUnquotedGlob(line[w.start..w.end])) return none;
     }
-    match_mod.helpers_allowed = false;
-    defer match_mod.helpers_allowed = true;
+    match_mod.scan.helpers_allowed = false;
+    defer match_mod.scan.helpers_allowed = true;
     // The scan bound belongs to this call alone: an explicit Tab, and the
     // next live call, start with a full scan.
-    match_mod.live_bound = true;
-    match_mod.scan_left = globhint.max_entries;
-    match_mod.scan_exceeded = false;
-    match_mod.path_left = match_mod.path_scan_limit;
-    match_mod.path_exceeded = false;
+    match_mod.scan.live_bound = true;
+    match_mod.scan.scan_left = globhint.max_entries;
+    match_mod.scan.scan_exceeded = false;
+    match_mod.scan.path_left = match_mod.scan.path_scan_limit;
+    match_mod.scan.path_exceeded = false;
     defer {
-        match_mod.live_bound = false;
-        match_mod.scan_left = std.math.maxInt(usize);
-        match_mod.scan_exceeded = false;
-        match_mod.path_exceeded = false;
+        match_mod.scan.live_bound = false;
+        match_mod.scan.scan_left = std.math.maxInt(usize);
+        match_mod.scan.scan_exceeded = false;
+        match_mod.scan.path_exceeded = false;
     }
     var first = (try completePass(sh, arena, line, line.len)).result;
     if (first.items.len > 0) {
-        first.partial = match_mod.scan_exceeded or match_mod.path_exceeded;
+        first.partial = match_mod.scan.scan_exceeded or match_mod.scan.path_exceeded;
         return first;
     }
-    match_mod.scan_left = globhint.max_entries;
-    match_mod.scan_exceeded = false;
-    match_mod.path_exceeded = false;
-    match_mod.path_left = match_mod.path_scan_limit;
-    match_mod.match_mode = .substring;
-    defer match_mod.match_mode = .prefix;
+    match_mod.scan.scan_left = globhint.max_entries;
+    match_mod.scan.scan_exceeded = false;
+    match_mod.scan.path_exceeded = false;
+    match_mod.scan.path_left = match_mod.scan.path_scan_limit;
+    match_mod.scan.match_mode = .substring;
+    defer match_mod.scan.match_mode = .prefix;
     const second = (try completePass(sh, arena, line, line.len)).result;
     // A directory too big to scan within the bound shows nothing rather
     // than a partial, arbitrary list.
-    if (match_mod.scan_exceeded) return none;
+    if (match_mod.scan.scan_exceeded) return none;
     var out = second;
-    out.partial = out.partial or match_mod.path_exceeded;
+    out.partial = out.partial or match_mod.scan.path_exceeded;
     return out;
 }
 
@@ -183,7 +183,7 @@ fn completePass(sh: *Shell, arena: Allocator, line: []const u8, cursor: usize) !
     var notes: Notes = .empty;
     var sort = true;
     var kind: Kind = .other;
-    var widen = ctx.word.len > 0 and match_mod.helpers_allowed;
+    var widen = ctx.word.len > 0 and match_mod.scan.helpers_allowed;
 
     if (variableReference(ctx.raw)) |dollar| {
         const at_start = dollar == 0;
@@ -227,7 +227,7 @@ fn completePass(sh: *Shell, arena: Allocator, line: []const u8, cursor: usize) !
     } else if (ctx.command_index == null and !ctx.redirect) {
         kind = .commands;
         const word = ctx.raw;
-        if (match_mod.match_mode != .subsequence) {
+        if (match_mod.scan.match_mode != .subsequence) {
             try completeCommands(sh, arena, word, &items);
         } else if (word.len >= 2 and std.mem.indexOfScalar(u8, word, '/') == null) {
             // Typo corrections stand in for a fuzzy match of every name on
@@ -442,7 +442,7 @@ test "long options of a command come from its --help" {
     const res = try complete(&sh, arena_state.allocator(), "ls --almost-a", 13);
     try testing.expectEqual(@as(usize, 1), res.items.len);
     try testing.expectEqualStrings("--almost-all ", res.items[0]);
-    try testing.expect(helper.option_cache.get("ls") != null);
+    try testing.expect(helper.cache.options.get("ls") != null);
 }
 
 test "an autoloadable function completes in every match mode" {
@@ -559,7 +559,7 @@ test "a word that is no prefix matches without case, then inside, then fuzzily" 
     res = try complete(&sh, arena, "echo $GREE", 10);
     try testing.expectEqualStrings("$greeting ", res.items[0]);
     // The match mode is back to prefixes afterwards.
-    try testing.expectEqual(MatchMode.prefix, match_mod.match_mode);
+    try testing.expectEqual(MatchMode.prefix, match_mod.scan.match_mode);
 }
 
 test "abbreviated directories expand, as in zsh" {
@@ -664,7 +664,7 @@ test "inline hints come from unambiguous completions" {
     try testing.expect((try suggest(&sh, arena, "cat src/")) == null);
     try testing.expect((try suggest(&sh, arena, "cat ")) == null);
     try testing.expect((try suggest(&sh, arena, "cat readme")) == null);
-    try testing.expect(match_mod.helpers_allowed);
+    try testing.expect(match_mod.scan.helpers_allowed);
 }
 
 test "cd offers the directories under CDPATH" {
@@ -714,20 +714,20 @@ test "live completion leaves a glob word alone and bounds the substring scan" {
     defer big.deinit();
 
     var buf: [128]u8 = undefined;
-    match_mod.dir_listings = 0;
-    match_mod.listed_entries = 0;
+    match_mod.scan.dir_listings = 0;
+    match_mod.scan.listed_entries = 0;
     const globbed = try live(&sh, arena, try std.fmt.bufPrint(&buf, "cat {s}/*.unlikely", .{big.path}));
     try testing.expectEqual(@as(usize, 0), globbed.items.len);
-    try testing.expectEqual(@as(usize, 0), match_mod.dir_listings);
-    try testing.expectEqual(@as(usize, 0), match_mod.listed_entries);
+    try testing.expectEqual(@as(usize, 0), match_mod.scan.dir_listings);
+    try testing.expectEqual(@as(usize, 0), match_mod.scan.listed_entries);
 
     // No name starts with the word, so the substring pass runs; it stops at
     // the bound and shows nothing.
-    match_mod.listed_entries = 0;
+    match_mod.scan.listed_entries = 0;
     const subs = try live(&sh, arena, try std.fmt.bufPrint(&buf, "cat {s}/zzz", .{big.path}));
     try testing.expectEqual(@as(usize, 0), subs.items.len);
-    try testing.expect(match_mod.listed_entries <= 20000 + globhint.max_entries + 1);
-    try testing.expect(match_mod.listed_entries < 2 * 20000);
+    try testing.expect(match_mod.scan.listed_entries <= 20000 + globhint.max_entries + 1);
+    try testing.expect(match_mod.scan.listed_entries < 2 * 20000);
 }
 
 test "a live scan that hit its budget offers no inline extension" {
@@ -765,8 +765,8 @@ test "a live PATH scan that hit its budget is partial" {
         _ = linux.fchmodat(linux.AT.FDCWD, f.ptr, 0o700);
     }
     try sh.setEnv("PATH", big.path);
-    match_mod.path_scan_limit = 4;
-    defer match_mod.path_scan_limit = 4 * globhint.max_entries;
+    match_mod.scan.path_scan_limit = 4;
+    defer match_mod.scan.path_scan_limit = 4 * globhint.max_entries;
 
     const result = try live(&sh, arena, "pxq");
     try testing.expect(result.items.len > 0);
