@@ -5,12 +5,11 @@
 //! sequences longer than one key and keyboard macros are not supported.
 
 const std = @import("std");
-const builtins = @import("../builtins.zig");
+const Ctx = @import("../exec/builtin.zig").Ctx;
 const options = @import("options.zig");
-const bindings = @import("../interactive/bindings.zig");
-const fs = @import("../fs.zig");
+const bindings = @import("../shell/bindings.zig");
+const fs = @import("../base/fs.zig");
 
-const Ctx = builtins.Ctx;
 const Chord = bindings.Chord;
 
 const usage = "wsh: bind: usage: bind [-lpsvPSVX] [-m keymap] [-f filename] [-q name] [-u name] [-r keyseq] [-x keyseq:shell-command] [keyseq:readline-function]\n";

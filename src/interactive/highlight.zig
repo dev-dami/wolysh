@@ -5,13 +5,13 @@
 //! keeps the rendered line byte-identical to what the user typed.
 
 const std = @import("std");
-const lexer = @import("../lexer.zig");
-const shellmod = @import("../shell.zig");
-const builtins = @import("../builtins.zig");
-const autoload = @import("../autoload.zig");
-const proc = @import("../proc.zig");
-const sys = @import("../sys.zig");
-const theme_mod = @import("theme.zig");
+const lexer = @import("../lang/lexer.zig");
+const shellmod = @import("../shell/shell.zig");
+const builtins = @import("../exec/builtin.zig");
+const autoload = @import("../shell/autoload.zig");
+const proc = @import("../base/proc.zig");
+const sys = @import("../base/sys.zig");
+const theme_mod = @import("../shell/theme.zig");
 
 const Shell = shellmod.Shell;
 
@@ -477,17 +477,17 @@ fn isExecBuiltin(name: []const u8) bool {
 fn resolves(sh: *Shell, name: []const u8) bool {
     if (std.mem.indexOfScalar(u8, name, '/') != null) {
         // An explicit path: no need to allocate, just test it.
-        var buf: [@import("../os.zig").linux.PATH_MAX]u8 = undefined;
+        var buf: [@import("../base/os.zig").linux.PATH_MAX]u8 = undefined;
         if (name.len + 1 > buf.len) return false;
         @memcpy(buf[0..name.len], name);
         buf[name.len] = 0;
-        const fs = @import("../fs.zig");
+        const fs = @import("../base/fs.zig");
         return fs.isExecutable(buf[0..name.len :0]);
     }
 
     var arena_state = std.heap.ArenaAllocator.init(sh.gpa);
     defer arena_state.deinit();
-    const resolved = @import("../node.zig").resolve(sh, arena_state.allocator(), name) catch return false;
+    const resolved = @import("../exec/node.zig").resolve(sh, arena_state.allocator(), name) catch return false;
     return resolved != null;
 }
 
@@ -513,7 +513,7 @@ fn namesExistingPath(ctx: *Ctx, word: []const u8) bool {
             else => {},
         }
     }
-    var buf: [@import("../os.zig").linux.PATH_MAX]u8 = undefined;
+    var buf: [@import("../base/os.zig").linux.PATH_MAX]u8 = undefined;
     var n: usize = 0;
     if (word[0] == '~') {
         if (word.len > 1 and word[1] != '/') return false;
@@ -530,7 +530,7 @@ fn namesExistingPath(ctx: *Ctx, word: []const u8) bool {
     }
     buf[n] = 0;
     ctx.checks_left.* -= 1;
-    return @import("../fs.zig").exists(buf[0..n :0]);
+    return @import("../base/fs.zig").exists(buf[0..n :0]);
 }
 
 /// Whether an operand comes next, and not the end of the condition.
@@ -621,8 +621,10 @@ fn variableEnd(word: []const u8, start: usize) usize {
     return i;
 }
 
+const testShell = @import("../testing.zig").shell;
+
 test "highlighting preserves the source text" {
-    var sh = try Shell.initBare(std.testing.allocator);
+    var sh = try testShell();
     defer sh.deinit();
 
     var allocating: std.Io.Writer.Allocating = .init(std.testing.allocator);
@@ -649,7 +651,7 @@ test "highlighting preserves the source text" {
 }
 
 test "keywords are highlighted and NO_COLOR disables colour" {
-    var sh = try Shell.initBare(std.testing.allocator);
+    var sh = try testShell();
     defer sh.deinit();
 
     var allocating: std.Io.Writer.Allocating = .init(std.testing.allocator);
@@ -682,7 +684,7 @@ fn renderToString(sh: *Shell, src: []const u8) ![]u8 {
 }
 
 test "existing paths are underlined and missing ones are not" {
-    var sh = try Shell.initBare(std.testing.allocator);
+    var sh = try testShell();
     defer sh.deinit();
 
     const hit = try renderToString(&sh, "echo /etc");
@@ -700,7 +702,7 @@ test "existing paths are underlined and missing ones are not" {
 }
 
 test "a lone slash divides in an expression and names the root elsewhere" {
-    var sh = try Shell.initBare(std.testing.allocator);
+    var sh = try testShell();
     defer sh.deinit();
 
     for ([_][]const u8{ "let half = 12 / 2", "if x / 2 > 1 { print x }" }) |src| {
@@ -716,7 +718,7 @@ test "a lone slash divides in an expression and names the root elsewhere" {
 }
 
 test "unterminated quotes and stray brackets use the error colour" {
-    var sh = try Shell.initBare(std.testing.allocator);
+    var sh = try testShell();
     defer sh.deinit();
 
     const quote = try renderToString(&sh, "echo 'abc");
@@ -753,7 +755,7 @@ test "unterminated quotes and stray brackets use the error colour" {
 }
 
 test "an extglob group stays part of its word without extglob" {
-    var sh = try Shell.initBare(std.testing.allocator);
+    var sh = try testShell();
     defer sh.deinit();
 
     // With extglob off the operator and its `(` `)` are literal, as the
@@ -782,7 +784,7 @@ test "an extglob group stays part of its word without extglob" {
 }
 
 test "theme variables override the built-in colours" {
-    var sh = try Shell.initBare(std.testing.allocator);
+    var sh = try testShell();
     defer sh.deinit();
     sh.config.theme.command.set("magenta");
     sh.config.theme.comment.set("#010203");
@@ -808,7 +810,7 @@ fn renderLines(sh: *Shell, lines: []const []const u8) ![]u8 {
 }
 
 test "a closing brace on a continuation line is not an error" {
-    var sh = try Shell.initBare(std.testing.allocator);
+    var sh = try testShell();
     defer sh.deinit();
     const out = try renderLines(&sh, &.{ "if true {", "echo hi", "}" });
     defer std.testing.allocator.free(out);
@@ -820,7 +822,7 @@ test "a closing brace on a continuation line is not an error" {
 }
 
 test "a closing paren, done and esac on continuation lines are not errors" {
-    var sh = try Shell.initBare(std.testing.allocator);
+    var sh = try testShell();
     defer sh.deinit();
     const cases = [_][]const []const u8{
         &.{ "echo $(", "echo hi", ")" },
@@ -841,7 +843,7 @@ test "a closing paren, done and esac on continuation lines are not errors" {
 }
 
 test "case patterns are not commands" {
-    var sh = try Shell.initBare(std.testing.allocator);
+    var sh = try testShell();
     defer sh.deinit();
     const cases = [_][]const []const u8{
         &.{"case x in x) echo y;; esac"},
@@ -863,7 +865,7 @@ test "case patterns are not commands" {
 }
 
 test "a subshell closed on a later line is not an error" {
-    var sh = try Shell.initBare(std.testing.allocator);
+    var sh = try testShell();
     defer sh.deinit();
     const out = try renderLines(&sh, &.{ "(", "echo hi", ")" });
     defer std.testing.allocator.free(out);
@@ -871,7 +873,7 @@ test "a subshell closed on a later line is not an error" {
 }
 
 test "the path-check budget is shared by the lines of one frame" {
-    var sh = try Shell.initBare(std.testing.allocator);
+    var sh = try testShell();
     defer sh.deinit();
     var budget: u8 = 3;
     var count: usize = 0;
@@ -902,7 +904,7 @@ fn lastIsStray(sh: *Shell, lines: []const []const u8) !bool {
 }
 
 test "a word carried across lines keeps its nesting" {
-    var sh = try Shell.initBare(std.testing.allocator);
+    var sh = try testShell();
     defer sh.deinit();
     // A quote that belongs to an inner command is not left open.
     for ([_][]const u8{ "echo \"$(echo '\"')\"", "echo \"${x:-it's}\"", "echo $(echo \"a\" 'b')" }) |line| {
@@ -928,7 +930,7 @@ test "a word carried across lines keeps its nesting" {
 }
 
 test "brackets inside a string that spans lines are text" {
-    var sh = try Shell.initBare(std.testing.allocator);
+    var sh = try testShell();
     defer sh.deinit();
     // The `(` is in the string, so the final `)` is stray.
     for ([_][]const []const u8{
@@ -949,7 +951,7 @@ test "brackets inside a string that spans lines are text" {
 }
 
 test "a $( in single quotes, escaped or literal does not open a group" {
-    var sh = try Shell.initBare(std.testing.allocator);
+    var sh = try testShell();
     defer sh.deinit();
     // The stray `)` after a quoted `$(` is flagged again.
     const cases = [_][]const u8{ "echo '$(' )", "echo \\$( )" };

@@ -1,9 +1,9 @@
 //! `help [-ds] [pattern ...]`: the language overview and builtin reference.
 
 const std = @import("std");
-const builtins = @import("../builtins.zig");
+const builtins = @import("../exec/builtin.zig");
 const options = @import("options.zig");
-const describe = @import("describe.zig");
+const reserved = @import("../lang/keywords.zig");
 const out = @import("out.zig");
 
 const Ctx = builtins.Ctx;
@@ -192,7 +192,7 @@ pub fn run(ctx: Ctx) u8 {
         ctx.out(overview);
         forEachTopic(ctx, listTopic);
         ctx.out("\nKeywords: ");
-        for (describe.keywords, 0..) |word, i| {
+        for (reserved.keywords, 0..) |word, i| {
             if (i != 0) ctx.out(" ");
             ctx.out(word);
         }
@@ -204,7 +204,7 @@ pub fn run(ctx: Ctx) u8 {
     for (patterns) |pattern| {
         var query = Query{ .ctx = ctx, .pattern = pattern, .style = style };
         forEachTopic(&query, showTopic);
-        if (!query.matched and describe.isKeyword(pattern)) {
+        if (!query.matched and reserved.isKeyword(pattern)) {
             query.matched = true;
             ctx.outFmt("{s}: shell keyword; see `help` for the language overview\n", .{pattern});
         }

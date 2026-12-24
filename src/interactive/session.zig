@@ -4,16 +4,16 @@
 //! jobs on SIGHUP.
 
 const std = @import("std");
-const linux = @import("../os.zig").linux;
-const shellmod = @import("../shell.zig");
-const exec = @import("../exec.zig");
-const sys = @import("../sys.zig");
-const proc = @import("../proc.zig");
-const jobs = @import("../jobs.zig");
+const linux = @import("../base/os.zig").linux;
+const shellmod = @import("../shell/shell.zig");
+const exec = @import("../exec/exec.zig");
+const sys = @import("../base/sys.zig");
+const proc = @import("../base/proc.zig");
+const jobs = @import("../shell/jobs.zig");
 const prompt = @import("prompt.zig");
-const node = @import("../node.zig");
-const universal = @import("../universal.zig");
-const workspace = @import("../workspace.zig");
+const node = @import("../exec/node.zig");
+const universal = @import("../shell/universal.zig");
+const workspace = @import("../context/workspace.zig");
 
 const Shell = shellmod.Shell;
 
@@ -34,12 +34,14 @@ pub fn begin(sh: *Shell) void {
     session_pid = sys.getpid();
     known_cwd.clearRetainingCapacity();
     known_cwd.appendSlice(sh.gpa, sh.cwd) catch {};
+    sh.directory_check = checkDirectory;
 }
 
 pub fn end(sh: *Shell) void {
     // A `zig build -l` still running for Tab dies with the shell.
     workspace.stopSteps(sh.gpa);
     session_pid = 0;
+    sh.directory_check = null;
     known_cwd.deinit(sh.gpa);
     known_cwd = .empty;
 }
@@ -171,7 +173,7 @@ pub fn afterCommand(status: u8) void {
 /// Called after every statement: runs `chpwd` once the working directory has
 /// changed. Only the session process does; subshells and command
 /// substitutions would otherwise print into captured output.
-pub fn checkDirectory(sh: *Shell) void {
+fn checkDirectory(sh: *Shell) void {
     if (session_pid == 0 or std.mem.eql(u8, known_cwd.items, sh.cwd)) return;
     known_cwd.clearRetainingCapacity();
     known_cwd.appendSlice(sh.gpa, sh.cwd) catch {};

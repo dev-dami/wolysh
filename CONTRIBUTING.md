@@ -30,10 +30,43 @@ macOS ships is 3.2.
 ## Linux and macOS
 
 The shell is written against Linux system calls. Import `linux` from
-`src/os.zig`, never from `std.os`: on macOS that name is `src/os/darwin.zig`,
+`src/base/os.zig`, never from `std.os`: on macOS that name is `src/base/os/darwin.zig`,
 which offers the same calls on top of libSystem. A call that only Linux has
 needs a counterpart there. `zig build test-exe -Dtarget=aarch64-macos` compiles
 the macOS build, tests included, on any machine.
+
+## Where code goes
+
+Each folder in `src/` is a layer. A file may import its own folder or a lower
+one, never a higher one. From high to low:
+
+| Folder | Holds |
+| --- | --- |
+| `app` | the settings command and updates |
+| `interactive` | line editor, menus, prompt, hints, recovery |
+| `builtins` | one file per larger builtin, and the table of all of them |
+| `context` | what surrounds you: the project, its tasks, what a word could complete to |
+| `runtime` | background runs, sessions, the daemon |
+| `exec` | statements, pipelines, redirections, functions, `parallel` |
+| `shell` | shell state, variables, expansion, arithmetic, history, traps |
+| `lang` | lexer, parser, syntax tree |
+| `query` | the engine behind `out` |
+| `base` | system calls, files, clock, processes, text helpers |
+
+`context` and `runtime` may not import each other, nor may `lang` and `query`.
+A file holds at most 700 lines of code, not counting tests. To split a larger
+one, put its parts in a folder of the same name: `history.zig` stays the file
+others import, and `history/` holds its parts. The parts must not import each
+other in a loop.
+
+`python3 tests/layout_test.py` checks all this in under a second, without a
+build. It lists the files that still break a rule. Remove a file from the list
+once it is fixed, and don't add new ones.
+
+A file with unit tests must also be imported in `src/tests.zig`, or Zig may skip
+them. A test that runs builtins makes its shell with `shell()` from
+`src/testing.zig`. The [refactor plan](docs/architecture/refactor-plan.md) says
+what comes next.
 
 ## Measure performance
 

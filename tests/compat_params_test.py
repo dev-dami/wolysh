@@ -150,7 +150,7 @@ ARRAY_CASES = [
     "a=(1 2 3); a=x; declare -p a; b=(1 2); b+=3; declare -p b; s=ab; s+=cd; echo $s",
     "a=(1 2 3); unset 'a[0]' 'a[2]'; declare -p a; unset 'a[@]'; declare -p a",
     "a=(x y z); unset 'a[-1]'; echo ${a[@]} ${#a[@]}",
-    "cd src && f=(*.zig); [ ${#f[@]} -gt 3 ] && echo many",
+    "cd src/base && f=(*.zig); [ ${#f[@]} -gt 3 ] && echo many",
     "a=(x y); cat <<EOF\n${a[1]} ${#a[@]} \"${a[@]}\"\nEOF",
     "(a=(x y); echo ${a[1]}); echo after",
     # associative arrays

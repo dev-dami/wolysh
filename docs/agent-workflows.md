@@ -1,9 +1,9 @@
 # Agent workflows
 
 Use the native ReleaseFast binary for commands, scripts, and independent tasks.
-Wolysh is its own scripting language; existing Bash scripts should continue to
-run through Bash. Non-interactive execution does not load configuration,
-history, completion, or the prompt.
+Wolysh has its own scripting syntax and runs most Bash scripts unchanged; the
+unsupported parts are listed in the [language guide](language.md). Non-interactive
+execution does not load configuration, history, completion, or the prompt, and ignores `BASH_ENV`.
 
 ## Install and invoke
 

@@ -4,13 +4,11 @@
 //! `setup.bash` are used from wsh.
 
 const std = @import("std");
-const builtins = @import("../builtins.zig");
-const login = @import("../login.zig");
-const proc = @import("../proc.zig");
-const fs = @import("../fs.zig");
-const sys = @import("../sys.zig");
-
-const Ctx = builtins.Ctx;
+const Ctx = @import("../exec/builtin.zig").Ctx;
+const login = @import("../exec/login.zig");
+const proc = @import("../base/proc.zig");
+const fs = @import("../base/fs.zig");
+const sys = @import("../base/sys.zig");
 
 const usage = "wsh: import-env: usage: import-env [--shell PATH] FILE [ARGS...]\n";
 

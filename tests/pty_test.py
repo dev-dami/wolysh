@@ -411,10 +411,10 @@ def main():
 
     # 7. file completion
     s.clear()
-    s.send("cat src/lex\t")
-    s.drain_until(lambda: b"src/lexer.zig" in strip_ansi(s.buf))
+    s.send("cat src/lang/lex\t")
+    s.drain_until(lambda: b"src/lang/lexer.zig" in strip_ansi(s.buf))
     plain = strip_ansi(s.buf)
-    check("tab completes a path", b"src/lexer.zig" in plain, repr(plain[-300:]))
+    check("tab completes a path", b"src/lang/lexer.zig" in plain, repr(plain[-300:]))
     s.send(b"\x15")
     s.drain(0.2)
 
@@ -430,9 +430,9 @@ def main():
     # 8. history via Up arrow
     s.clear()
     s.send(b"\x1b[A")
-    s.drain_until(lambda: any(w in strip_ansi(s.buf) for w in (b"lh", b"echo interact", b"cat src/lex")))
+    s.drain_until(lambda: any(w in strip_ansi(s.buf) for w in (b"lh", b"echo interact", b"cat src/lang/lex")))
     plain = strip_ansi(s.buf)
-    check("up arrow recalls history", b"lh" in plain or b"echo interact" in plain or b"cat src/lex" in plain, repr(plain[-200:]))
+    check("up arrow recalls history", b"lh" in plain or b"echo interact" in plain or b"cat src/lang/lex" in plain, repr(plain[-200:]))
     s.send(b"\x15")
     s.drain(0.2)
 

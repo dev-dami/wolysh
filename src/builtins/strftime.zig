@@ -5,7 +5,7 @@
 //! anything else is a POSIX rule such as `EST5EDT,M3.2.0,M11.1.0`.
 
 const std = @import("std");
-const fs = @import("../fs.zig");
+const fs = @import("../base/fs.zig");
 
 const Allocator = std.mem.Allocator;
 

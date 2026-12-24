@@ -1,13 +1,12 @@
 //! `history`: list, edit and persist the command history.
 
 const std = @import("std");
-const builtins = @import("../builtins.zig");
-const history = @import("../history.zig");
-const histexpand = @import("../interactive/histexpand.zig");
+const Ctx = @import("../exec/builtin.zig").Ctx;
+const history = @import("../shell/history.zig");
+const histexpand = @import("../shell/histexpand.zig");
 const strftime = @import("strftime.zig");
-const shellmod = @import("../shell.zig");
+const shellmod = @import("../shell/shell.zig");
 
-const Ctx = builtins.Ctx;
 const Shell = shellmod.Shell;
 
 const usage = "history: usage: history [-c] [-d offset] [n] or history -anrw [filename] or history -ps arg [arg...]\n";

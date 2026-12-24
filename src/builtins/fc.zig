@@ -4,13 +4,11 @@
 //!     fc -s [old=new] [command]
 
 const std = @import("std");
-const linux = @import("../os.zig").linux;
-const builtins = @import("../builtins.zig");
+const linux = @import("../base/os.zig").linux;
+const Ctx = @import("../exec/builtin.zig").Ctx;
 const options = @import("options.zig");
-const sys = @import("../sys.zig");
-const fs = @import("../fs.zig");
-
-const Ctx = builtins.Ctx;
+const sys = @import("../base/sys.zig");
+const fs = @import("../base/fs.zig");
 
 const usage = "wsh: fc: usage: fc [-e ename] [-lnr] [first] [last] or fc -s [pat=rep] [command]\n";
 

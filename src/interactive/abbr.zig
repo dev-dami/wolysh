@@ -11,7 +11,7 @@
 //! when you type it.
 
 const std = @import("std");
-const shellmod = @import("../shell.zig");
+const shellmod = @import("../shell/shell.zig");
 
 const Shell = shellmod.Shell;
 

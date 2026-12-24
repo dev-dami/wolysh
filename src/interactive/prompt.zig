@@ -2,14 +2,14 @@
 //! bash-style `PS1`/`PS2` with its backslash escapes.
 
 const std = @import("std");
-const os = @import("../os.zig");
+const os = @import("../base/os.zig");
 const linux = os.linux;
 const build_options = @import("build_options");
-const shellmod = @import("../shell.zig");
-const expand_mod = @import("../expand.zig");
+const shellmod = @import("../shell/shell.zig");
+const expand_mod = @import("../shell/expand.zig");
 const highlight = @import("highlight.zig");
-const sys = @import("../sys.zig");
-const fs = @import("../fs.zig");
+const sys = @import("../base/sys.zig");
+const fs = @import("../base/fs.zig");
 const localtime = @import("localtime.zig");
 
 const Shell = shellmod.Shell;

@@ -6,10 +6,8 @@
 //! nothing expands outside the interactive editor, as in fish.
 
 const std = @import("std");
-const builtins = @import("../builtins.zig");
-const quote = @import("../quote.zig");
-
-const Ctx = builtins.Ctx;
+const Ctx = @import("../exec/builtin.zig").Ctx;
+const quote = @import("../base/quote.zig");
 
 const Mode = enum { add, erase, list, query };
 

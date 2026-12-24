@@ -7,18 +7,18 @@
 //! reads a package index and prints what it found.
 
 const std = @import("std");
-const linux = @import("../os.zig").linux;
-const shellmod = @import("../shell.zig");
-const builtins = @import("../builtins.zig");
-const ports = @import("../builtins/ports.zig");
-const command_suggest = @import("../command_suggest.zig");
-const fs = @import("../fs.zig");
-const fuzzy = @import("../fuzzy.zig");
-const helper_proc = @import("../helper_proc.zig");
+const linux = @import("../base/os.zig").linux;
+const shellmod = @import("../shell/shell.zig");
+const builtins = @import("../exec/builtin.zig");
+const ports = @import("../context/ports.zig");
+const command_suggest = @import("../exec/command_suggest.zig");
+const fs = @import("../base/fs.zig");
+const fuzzy = @import("../base/fuzzy.zig");
+const helper_proc = @import("../base/helper_proc.zig");
 const highlight = @import("highlight.zig");
-const param_ops = @import("../param_ops.zig");
-const proc = @import("../proc.zig");
-const sys = @import("../sys.zig");
+const param_ops = @import("../shell/param_ops.zig");
+const proc = @import("../base/proc.zig");
+const sys = @import("../base/sys.zig");
 
 const Shell = shellmod.Shell;
 
@@ -555,6 +555,7 @@ fn firstWord(text: []const u8) ?[]const u8 {
 // --- tests -----------------------------------------------------------------
 
 const testing = std.testing;
+const testShell = @import("../testing.zig").shell;
 
 /// Names the private directory of each test, so two of them never share one.
 var temp_counter: usize = 0;
@@ -573,7 +574,7 @@ const Fixture = struct {
         const root = try std.fmt.allocPrintSentinel(arena_state.allocator(), "/tmp/wsh-hint-{d}-{d}", .{ linux.getpid(), temp_counter }, 0);
         if (linux.errno(linux.mkdirat(linux.AT.FDCWD, root.ptr, 0o700)) != .SUCCESS) return error.TempDirFailed;
 
-        const sh = try Shell.initBare(testing.allocator);
+        const sh = try testShell();
         var fixture = Fixture{ .sh = sh, .arena_state = arena_state, .root = root };
         errdefer fixture.deinit();
         try fixture.sh.setEnv("PATH", "/usr/bin:/bin");

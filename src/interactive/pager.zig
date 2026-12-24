@@ -12,7 +12,7 @@
 //! tested directly.
 
 const std = @import("std");
-const wcwidth = @import("wcwidth.zig");
+const wcwidth = @import("../base/wcwidth.zig");
 const complete = @import("complete.zig");
 
 const Allocator = std.mem.Allocator;

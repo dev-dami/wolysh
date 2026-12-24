@@ -1,10 +1,10 @@
 //! `getopts optstring name [args]`: POSIX option parsing for scripts.
 
 const std = @import("std");
-const builtins = @import("../builtins.zig");
-const shellmod = @import("../shell.zig");
+const validName = @import("../base/names.zig").validName;
+const Ctx = @import("../exec/builtin.zig").Ctx;
+const shellmod = @import("../shell/shell.zig");
 
-const Ctx = builtins.Ctx;
 const Shell = shellmod.Shell;
 
 /// Position inside a bundle such as `-abc` between calls. bash keeps the same
@@ -28,7 +28,7 @@ pub fn run(ctx: Ctx) u8 {
     }
     var optstring = ctx.argv[1];
     const name = ctx.argv[2];
-    if (!builtins.validName(name)) {
+    if (!validName(name)) {
         ctx.errFmt("wsh: getopts: `{s}': not a valid identifier\n", .{name});
         return 1;
     }

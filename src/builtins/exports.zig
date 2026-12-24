@@ -1,14 +1,14 @@
 //! `export`, `readonly` and the reusable listings they and `alias -p` print.
 
 const std = @import("std");
-const builtins = @import("../builtins.zig");
+const validName = @import("../base/names.zig").validName;
+const Ctx = @import("../exec/builtin.zig").Ctx;
 const options = @import("options.zig");
 const printf = @import("printf.zig");
-const arrays = @import("../arrays.zig");
-const special_vars = @import("../special_vars.zig");
-const value = @import("../value.zig");
+const arrays = @import("../shell/arrays.zig");
+const special_vars = @import("../shell/special_vars.zig");
+const value = @import("../base/value.zig");
 
-const Ctx = builtins.Ctx;
 const Allocator = std.mem.Allocator;
 
 fn lessThan(_: void, a: []const u8, b: []const u8) bool {
@@ -224,7 +224,7 @@ pub fn exportBuiltin(ctx: Ctx) u8 {
         // `export NAME+=value` appends, as an assignment would.
         const append = if (at) |i| i > 0 and spec[i - 1] == '+' else false;
         const name = if (at) |i| spec[0 .. i - @intFromBool(append)] else spec;
-        if (!builtins.validName(name)) {
+        if (!validName(name)) {
             ctx.errFmt("wsh: export: `{s}': not a valid identifier\n", .{spec});
             status = 1;
             continue;
@@ -267,7 +267,7 @@ pub fn readonlyBuiltin(ctx: Ctx) u8 {
     for (specs) |spec| {
         const at = std.mem.indexOfScalar(u8, spec, '=');
         const name = if (at) |i| spec[0..i] else spec;
-        if (!builtins.validName(name)) {
+        if (!validName(name)) {
             ctx.errFmt("wsh: readonly: `{s}': not a valid identifier\n", .{spec});
             status = 1;
             continue;
@@ -288,8 +288,8 @@ pub fn readonlyBuiltin(ctx: Ctx) u8 {
 // --- tests -----------------------------------------------------------------
 
 const testing = std.testing;
-const shellmod = @import("../shell.zig");
-const linux = @import("../os.zig").linux;
+const shellmod = @import("../shell/shell.zig");
+const linux = @import("../base/os.zig").linux;
 
 fn capture(sh: *shellmod.Shell, run: *const fn (Ctx) u8, argv: []const []const u8) ![]u8 {
     var fds: [2]i32 = undefined;

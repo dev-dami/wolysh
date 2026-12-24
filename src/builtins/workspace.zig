@@ -3,10 +3,8 @@
 //! `workspace.zig`, so the block and Tab never disagree.
 
 const std = @import("std");
-const builtins = @import("../builtins.zig");
-const workspace = @import("../workspace.zig");
-
-const Ctx = builtins.Ctx;
+const Ctx = @import("../exec/builtin.zig").Ctx;
+const workspace = @import("../context/workspace.zig");
 
 const usage =
     \\usage: workspace

@@ -82,7 +82,7 @@ if is_big(count) {
 print ""
 print "== globbing is just words =="
 let zig_files = 0
-for f in src/*.zig {
+for f in src/*/*.zig {
     let zig_files = zig_files + 1
 }
 print "$zig_files zig source files"

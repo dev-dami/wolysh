@@ -1,35 +1,23 @@
 //! Command lookup builtins: `type`, `command` and `hash`.
 
 const std = @import("std");
-const builtins = @import("../builtins.zig");
+const builtins = @import("../exec/builtin.zig");
+const command = @import("../exec/command.zig");
 const options = @import("options.zig");
-const proc = @import("../proc.zig");
+const proc = @import("../base/proc.zig");
 const exports = @import("exports.zig");
-const autoload = @import("../autoload.zig");
+const autoload = @import("../shell/autoload.zig");
+const reserved = @import("../lang/keywords.zig");
 
 const Ctx = builtins.Ctx;
 const Allocator = std.mem.Allocator;
-
-/// Reserved words of the language, including the POSIX ones.
-pub const keywords = [_][]const u8{
-    "let",   "if",       "else",   "for",  "while", "fn", "return", "alias", "env",
-    "break", "continue", "then",   "elif", "fi",    "do", "done",   "case",  "esac",
-    "until", "function", "select", "time", "in",    "[[", "]]",     "{",     "}",
-    "!",     "coproc",
-};
+const isKeyword = reserved.isKeyword;
 
 /// Builtins the executor handles itself rather than through the table.
 const executor_builtins = [_][]const u8{ "source", ".", "eval" };
 
 /// `command -p` searches this instead of `PATH` (glibc's `_CS_PATH`).
 const standard_path = "/bin:/usr/bin";
-
-pub fn isKeyword(name: []const u8) bool {
-    for (keywords) |word| {
-        if (std.mem.eql(u8, word, name)) return true;
-    }
-    return false;
-}
 
 pub fn isBuiltinName(name: []const u8) bool {
     for (executor_builtins) |word| {
@@ -233,7 +221,7 @@ pub fn commandBuiltin(ctx: Ctx) u8 {
         inner.argv = operands;
         return b.run(inner);
     }
-    return builtins.runExternal(ctx, operands, path orelse ctx.sh.pathEnv());
+    return command.runExternal(ctx, operands, path orelse ctx.sh.pathEnv());
 }
 
 // --- hash --------------------------------------------------------------------
@@ -324,8 +312,9 @@ pub fn hashBuiltin(ctx: Ctx) u8 {
 // --- tests -----------------------------------------------------------------
 
 const testing = std.testing;
-const shellmod = @import("../shell.zig");
-const linux = @import("../os.zig").linux;
+const testShell = @import("../testing.zig").shell;
+const shellmod = @import("../shell/shell.zig");
+const linux = @import("../base/os.zig").linux;
 
 fn capture(sh: *shellmod.Shell, run: *const fn (Ctx) u8, argv: []const []const u8, status: *u8) ![]u8 {
     var fds: [2]i32 = undefined;
@@ -345,7 +334,7 @@ fn capture(sh: *shellmod.Shell, run: *const fn (Ctx) u8, argv: []const []const u
 }
 
 test "type classifies aliases, keywords, functions, builtins and files" {
-    var sh = try shellmod.Shell.initBare(testing.allocator);
+    var sh = try testShell();
     defer sh.deinit();
     try sh.setAlias("ll", "echo listed");
     try sh.defineFunc("greet", "fn greet() {\n}\n");
@@ -373,7 +362,7 @@ test "type classifies aliases, keywords, functions, builtins and files" {
 }
 
 test "command -v, -V and -p" {
-    var sh = try shellmod.Shell.initBare(testing.allocator);
+    var sh = try testShell();
     defer sh.deinit();
     try sh.setAlias("ll", "ls -l 'x'");
     try sh.setEnv("PATH", "/nonexistent");
@@ -401,7 +390,7 @@ test "command -v, -V and -p" {
 }
 
 test "hash validates names without caching" {
-    var sh = try shellmod.Shell.initBare(testing.allocator);
+    var sh = try testShell();
     defer sh.deinit();
     try sh.setEnv("PATH", "/usr/bin:/bin");
     var status: u8 = undefined;
