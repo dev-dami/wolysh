@@ -4,7 +4,6 @@ const std = @import("std");
 const Ctx = @import("../exec/builtin.zig").Ctx;
 const shellmod = @import("../shell/shell.zig");
 const quote = @import("../base/quote.zig");
-const value = @import("../base/value.zig");
 
 const Shell = shellmod.Shell;
 const Options = shellmod.Options;

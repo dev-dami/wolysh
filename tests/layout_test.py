@@ -46,17 +46,12 @@ LOOPS = [
 MAX_LINES = 700
 OVERSIZED = {
     "base/os/darwin": 1050,
-    "base/regex": 1050,
     "lang/lexer": 950,
     "query/output_query/recognizer": 850,
     "shell/arith": 850,
     "shell/expand": 750,
     "shell/shell": 2350,
-    "exec/pipeline": 900,
     "exec/redirect": 850,
-    "builtins/builtins": 1150,
-    "builtins/printf": 1000,
-    "builtins/read": 750,
 }
 
 

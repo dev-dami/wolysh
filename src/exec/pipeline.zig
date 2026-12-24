@@ -1,12 +1,12 @@
+//! Pipelines: starts their stages, waits for them, and links them with `&&` and `||`.
+
 const std = @import("std");
 const linux = @import("../base/os.zig").linux;
 const ast = @import("../lang/ast.zig");
 const expand_mod = @import("../shell/expand.zig");
-const jobs_mod = @import("../shell/jobs.zig");
 const proc = @import("../base/proc.zig");
 const shellmod = @import("../shell/shell.zig");
 const sys = @import("../base/sys.zig");
-const value = @import("../base/value.zig");
 const command = @import("command.zig");
 const expression = @import("expression.zig");
 const redirect = @import("redirect.zig");
@@ -17,10 +17,18 @@ const timing = @import("timing.zig");
 const strict = @import("../shell/strict.zig");
 const node = @import("node.zig");
 const cmdtext = @import("../lang/cmdtext.zig");
+const coproc_mod = @import("pipeline/coproc.zig");
+const background_mod = @import("pipeline/background.zig");
 
 const pipelineText = cmdtext.pipelineText;
-
 const Shell = shellmod.Shell;
+
+const keepNamed = coproc_mod.keepNamed;
+const runCoproc = coproc_mod.runCoproc;
+const startBackgroundChain = background_mod.startBackgroundChain;
+const runsAsCommand = background_mod.runsAsCommand;
+const trackLaunch = background_mod.trackLaunch;
+const startBackground = background_mod.startBackground;
 
 pub const Error = expand_mod.Error || std.Io.Writer.Error || error{ CommandNotFound, ExecutionFailed };
 pub const ErrorHandler = *const fn (*Shell, anyerror) u8;
@@ -125,36 +133,9 @@ fn runLink(sh: *Shell, link: ast.Pipeline, more_follow: bool, runtime: Runtime) 
     return if (link.negate) invert(status) else status;
 }
 
-/// `a && b || c &`: the whole list runs in one forked subshell that is the
-/// job, and the job's text is the list.
-fn startBackgroundChain(sh: *Shell, chain: ast.Pipeline, runtime: Runtime) u8 {
-    const arena = sh.scratch();
-    const links = arena.dupe(ast.ChainLink, chain.links) catch return runtime.expression_error(sh, error.OutOfMemory);
-    var whole = chain;
-    if (links.len != 0) links[links.len - 1].pipeline.background = false else whole.background = false;
-    whole.links = links;
-    const stmts = arena.alloc(ast.Stmt, 1) catch return runtime.expression_error(sh, error.OutOfMemory);
-    stmts[0] = .{ .pipeline = whole };
-    const text = cmdtext.chainText(arena, whole) catch "pipeline";
-    const none: ast.Command = .{ .words = &.{}, .redirects = &.{} };
-    const scope = assign.enter(sh, arena, none) catch |err| return runtime.expression_error(sh, err);
-    defer scope.restore();
-    const stage = subshell.makeStage(sh, arena, stmts, &.{}, scope, runtime.run_statements) catch |err| {
-        return runtime.expression_error(sh, err);
-    };
-    return startBackground(sh, arena, &.{stage}, text, runtime.expression_error);
-}
-
-/// A simple command, `(( ))` or `[[ ]]`: what the DEBUG trap runs before.
-fn runsAsCommand(cmd: ast.Command) bool {
-    if (cmd.subshell != null or cmd.group != null) return false;
-    const compound = cmd.compound orelse return true;
-    return compound.kind.isTest();
-}
-
 /// The statements a forked stage runs for a subshell, group or compound
 /// command, or null for a simple command.
-fn stageBody(arena: std.mem.Allocator, cmd: ast.Command) Error!?[]ast.Stmt {
+pub fn stageBody(arena: std.mem.Allocator, cmd: ast.Command) Error!?[]ast.Stmt {
     if (cmd.subshell orelse cmd.group) |statements| return statements;
     const compound = cmd.compound orelse return null;
     // Redirections were already applied to the stage itself.
@@ -371,20 +352,7 @@ fn runLastInShell(
     return status;
 }
 
-/// Remembers the `{name}` descriptors of a forked stage for the pipeline to
-/// release. A prefix assignment on the same stage has shadowed the variable
-/// by then, and its restore runs before the release does: the value to give
-/// back is the one from before the assignment.
-fn keepNamed(arena: std.mem.Allocator, list: *std.ArrayList(redirect.Named), scope: assign.State, items: []const redirect.Named) std.mem.Allocator.Error!void {
-    try list.ensureUnusedCapacity(arena, items.len);
-    for (items) |item| {
-        var entry = item;
-        if (scope.shadowed(item.name)) |original| entry.previous = original;
-        list.appendAssumeCapacity(entry);
-    }
-}
-
-fn makeStage(
+pub fn makeStage(
     sh: *Shell,
     arena: std.mem.Allocator,
     argv: []const []const u8,
@@ -406,127 +374,6 @@ fn makeStage(
         };
     }
     return try launchStage(sh, arena, argv, redirects);
-}
-
-/// `coproc [NAME] command`: starts the command in the background with a pipe
-/// to its input and another from its output. The shell's ends are left in
-/// `NAME[1]` (to write to it) and `NAME[0]` (to read from it), and the
-/// process id in `NAME_PID`.
-fn runCoproc(
-    sh: *Shell,
-    arena: std.mem.Allocator,
-    cmd: ast.Command,
-    name: []const u8,
-    opened: *std.ArrayList(i32),
-    runtime: Runtime,
-) u8 {
-    var inner = cmd;
-    inner.coproc = null;
-
-    var to_child: [2]i32 = undefined;
-    var from_child: [2]i32 = undefined;
-    if (linux.errno(linux.pipe2(&to_child, .{ .CLOEXEC = true })) != .SUCCESS) return 1;
-    if (linux.errno(linux.pipe2(&from_child, .{ .CLOEXEC = true })) != .SUCCESS) {
-        sys.closeFd(to_child[0]);
-        sys.closeFd(to_child[1]);
-        return 1;
-    }
-
-    const status = launchCoproc(sh, arena, inner, name, to_child, from_child, opened, runtime);
-    // The child holds its own ends now; on failure nothing else needs them.
-    sys.closeFd(to_child[0]);
-    sys.closeFd(from_child[1]);
-    if (status != 0) {
-        sys.closeFd(to_child[1]);
-        sys.closeFd(from_child[0]);
-    }
-    return status;
-}
-
-fn launchCoproc(
-    sh: *Shell,
-    arena: std.mem.Allocator,
-    cmd: ast.Command,
-    name: []const u8,
-    to_child: [2]i32,
-    from_child: [2]i32,
-    opened: *std.ArrayList(i32),
-    runtime: Runtime,
-) u8 {
-    const scope = assign.enter(sh, arena, cmd) catch |err| return runtime.expression_error(sh, err);
-    defer scope.restore();
-    const prepared = redirect.apply(sh, arena, cmd, opened, true) catch |err| return runtime.expression_error(sh, err);
-    defer redirect.releaseNamed(sh, prepared.named);
-
-    // The coprocess reads the shell's pipe, so an asynchronous command inside
-    // it keeps that input (`coproc { cat & wait; }`), as in Bash.
-    const stdin_was_redirected = sh.stdin_redirected;
-    sh.stdin_redirected = true;
-    defer sh.stdin_redirected = stdin_was_redirected;
-    var stage: proc.Stage = undefined;
-    const body = stageBody(arena, cmd) catch |err| return runtime.expression_error(sh, err);
-    if (body) |statements| {
-        stage = subshell.makeStage(sh, arena, statements, prepared.redirects, scope, runtime.run_statements) catch |err| {
-            return runtime.expression_error(sh, err);
-        };
-    } else {
-        var argv: std.ArrayList([]const u8) = .empty;
-        expand_mod.expandCommand(sh, arena, cmd.words, &argv) catch |err| return runtime.expression_error(sh, err);
-        if (argv.items.len == 0) return 0;
-        const call_argv = argv.toOwnedSlice(arena) catch return 1;
-        strict.traceCommand(sh, call_argv);
-        stage = makeStage(sh, arena, call_argv, prepared.redirects, scope, runtime) catch |err| {
-            return runtime.expression_error(sh, err);
-        };
-    }
-    stage.stdio.in = to_child[0];
-    stage.stdio.out = from_child[1];
-    stage.close_in_child = arena.dupe(i32, &.{ to_child[1], from_child[0] }) catch return 1;
-
-    // Bash's job text is `coproc NAME cmd`, the command as written.
-    const text = blk: {
-        const cmd_text = pipelineText(arena, &.{cmd}, .{}) catch break :blk "coproc";
-        break :blk std.fmt.allocPrint(arena, "coproc {s} {s}", .{ name, cmd_text }) catch "coproc";
-    };
-    sh.collectExits();
-    const launched = proc.launch(arena, &.{stage}, .{}) catch |err| return runtime.expression_error(sh, err);
-    const pid = launched.pids[launched.pids.len - 1];
-    sh.last_bg_pid = pid;
-    sh.reapJobs();
-    const job = trackLaunch(sh, launched, text, false, -1) orelse return 1;
-    if (sh.interactive) {
-        var buf: [64]u8 = undefined;
-        const line = std.fmt.bufPrint(&buf, "[{d}] {d}\n", .{ job.id, pid }) catch "";
-        sys.writeStr(sh.default_err, line);
-    }
-
-    // The shell reads what the child writes (`NAME[0]`) and writes what the
-    // child reads (`NAME[1]`).
-    var pid_name_buf: [256]u8 = undefined;
-    const pid_name = std.fmt.bufPrint(&pid_name_buf, "{s}_PID", .{name}) catch return 1;
-    closeCoprocDescriptors(sh, name, pid_name);
-    // These two are named by the script (`>&${NAME[1]}`), and redirections
-    // only accept descriptors that are not close-on-exec.
-    for ([_]i32{ from_child[0], to_child[1] }) |fd| _ = linux.fcntl(fd, linux.F.SETFD, 0);
-    const fds = [_]value.Value{ .{ .int = from_child[0] }, .{ .int = to_child[1] } };
-    sh.setVar(name, .{ .list = &fds }) catch return 1;
-    sh.setVar(pid_name, .{ .int = pid }) catch return 1;
-    sh.trackCoproc(name, pid) catch return 1;
-    return 0;
-}
-
-/// A new coprocess under a name that already holds one replaces it, so the
-/// shell's ends of the old pipes are closed before the names are rebound.
-fn closeCoprocDescriptors(sh: *Shell, name: []const u8, pid_name: []const u8) void {
-    if (sh.getVar(pid_name) == null) return;
-    const old = sh.getVar(name) orelse return;
-    switch (old) {
-        .list => |items| for (items) |item| {
-            const number = item.asInt() orelse continue;
-            if (number > 2) sys.closeFd(@intCast(number));
-        },
-        else => {},
-    }
 }
 
 /// True when `cat`'s arguments name no file: only options, or nothing. A lone
@@ -750,58 +597,6 @@ pub fn launchStage(
 fn aliasTooDeep(sh: *Shell) u8 {
     sys.writeStr(sh.default_err, "wsh: alias expansion nested too deeply\n");
     return 1;
-}
-
-/// Adds what `proc.launch` started to the job table. When that fails (out
-/// of memory) nothing would ever wait for the processes, so they are killed
-/// and reaped instead, and the command fails. `terminal_fd` is the terminal
-/// the launch handed to the job's group, or -1.
-fn trackLaunch(sh: *Shell, launched: proc.Launched, text: []const u8, foreground: bool, terminal_fd: i32) ?*jobs_mod.Job {
-    return sh.jobs.add(sh.gpa, launched.pgid, launched.pids, text, foreground) catch {
-        proc.abortLaunch(launched.pids, launched.pgid, terminal_fd);
-        return null;
-    };
-}
-
-fn startBackground(
-    sh: *Shell,
-    arena: std.mem.Allocator,
-    stages: []const proc.Stage,
-    text: []const u8,
-    expression_error: ErrorHandler,
-) u8 {
-    // A script that starts many jobs must not keep the finished ones as
-    // zombies until it next waits; their statuses stay for `wait` and `jobs`.
-    sh.collectExits();
-    // A shell without job control starts asynchronous commands with SIGINT
-    // and SIGQUIT ignored, as Bash does (`setup_async_signals`).
-    // Without job control, a lone asynchronous command reads /dev/null
-    // unless its input is redirected, as POSIX asks and Bash does
-    // (`true && read x &`). A pipeline's first stage keeps it, as in Bash.
-    var detached: [1]proc.Stage = undefined;
-    var null_in: i32 = -1;
-    defer if (null_in >= 0) sys.closeFd(null_in);
-    var launch_stages = stages;
-    if (stages.len == 1 and !sh.asyncKeepsStdin(stages[0].redirects)) {
-        if (sys.openRead("/dev/null")) |fd| {
-            null_in = fd;
-            detached[0] = stages[0];
-            detached[0].stdio.in = fd;
-            launch_stages = &detached;
-        }
-    }
-    const launched = proc.launch(arena, launch_stages, .{ .ignore_interrupts = !sh.job_control and !sh.options.monitor }) catch |err| return expression_error(sh, err);
-    const last_pid = launched.pids[launched.pids.len - 1];
-    sh.last_bg_pid = last_pid;
-
-    sh.reapJobs();
-    const job = trackLaunch(sh, launched, text, false, -1) orelse return 1;
-    // As in bash, only an interactive shell announces the job.
-    if (!sh.interactive) return 0;
-    var buf: [64]u8 = undefined;
-    const line = std.fmt.bufPrint(&buf, "[{d}] {d}\n", .{ job.id, last_pid }) catch return 0;
-    sys.writeStr(sh.default_err, line);
-    return 0;
 }
 
 pub fn runForeground(
