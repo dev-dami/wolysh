@@ -63,6 +63,8 @@ test {
     _ = @import("executor/assign.zig");
     _ = @import("executor/command.zig");
     _ = @import("executor/operations.zig");
+    _ = @import("executor/expression_functions.zig");
+    _ = @import("parallel.zig");
     _ = @import("main.zig");
     _ = @import("login.zig");
     _ = @import("stdin_script.zig");
@@ -75,6 +77,7 @@ test {
     _ = @import("interactive/histexpand.zig");
     _ = @import("interactive/highlight.zig");
     _ = @import("interactive/theme.zig");
+    _ = @import("interactive/bindings.zig");
     _ = @import("interactive/abbr.zig");
     _ = @import("interactive/globhint.zig");
     _ = @import("interactive/term.zig");

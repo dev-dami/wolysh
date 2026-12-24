@@ -174,7 +174,7 @@ Each step is one pull request that passes on its own.
 
 | # | Step | Needs | Result |
 | --- | --- | --- | --- |
-| 1 | **Guard.** A test that knows the layer of every file, from the map at the end. Today's wrong-way references and oversized files are listed as exceptions, and the lists may only shrink. With the final map the first list starts at 18: the 24, less the eight misplaced files and `ports`, plus the three calls into `agent/state`. Code inside `test` blocks is exempt | – | It can't get worse |
+| 1 | **Guard.** A test, `tests/layout_test.py`, that knows the layer of every file, from the map at the end. Today's wrong-way references and oversized files are listed as exceptions, and the lists may only shrink. With the final map the first list starts at 18: the 24, less the eight misplaced files and `ports`, plus the three calls into `agent/state`. Code inside `test` blocks is exempt | – | It can't get worse |
 | 2 | **Base.** Clock, safe file writes, names, versions and error text move out of `agent/state` and others | 1 | `proc` and `history` no longer reach `Shell` |
 | 3 | **Folders.** A script moves every file and rewrites its imports. Update `AGENTS.md` and `CONTRIBUTING.md`. `tests/pty_test.py` completes `src/lex` to `src/lexer.zig`, so give it a fixture file | 2 | Final paths, moved once |
 | 4 | **Builtins.** `exec/builtin.zig`, the table pointer, the shared test helper | 3 | The 28-file loop is gone |

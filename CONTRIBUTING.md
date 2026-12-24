@@ -35,6 +35,17 @@ which offers the same calls on top of libSystem. A call that only Linux has
 needs a counterpart there. `zig build test-exe -Dtarget=aarch64-macos` compiles
 the macOS build, tests included, on any machine.
 
+## Where code goes
+
+`src/` is being sorted into layers, following the
+[refactor plan](docs/architecture/refactor-plan.md). A file may import its own
+layer or a lower one, and holds at most 700 lines of code, not counting tests.
+`python3 tests/layout_test.py` checks this in under a second, without a build.
+
+- **New file:** add it to `FILES` in that test, under its layer. If it has tests,
+  import it in `src/tests.zig` too.
+- **Fixed an old exception:** remove it from the test's lists. Don't add new ones.
+
 ## Measure performance
 
 Use the ReleaseFast build and run the benchmark separately from compilation
