@@ -9,7 +9,7 @@ name="wolysh-${RELEASE_TAG}-${platform}"
 stage="dist/${name}"
 mkdir -p "${stage}/examples" "${stage}/assets" "${stage}/docs/releases" "${stage}/benchmarks"
 install -m 0755 zig-out/bin/wsh "${stage}/wsh"
-install -m 0644 CHANGELOG.md CONTRIBUTING.md LICENSE "${stage}/"
+install -m 0644 CHANGELOG.md CONTRIBUTING.md LICENSE SECURITY.md "${stage}/"
 install -m 0644 examples/config examples/demo.wsh "${stage}/examples/"
 install -m 0644 assets/benchmarks-*.svg assets/sheep.png "${stage}/assets/"
 # The recordings outweigh the shell, so the archived README links to them.
