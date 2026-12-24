@@ -558,10 +558,21 @@ class Session:
         text = re.sub(rb"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)", b"", self.buf)
         return re.sub(rb"\x1b\[[0-9;?]*[A-Za-z]", b"", text)
 
-    def read_until(self, needle, timeout=8.0):
+    def read_until(self, *needles, timeout=8.0):
+        """Reads until the screen has shown every one of `needles`, in order. To
+        wait for output and then a prompt, pass both: they can arrive together."""
+
+        def shown():
+            text = self.visible()
+            for needle in needles:
+                _, found, text = text.partition(needle)
+                if not found:
+                    return False
+            return True
+
         deadline = time.time() + timeout
         while time.time() < deadline:
-            if needle in self.visible():
+            if shown():
                 return True
             r, _, _ = select.select([self.fd], [], [], 0.2)
             if r:
@@ -572,7 +583,7 @@ class Session:
                 if not chunk:
                     return False
                 self.buf += chunk
-        return needle in self.visible()
+        return shown()
 
     def send(self, data):
         os.write(self.fd, data.encode())
@@ -601,13 +612,9 @@ class InteractiveExecTests(unittest.TestCase):
             s.buf = b""
             self.assertTrue(s.read_until(self.PROMPT), s.buf[-200:])
             s.send("echo shown; echo hidden >&2; echo aside >&4\r")
-            self.assertTrue(s.read_until(b"shown"), s.buf[-200:])
-            s.buf = b""
-            self.assertTrue(s.read_until(self.PROMPT), s.buf[-200:])
+            self.assertTrue(s.read_until(b"\nshown", self.PROMPT), s.buf[-200:])
             s.send("exec </dev/null; cat side\r")
-            self.assertTrue(s.read_until(b"aside"), s.buf[-200:])
-            s.buf = b""
-            self.assertTrue(s.read_until(self.PROMPT), s.buf[-200:])
+            self.assertTrue(s.read_until(b"\naside", self.PROMPT), s.buf[-200:])
             s.send("echo still-here\r")
             self.assertTrue(s.read_until(b"\nstill-here"), s.buf[-200:])
             # Only the typed command line may mention it, never the output.
