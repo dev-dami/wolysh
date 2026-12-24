@@ -2,7 +2,7 @@ const std = @import("std");
 const linux = @import("../base/os.zig").linux;
 const ast = @import("../lang/ast.zig");
 const autoload = @import("../shell/autoload.zig");
-const builtins = @import("../builtins/builtins.zig");
+const builtins = @import("builtin.zig");
 const command_suggest = @import("command_suggest.zig");
 const expand_mod = @import("../shell/expand.zig");
 const fs = @import("../base/fs.zig");
@@ -350,6 +350,46 @@ fn builtinEval(sh: *Shell, argv: []const []const u8, run_source: RunSource) u8 {
 fn reportCommandNotFound(sh: *Shell, arena: std.mem.Allocator, name: []const u8) void {
     const message = commandNotFoundMessage(sh, arena, name) catch return;
     sys.writeStr(sh.default_err, message);
+}
+
+/// Forks and execs `argv` through `path_env`, waiting for it like a
+/// foreground job. `command NAME` and the function-less path use this.
+pub fn runExternal(ctx: builtins.Ctx, argv: []const []const u8, path_env: []const u8) u8 {
+    var arena_state = std.heap.ArenaAllocator.init(ctx.sh.gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // Like a plain command: `execve` failures are reported by the child.
+    const resolved = (proc.locate(arena, argv[0], path_env) catch null) orelse {
+        ctx.errFmt("wsh: {s}: command not found\n", .{argv[0]});
+        return 127;
+    };
+
+    const exec = arena.create(proc.Exec) catch return 1;
+    exec.* = .{
+        .path = (arena.dupeZ(u8, resolved) catch return 1).ptr,
+        .argv = proc.buildArgv(arena, argv) catch return 1,
+        .envp = ctx.sh.buildEnvp(arena) catch return 1,
+    };
+    proc.addScriptFallback(arena, exec, ctx.sh.shellExecutable(), resolved, argv) catch return 1;
+
+    const stage = proc.Stage{
+        .exec = exec,
+        .stdio = .{ .in = ctx.stdin, .out = ctx.stdout, .err = ctx.stderr },
+    };
+    // `command cmd` ending `-c` is exec'd like `cmd` (`Shell.mayExecInPlace`).
+    if (ctx.sh.mayExecInPlace(stage)) return ctx.sh.execInPlace(stage);
+    const launched = proc.launch(arena, &.{stage}, .{
+        .new_group = ctx.sh.job_control,
+        .terminal_fd = if (ctx.sh.job_control) ctx.sh.tty_fd else -1,
+    }) catch return 1;
+    const job = ctx.sh.jobs.add(ctx.sh.gpa, launched.pgid, launched.pids, argv[0], true) catch {
+        proc.abortLaunch(launched.pids, launched.pgid, if (ctx.sh.job_control) ctx.sh.tty_fd else -1);
+        return 1;
+    };
+    const outcome = ctx.sh.waitForeground(job);
+    if (ctx.sh.jobs.indexOf(job)) |idx| ctx.sh.jobs.removeAt(ctx.sh.gpa, idx);
+    return outcome.status;
 }
 
 test "alias bodies are plain words or need the parser" {

@@ -5,12 +5,10 @@
 
 const std = @import("std");
 const linux = @import("../base/os.zig").linux;
-const builtins = @import("builtins.zig");
+const Ctx = @import("../exec/builtin.zig").Ctx;
 const options = @import("options.zig");
 const sys = @import("../base/sys.zig");
 const fs = @import("../base/fs.zig");
-
-const Ctx = builtins.Ctx;
 
 const usage = "wsh: fc: usage: fc [-e ename] [-lnr] [first] [last] or fc -s [pat=rep] [command]\n";
 

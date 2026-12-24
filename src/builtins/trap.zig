@@ -4,13 +4,12 @@
 const std = @import("std");
 const os = @import("../base/os.zig");
 const linux = os.linux;
-const builtins = @import("builtins.zig");
+const Ctx = @import("../exec/builtin.zig").Ctx;
 const shellmod = @import("../shell/shell.zig");
 const proc = @import("../base/proc.zig");
 const quote = @import("../base/quote.zig");
 const strict = @import("../shell/strict.zig");
 
-const Ctx = builtins.Ctx;
 const Shell = shellmod.Shell;
 
 const usage = "wsh: trap: usage: trap [-lp] [[action] signal_spec ...]\n";

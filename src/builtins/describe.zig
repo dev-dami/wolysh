@@ -1,7 +1,8 @@
 //! Command lookup builtins: `type`, `command` and `hash`.
 
 const std = @import("std");
-const builtins = @import("builtins.zig");
+const builtins = @import("../exec/builtin.zig");
+const command = @import("../exec/command.zig");
 const options = @import("options.zig");
 const proc = @import("../base/proc.zig");
 const exports = @import("exports.zig");
@@ -233,7 +234,7 @@ pub fn commandBuiltin(ctx: Ctx) u8 {
         inner.argv = operands;
         return b.run(inner);
     }
-    return builtins.runExternal(ctx, operands, path orelse ctx.sh.pathEnv());
+    return command.runExternal(ctx, operands, path orelse ctx.sh.pathEnv());
 }
 
 // --- hash --------------------------------------------------------------------
@@ -324,6 +325,7 @@ pub fn hashBuiltin(ctx: Ctx) u8 {
 // --- tests -----------------------------------------------------------------
 
 const testing = std.testing;
+const testShell = @import("../testing.zig").shell;
 const shellmod = @import("../shell/shell.zig");
 const linux = @import("../base/os.zig").linux;
 
@@ -345,7 +347,7 @@ fn capture(sh: *shellmod.Shell, run: *const fn (Ctx) u8, argv: []const []const u
 }
 
 test "type classifies aliases, keywords, functions, builtins and files" {
-    var sh = try shellmod.Shell.initBare(testing.allocator);
+    var sh = try testShell();
     defer sh.deinit();
     try sh.setAlias("ll", "echo listed");
     try sh.defineFunc("greet", "fn greet() {\n}\n");
@@ -373,7 +375,7 @@ test "type classifies aliases, keywords, functions, builtins and files" {
 }
 
 test "command -v, -V and -p" {
-    var sh = try shellmod.Shell.initBare(testing.allocator);
+    var sh = try testShell();
     defer sh.deinit();
     try sh.setAlias("ll", "ls -l 'x'");
     try sh.setEnv("PATH", "/nonexistent");
@@ -401,7 +403,7 @@ test "command -v, -V and -p" {
 }
 
 test "hash validates names without caching" {
-    var sh = try shellmod.Shell.initBare(testing.allocator);
+    var sh = try testShell();
     defer sh.deinit();
     try sh.setEnv("PATH", "/usr/bin:/bin");
     var status: u8 = undefined;

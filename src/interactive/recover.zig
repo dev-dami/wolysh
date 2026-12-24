@@ -9,7 +9,7 @@
 const std = @import("std");
 const linux = @import("../base/os.zig").linux;
 const shellmod = @import("../shell/shell.zig");
-const builtins = @import("../builtins/builtins.zig");
+const builtins = @import("../exec/builtin.zig");
 const ports = @import("../builtins/ports.zig");
 const command_suggest = @import("../exec/command_suggest.zig");
 const fs = @import("../base/fs.zig");
@@ -555,6 +555,7 @@ fn firstWord(text: []const u8) ?[]const u8 {
 // --- tests -----------------------------------------------------------------
 
 const testing = std.testing;
+const testShell = @import("../testing.zig").shell;
 
 /// Names the private directory of each test, so two of them never share one.
 var temp_counter: usize = 0;
@@ -573,7 +574,7 @@ const Fixture = struct {
         const root = try std.fmt.allocPrintSentinel(arena_state.allocator(), "/tmp/wsh-hint-{d}-{d}", .{ linux.getpid(), temp_counter }, 0);
         if (linux.errno(linux.mkdirat(linux.AT.FDCWD, root.ptr, 0o700)) != .SUCCESS) return error.TempDirFailed;
 
-        const sh = try Shell.initBare(testing.allocator);
+        const sh = try testShell();
         var fixture = Fixture{ .sh = sh, .arena_state = arena_state, .root = root };
         errdefer fixture.deinit();
         try fixture.sh.setEnv("PATH", "/usr/bin:/bin");

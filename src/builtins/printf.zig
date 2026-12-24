@@ -7,10 +7,10 @@
 
 const std = @import("std");
 const validName = @import("../base/names.zig").validName;
-const builtins = @import("builtins.zig");
+const Ctx = @import("../exec/builtin.zig").Ctx;
+const arrays = @import("../shell/arrays.zig");
 const strftime = @import("strftime.zig");
 
-const Ctx = builtins.Ctx;
 const Allocator = std.mem.Allocator;
 
 /// What C's `long double` holds, and so what Bash reads a number into: 80 bits
@@ -53,7 +53,7 @@ pub fn run(ctx: Ctx) u8 {
         return 2;
     }
     if (target) |name| {
-        if (!validName(name) and builtins.splitElementName(name) == null) {
+        if (!validName(name) and arrays.splitElementName(name) == null) {
             ctx.errFmt("wsh: printf: `{s}': not a valid identifier\n", .{name});
             return 2;
         }
@@ -72,7 +72,7 @@ pub fn run(ctx: Ctx) u8 {
     };
 
     if (target) |name| {
-        builtins.assignText(ctx.sh, name, printer.out.items) catch |err| {
+        arrays.assignText(ctx.sh, name, printer.out.items) catch |err| {
             if (err == error.ReadonlyVariable) {
                 ctx.errFmt("wsh: printf: {s}: readonly variable\n", .{name});
             } else {

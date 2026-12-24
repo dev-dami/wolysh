@@ -1,8 +1,5 @@
-//! Shell builtins.
-//!
-//! A builtin receives explicit input/output descriptors rather than writing to
-//! its own fds, so redirects (`echo hi > file`) work without the executor
-//! having to temporarily rearrange the shell's own descriptors.
+//! The table of builtins, and the small ones. `exec/builtin.zig` says what a
+//! builtin is and finds one by name.
 
 const std = @import("std");
 const os = @import("../base/os.zig");
@@ -51,82 +48,10 @@ const ports_builtin = @import("ports.zig");
 const workspace_builtin = @import("workspace.zig");
 const workspace = @import("../context/workspace.zig");
 
+const builtins = @import("../exec/builtin.zig");
+
 const Shell = shellmod.Shell;
-
-pub const Ctx = struct {
-    sh: *Shell,
-    /// Expanded arguments; `argv[0]` is the builtin name.
-    argv: []const []const u8,
-    stdin: i32 = 0,
-    stdout: i32 = 1,
-    stderr: i32 = 2,
-    run_source: ?*const fn (*Shell, []const u8) u8 = null,
-
-    pub fn arg(self: Ctx, index: usize) ?[]const u8 {
-        if (index >= self.argv.len) return null;
-        return self.argv[index];
-    }
-
-    pub fn out(self: Ctx, bytes: []const u8) void {
-        sys.writeStr(self.stdout, bytes);
-    }
-
-    pub fn err(self: Ctx, bytes: []const u8) void {
-        sys.writeStr(self.stderr, bytes);
-    }
-
-    pub fn errFmt(self: Ctx, comptime fmt: []const u8, args: anytype) void {
-        var buf: [512]u8 = undefined;
-        const text = std.fmt.bufPrint(&buf, fmt, args) catch return;
-        self.err(text);
-    }
-
-    pub fn outFmt(self: Ctx, comptime fmt: []const u8, args: anytype) void {
-        var buf: [1024]u8 = undefined;
-        const text = std.fmt.bufPrint(&buf, fmt, args) catch return;
-        self.out(text);
-    }
-};
-
-pub const Builtin = struct {
-    name: []const u8,
-    summary: []const u8,
-    run: *const fn (Ctx) u8,
-};
-
-/// Builtins turned off by `enable -n`, parallel to `table`.
-var disabled = [_]bool{false} ** table.len;
-
-/// The builtin called `name` unless `enable -n` turned it off.
-pub fn lookup(name: []const u8) ?*const Builtin {
-    for (&table, 0..) |*b, index| {
-        if (std.mem.eql(u8, b.name, name)) return if (disabled[index]) null else b;
-    }
-    return null;
-}
-
-/// `enable` / `enable -n`. False when `name` is not a builtin.
-pub fn setEnabled(name: []const u8, on: bool) bool {
-    for (&table, 0..) |*b, index| {
-        if (std.mem.eql(u8, b.name, name)) {
-            disabled[index] = !on;
-            return true;
-        }
-    }
-    return false;
-}
-
-pub fn isEnabled(name: []const u8) bool {
-    return lookup(name) != null;
-}
-
-pub fn isBuiltin(name: []const u8) bool {
-    return lookup(name) != null;
-}
-
-pub fn all() []const Builtin {
-    return &table;
-}
+const Ctx = builtins.Ctx;
 
 // --- output ----------------------------------------------------------------
 
@@ -254,24 +179,6 @@ fn appendEscaped(out: *sys.StringBuilder, text: []const u8) !bool {
         i += 1;
     }
     return false;
-}
-
-/// `name[subscript]` as the pieces of an array element reference, or null.
-pub fn splitElementName(text: []const u8) ?struct { name: []const u8, subscript: []const u8 } {
-    const open = std.mem.indexOfScalar(u8, text, '[') orelse return null;
-    if (open == 0 or text.len < open + 3 or text[text.len - 1] != ']') return null;
-    if (!validName(text[0..open])) return null;
-    return .{ .name = text[0..open], .subscript = text[open + 1 .. text.len - 1] };
-}
-
-/// Stores `text` in the variable or array element that `target` names
-/// (`name` or `name[subscript]`).
-pub fn assignText(sh: *Shell, target: []const u8, text: []const u8) !void {
-    if (splitElementName(target)) |element| {
-        if (sh.isReadonly(element.name)) return error.ReadonlyVariable;
-        return arrays.assignElement(sh, sh.scratch(), element.name, element.subscript, text, false);
-    }
-    return sh.assignVar(target, .{ .string = text });
 }
 
 fn builtinPrint(ctx: Ctx) u8 {
@@ -962,7 +869,7 @@ fn builtinWhich(ctx: Ctx) u8 {
     }
     var status: u8 = 0;
     for (ctx.argv[1..]) |name| {
-        if (lookup(name)) |b| {
+        if (builtins.lookup(name)) |b| {
             ctx.outFmt("{s}: shell builtin\n", .{name});
             _ = b;
             continue;
@@ -998,7 +905,7 @@ fn builtinBuiltin(ctx: Ctx) u8 {
         ctx.err("wsh: builtin: expected a builtin name\n");
         return 1;
     }
-    const b = lookup(ctx.argv[1]) orelse {
+    const b = builtins.lookup(ctx.argv[1]) orelse {
         ctx.errFmt("wsh: builtin: {s}: not a shell builtin\n", .{ctx.argv[1]});
         return 1;
     };
@@ -1023,46 +930,6 @@ fn builtinParallel(ctx: Ctx) u8 {
         return 1;
     };
     return parallel.run(ctx.sh, ctx.argv, run_source);
-}
-
-/// Forks and execs `argv` through `path_env`, waiting for it like a
-/// foreground job. `command NAME` and the function-less path use this.
-pub fn runExternal(ctx: Ctx, argv: []const []const u8, path_env: []const u8) u8 {
-    var arena_state = std.heap.ArenaAllocator.init(ctx.sh.gpa);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-
-    // Like a plain command: `execve` failures are reported by the child.
-    const resolved = (proc.locate(arena, argv[0], path_env) catch null) orelse {
-        ctx.errFmt("wsh: {s}: command not found\n", .{argv[0]});
-        return 127;
-    };
-
-    const exec = arena.create(proc.Exec) catch return 1;
-    exec.* = .{
-        .path = (arena.dupeZ(u8, resolved) catch return 1).ptr,
-        .argv = proc.buildArgv(arena, argv) catch return 1,
-        .envp = ctx.sh.buildEnvp(arena) catch return 1,
-    };
-    proc.addScriptFallback(arena, exec, ctx.sh.shellExecutable(), resolved, argv) catch return 1;
-
-    const stage = proc.Stage{
-        .exec = exec,
-        .stdio = .{ .in = ctx.stdin, .out = ctx.stdout, .err = ctx.stderr },
-    };
-    // `command cmd` ending `-c` is exec'd like `cmd` (`Shell.mayExecInPlace`).
-    if (ctx.sh.mayExecInPlace(stage)) return ctx.sh.execInPlace(stage);
-    const launched = proc.launch(arena, &.{stage}, .{
-        .new_group = ctx.sh.job_control,
-        .terminal_fd = if (ctx.sh.job_control) ctx.sh.tty_fd else -1,
-    }) catch return 1;
-    const job = ctx.sh.jobs.add(ctx.sh.gpa, launched.pgid, launched.pids, argv[0], true) catch {
-        proc.abortLaunch(launched.pids, launched.pgid, if (ctx.sh.job_control) ctx.sh.tty_fd else -1);
-        return 1;
-    };
-    const outcome = ctx.sh.waitForeground(job);
-    if (ctx.sh.jobs.indexOf(job)) |idx| ctx.sh.jobs.removeAt(ctx.sh.gpa, idx);
-    return outcome.status;
 }
 
 // --- positional parameters --------------------------------------------------
@@ -1160,7 +1027,12 @@ fn markExecFailure(ctx: Ctx, status: u8) u8 {
     return status;
 }
 
-const table = [_]Builtin{
+/// Hands the table to the executor. `main` calls this before anything else.
+pub fn install() void {
+    builtins.install(&table);
+}
+
+var table = [_]builtins.Builtin{
     .{ .name = ":", .summary = "do nothing successfully", .run = builtinNoop },
     .{ .name = "cd", .summary = "change the working directory", .run = cd.builtinCd },
     .{ .name = "pwd", .summary = "print the working directory", .run = cd.builtinPwd },
@@ -1235,6 +1107,7 @@ const table = [_]Builtin{
 // --- tests -----------------------------------------------------------------
 
 const testing = std.testing;
+const testShell = @import("../testing.zig").shell;
 
 /// Captures a builtin's stdout through a pipe.
 const Capture = struct {
@@ -1263,7 +1136,7 @@ const Capture = struct {
 };
 
 test "echo joins its arguments" {
-    var sh = try Shell.initBare(std.testing.allocator);
+    var sh = try testShell();
     defer sh.deinit();
 
     const cap = try Capture.open();
@@ -1278,7 +1151,7 @@ test "echo joins its arguments" {
 }
 
 test "echo bundles flags and expands escapes" {
-    var sh = try Shell.initBare(std.testing.allocator);
+    var sh = try testShell();
     defer sh.deinit();
 
     {
@@ -1322,7 +1195,7 @@ test "echo bundles flags and expands escapes" {
 }
 
 test "wait with no jobs succeeds and rejects unknown specs" {
-    var sh = try Shell.initBare(std.testing.allocator);
+    var sh = try testShell();
     defer sh.deinit();
 
     const none = [_][]const u8{"wait"};
@@ -1352,7 +1225,7 @@ test "wait blocks on a named job and reports its status" {
     // before `wait` ran is still found (only a fork drops it), as in Bash.
     for ([_]bool{ false, true }) |command_string| {
         for ([_]bool{ false, true }) |pre_reap| {
-            var sh = try Shell.initBare(std.testing.allocator);
+            var sh = try testShell();
             defer sh.deinit();
             sh.command_string = command_string;
 
@@ -1396,7 +1269,7 @@ test "collecting an exit reaps the zombie but leaves the job running until appli
     // `reapJobs` applies the kept exit, and so does `waitJobEvent` (what
     // `wait -n` blocks in), which must not wait in the kernel for it.
     for ([_]bool{ false, true }) |via_wait| {
-        var sh = try Shell.initBare(std.testing.allocator);
+        var sh = try testShell();
         defer sh.deinit();
 
         var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
@@ -1434,7 +1307,7 @@ test "collecting an exit reaps the zombie but leaves the job running until appli
 }
 
 test "builtin runs a shell builtin directly" {
-    var sh = try Shell.initBare(std.testing.allocator);
+    var sh = try testShell();
     defer sh.deinit();
 
     {
@@ -1452,7 +1325,7 @@ test "builtin runs a shell builtin directly" {
 }
 
 test "shift moves positional parameters" {
-    var sh = try Shell.initBare(std.testing.allocator);
+    var sh = try testShell();
     defer sh.deinit();
     sh.positional = &.{ "a", "b", "c" };
 
@@ -1473,7 +1346,7 @@ test "shift moves positional parameters" {
 }
 
 test "kill validates signals and targets" {
-    var sh = try Shell.initBare(std.testing.allocator);
+    var sh = try testShell();
     defer sh.deinit();
 
     const bad_signal = [_][]const u8{ "kill", "-s", "NOPE" };
@@ -1496,7 +1369,7 @@ test "kill validates signals and targets" {
 }
 
 test "kill -l names and numbers signals" {
-    var sh = try Shell.initBare(std.testing.allocator);
+    var sh = try testShell();
     defer sh.deinit();
 
     if (os.max_signal == 64) {
@@ -1526,7 +1399,7 @@ test "kill -l names and numbers signals" {
 }
 
 test "local and readonly builtins" {
-    var sh = try Shell.initBare(std.testing.allocator);
+    var sh = try testShell();
     defer sh.deinit();
 
     {
@@ -1555,7 +1428,7 @@ test "local and readonly builtins" {
 }
 
 test "colon, exec and clear are well behaved" {
-    var sh = try Shell.initBare(std.testing.allocator);
+    var sh = try testShell();
     defer sh.deinit();
 
     const colon = [_][]const u8{ ":", "ignored" };
@@ -1577,7 +1450,7 @@ test "exit keeps the low eight bits and rejects non-numbers" {
     try testing.expectEqual(@as(?u8, null), exitStatus("-"));
     try testing.expectEqual(@as(?u8, null), exitStatus("99999999999999999999"));
 
-    var sh = try Shell.initBare(std.testing.allocator);
+    var sh = try testShell();
     defer sh.deinit();
     const argv = [_][]const u8{ "exit", "nope" };
     try testing.expectEqual(@as(u8, 2), builtinExit(Ctx{ .sh = &sh, .argv = &argv, .stderr = -1 }));

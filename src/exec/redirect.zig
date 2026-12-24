@@ -773,6 +773,7 @@ fn namedFd(sh: *Shell, arena: std.mem.Allocator, name: []const u8) ?i32 {
 // --- tests ------------------------------------------------------------------
 
 const testing = std.testing;
+const testShell = @import("../testing.zig").shell;
 const exec = @import("exec.zig");
 const fs = @import("../base/fs.zig");
 
@@ -780,7 +781,7 @@ const fs = @import("../base/fs.zig");
 /// quiet. The descriptors used below sit well above anything the test runner
 /// holds open.
 fn quietShell() !Shell {
-    var sh = try Shell.initBare(testing.allocator);
+    var sh = try testShell();
     exec.install(&sh);
     sh.default_err = sys.openWrite("/dev/null", false) orelse return error.SkipZigTest;
     return sh;

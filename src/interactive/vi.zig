@@ -474,6 +474,7 @@ fn search(ed: *Editor, direction: u8, n: usize) void {
 // --- tests ------------------------------------------------------------------------
 
 const testing = std.testing;
+const testShell = @import("../testing.zig").shell;
 const Shell = @import("../shell/shell.zig").Shell;
 
 fn keys(ed: *Editor, sequence: []const u8) void {
@@ -491,7 +492,7 @@ fn viEditor(sh: *Shell, text: []const u8) Editor {
 }
 
 test "vi motions with counts" {
-    var sh = try Shell.initBare(testing.allocator);
+    var sh = try testShell();
     defer sh.deinit();
     var ed = viEditor(&sh, "git commit --amend -m msg");
     defer ed.deinit();
@@ -525,7 +526,7 @@ test "vi motions with counts" {
 }
 
 test "vi operators delete, change and yank" {
-    var sh = try Shell.initBare(testing.allocator);
+    var sh = try testShell();
     defer sh.deinit();
     var ed = viEditor(&sh, "one two three four");
     defer ed.deinit();
@@ -570,7 +571,7 @@ test "vi operators delete, change and yank" {
 }
 
 test "vi single-character commands" {
-    var sh = try Shell.initBare(testing.allocator);
+    var sh = try testShell();
     defer sh.deinit();
     var ed = viEditor(&sh, "hello world");
     defer ed.deinit();
@@ -604,7 +605,7 @@ test "vi single-character commands" {
 }
 
 test "vi history movement and search" {
-    var sh = try Shell.initBare(testing.allocator);
+    var sh = try testShell();
     defer sh.deinit();
     try sh.hist.add(sh.gpa, "make build");
     try sh.hist.add(sh.gpa, "git status");

@@ -1,12 +1,11 @@
 //! `jobs` and `disown`.
 
 const std = @import("std");
-const builtins = @import("builtins.zig");
+const Ctx = @import("../exec/builtin.zig").Ctx;
 const options = @import("options.zig");
 const jobs = @import("../shell/jobs.zig");
 const sys = @import("../base/sys.zig");
 
-const Ctx = builtins.Ctx;
 const Job = jobs.Job;
 
 /// The pid `jobs -l`/`-p` report: the process group leader, or the last

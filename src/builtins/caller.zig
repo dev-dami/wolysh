@@ -1,9 +1,7 @@
 //! `caller [expr]`: where the current function was called from.
 
 const std = @import("std");
-const builtins = @import("builtins.zig");
-
-const Ctx = builtins.Ctx;
+const Ctx = @import("../exec/builtin.zig").Ctx;
 
 /// Without an argument prints `line file` for the innermost call; with `N`
 /// prints `line subroutine file` for the call N levels up. Fails outside a

@@ -3,11 +3,9 @@
 
 const std = @import("std");
 const linux = @import("../base/os.zig").linux;
-const builtins = @import("builtins.zig");
+const Ctx = @import("../exec/builtin.zig").Ctx;
 const proc = @import("../base/proc.zig");
 const shellmod = @import("../shell/shell.zig");
-
-const Ctx = builtins.Ctx;
 
 /// `cd [-L|-P] [dir]`. No operand means `$HOME` and `-` means `$OLDPWD`; a
 /// relative name not starting with `.` or `..` is looked up through

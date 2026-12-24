@@ -3,7 +3,7 @@
 const std = @import("std");
 const os = @import("../base/os.zig");
 const linux = os.linux;
-const builtins = @import("builtins.zig");
+const builtins = @import("../exec/builtin.zig");
 const options = @import("options.zig");
 const sys = @import("../base/sys.zig");
 
@@ -410,6 +410,7 @@ pub fn logout(ctx: Ctx) u8 {
 // --- tests -----------------------------------------------------------------
 
 const testing = std.testing;
+const testShell = @import("../testing.zig").shell;
 const shellmod = @import("../shell/shell.zig");
 
 fn capture(sh: *shellmod.Shell, run: *const fn (Ctx) u8, argv: []const []const u8, status: *u8) ![]u8 {
@@ -430,7 +431,7 @@ fn capture(sh: *shellmod.Shell, run: *const fn (Ctx) u8, argv: []const []const u
 }
 
 test "umask prints octal, symbolic and reusable forms and parses symbolic modes" {
-    var sh = try shellmod.Shell.initBare(testing.allocator);
+    var sh = try testShell();
     defer sh.deinit();
     const original = currentMask();
     defer _ = sys.umask(original);
@@ -460,7 +461,7 @@ test "umask prints octal, symbolic and reusable forms and parses symbolic modes"
 }
 
 test "ulimit reads and lowers the open-file limit" {
-    var sh = try shellmod.Shell.initBare(testing.allocator);
+    var sh = try testShell();
     defer sh.deinit();
     var status: u8 = undefined;
     var saved: linux.rlimit = undefined;
@@ -489,7 +490,7 @@ test "ulimit reads and lowers the open-file limit" {
 }
 
 test "times prints two lines and logout refuses non-login shells" {
-    var sh = try shellmod.Shell.initBare(testing.allocator);
+    var sh = try testShell();
     defer sh.deinit();
     var status: u8 = undefined;
     const out = try capture(&sh, times, &.{"times"}, &status);

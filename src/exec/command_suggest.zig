@@ -3,7 +3,7 @@
 const std = @import("std");
 const linux = @import("../base/os.zig").linux;
 const shellmod = @import("../shell/shell.zig");
-const builtins = @import("../builtins/builtins.zig");
+const builtins = @import("builtin.zig");
 const fs = @import("../base/fs.zig");
 const fuzzy = @import("../base/fuzzy.zig");
 const command_cache = @import("../shell/command_cache.zig");
@@ -106,8 +106,10 @@ pub fn find(sh: *Shell, arena: std.mem.Allocator, query: []const u8) ![]const Ma
     return try arena.dupe(Match, search.matches[0..search.len]);
 }
 
+const testShell = @import("../testing.zig").shell;
+
 test "suggestions rank builtins and aliases" {
-    var sh = try Shell.initBare(std.testing.allocator);
+    var sh = try testShell();
     defer sh.deinit();
     try sh.setAlias("wolysh_test_alias", "echo sample");
 

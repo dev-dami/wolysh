@@ -2693,6 +2693,7 @@ pub const Editor = struct {
 // --- tests ----------------------------------------------------------------------
 
 const testing = std.testing;
+const testShell = @import("../testing.zig").shell;
 
 fn typeText(ed: *Editor, text: []const u8) void {
     var i: usize = 0;
@@ -2710,7 +2711,7 @@ fn typeText(ed: *Editor, text: []const u8) void {
 }
 
 test "editor buffer editing helpers" {
-    var sh = try Shell.initBare(testing.allocator);
+    var sh = try testShell();
     defer sh.deinit();
     var ed = Editor.init(&sh, -1, -1);
     defer ed.deinit();
@@ -2736,7 +2737,7 @@ test "editor buffer editing helpers" {
 }
 
 test "grapheme-free word movement" {
-    var sh = try Shell.initBare(testing.allocator);
+    var sh = try testShell();
     defer sh.deinit();
     var ed = Editor.init(&sh, -1, -1);
     defer ed.deinit();
@@ -2753,7 +2754,7 @@ test "grapheme-free word movement" {
 }
 
 test "editing steps over whole UTF-8 characters" {
-    var sh = try Shell.initBare(testing.allocator);
+    var sh = try testShell();
     defer sh.deinit();
     var ed = Editor.init(&sh, -1, -1);
     defer ed.deinit();
@@ -2785,7 +2786,7 @@ test "editing steps over whole UTF-8 characters" {
 }
 
 test "kill ring, yank and yank-pop" {
-    var sh = try Shell.initBare(testing.allocator);
+    var sh = try testShell();
     defer sh.deinit();
     var ed = Editor.init(&sh, -1, -1);
     defer ed.deinit();
@@ -2827,7 +2828,7 @@ test "kill ring, yank and yank-pop" {
 }
 
 test "undo restores earlier states" {
-    var sh = try Shell.initBare(testing.allocator);
+    var sh = try testShell();
     defer sh.deinit();
     var ed = Editor.init(&sh, -1, -1);
     defer ed.deinit();
@@ -2843,7 +2844,7 @@ test "undo restores earlier states" {
 }
 
 test "abbreviations expand on space and enter, and undo restores them" {
-    var sh = try Shell.initBare(testing.allocator);
+    var sh = try testShell();
     defer sh.deinit();
     try sh.setAbbr("gco", "git checkout");
     var ed = Editor.init(&sh, -1, -1);
@@ -2869,7 +2870,7 @@ test "abbreviations expand on space and enter, and undo restores them" {
 }
 
 test "yank-last-arg walks back through history" {
-    var sh = try Shell.initBare(testing.allocator);
+    var sh = try testShell();
     defer sh.deinit();
     try sh.hist.add(sh.gpa, "cp a.txt /srv/old");
     try sh.hist.add(sh.gpa, "ls -la /tmp/new");
@@ -2886,7 +2887,7 @@ test "yank-last-arg walks back through history" {
 }
 
 test "word case commands and quoted insert" {
-    var sh = try Shell.initBare(testing.allocator);
+    var sh = try testShell();
     defer sh.deinit();
     var ed = Editor.init(&sh, -1, -1);
     defer ed.deinit();
@@ -2908,7 +2909,7 @@ test "word case commands and quoted insert" {
 }
 
 test "bracketed paste inserts newlines instead of submitting" {
-    var sh = try Shell.initBare(testing.allocator);
+    var sh = try testShell();
     defer sh.deinit();
     var ed = Editor.init(&sh, -1, -1);
     defer ed.deinit();
@@ -2919,7 +2920,7 @@ test "bracketed paste inserts newlines instead of submitting" {
 }
 
 test "autosuggestion comes from history" {
-    var sh = try Shell.initBare(testing.allocator);
+    var sh = try testShell();
     defer sh.deinit();
     try sh.hist.add(sh.gpa, "git checkout main");
 
@@ -2933,7 +2934,7 @@ test "autosuggestion comes from history" {
 }
 
 test "a suggestion cached before the history changes is dropped, not read" {
-    var sh = try Shell.initBare(testing.allocator);
+    var sh = try testShell();
     defer sh.deinit();
     sh.config.completion = false;
     try sh.hist.add(sh.gpa, "git checkout main");
@@ -2966,7 +2967,7 @@ test "a suggestion cached before the history changes is dropped, not read" {
 }
 
 test "Right and Alt-F on a history suggestion count as accepting it" {
-    var sh = try Shell.initBare(testing.allocator);
+    var sh = try testShell();
     defer sh.deinit();
     try sh.hist.add(sh.gpa, "make tidy");
     try sh.hist.add(sh.gpa, "make test");
@@ -2992,7 +2993,7 @@ test "Right and Alt-F on a history suggestion count as accepting it" {
 }
 
 test "a completion is the hint when history has none, and Alt-F takes a word of it" {
-    var sh = try Shell.initBare(testing.allocator);
+    var sh = try testShell();
     defer sh.deinit();
 
     var ed = Editor.init(&sh, -1, -1);
@@ -3015,7 +3016,7 @@ test "a completion is the hint when history has none, and Alt-F takes a word of 
 }
 
 test "accepting a completion hint does not credit an earlier history hint" {
-    var sh = try Shell.initBare(testing.allocator);
+    var sh = try testShell();
     defer sh.deinit();
     try sh.hist.add(sh.gpa, "cat src/lang/lexical");
 
@@ -3038,7 +3039,7 @@ test "accepting a completion hint does not credit an earlier history hint" {
 }
 
 test "cached command correction appears inline and Right accepts it" {
-    var sh = try Shell.initBare(testing.allocator);
+    var sh = try testShell();
     defer sh.deinit();
     try sh.command_cache.remember(sh.gpa, "gti", &.{.{ .name = "git", .distance = 1 }});
 
@@ -3052,7 +3053,7 @@ test "cached command correction appears inline and Right accepts it" {
 }
 
 test "history navigation stashes the in-progress line" {
-    var sh = try Shell.initBare(testing.allocator);
+    var sh = try testShell();
     defer sh.deinit();
     try sh.hist.add(sh.gpa, "first");
     try sh.hist.add(sh.gpa, "second");
@@ -3072,7 +3073,7 @@ test "history navigation stashes the in-progress line" {
 }
 
 test "up and down move between lines in a multiline command" {
-    var sh = try Shell.initBare(testing.allocator);
+    var sh = try testShell();
     defer sh.deinit();
     var ed = Editor.init(&sh, -1, -1);
     defer ed.deinit();
@@ -3102,7 +3103,7 @@ test "display width ignores colour codes and counts columns" {
 }
 
 test "measured prompt width drives cursor placement" {
-    var sh = try Shell.initBare(testing.allocator);
+    var sh = try testShell();
     defer sh.deinit();
     var ed = Editor.init(&sh, -1, -1);
     defer ed.deinit();
@@ -3115,7 +3116,7 @@ test "measured prompt width drives cursor placement" {
 }
 
 test "control characters render in caret notation" {
-    var sh = try Shell.initBare(testing.allocator);
+    var sh = try testShell();
     defer sh.deinit();
     var ed = Editor.init(&sh, -1, -1);
     defer ed.deinit();
@@ -3125,7 +3126,7 @@ test "control characters render in caret notation" {
 }
 
 test "the completion menu replaces the word as the selection moves" {
-    var sh = try Shell.initBare(testing.allocator);
+    var sh = try testShell();
     defer sh.deinit();
     var ed = Editor.init(&sh, -1, -1);
     defer ed.deinit();
@@ -3149,7 +3150,7 @@ test "the completion menu replaces the word as the selection moves" {
 }
 
 test "Enter keeps the menu selection and other keys close the menu" {
-    var sh = try Shell.initBare(testing.allocator);
+    var sh = try testShell();
     defer sh.deinit();
     // The menus here are built by hand; live completion would list the
     // working directory's files and make the test depend on them.
@@ -3185,7 +3186,7 @@ test "Enter keeps the menu selection and other keys close the menu" {
 }
 
 test "redo steps forward again and any new edit clears it" {
-    var sh = try Shell.initBare(testing.allocator);
+    var sh = try testShell();
     defer sh.deinit();
     sh.config.autocomplete = .tab;
     var ed = Editor.init(&sh, -1, -1);
@@ -3221,7 +3222,7 @@ test "redo steps forward again and any new edit clears it" {
 }
 
 test "Ctrl-C keeps the line, Up on an empty line offers it first" {
-    var sh = try Shell.initBare(testing.allocator);
+    var sh = try testShell();
     defer sh.deinit();
     sh.config.autocomplete = .tab;
     var ed = Editor.init(&sh, -1, -1);
@@ -3303,7 +3304,7 @@ test "continuation prompts indent by open blocks" {
 }
 
 test "up and down move by screen row in a wrapped line" {
-    var sh = try Shell.initBare(testing.allocator);
+    var sh = try testShell();
     defer sh.deinit();
     try sh.hist.add(sh.gpa, "echo old");
     var ed = Editor.init(&sh, -1, -1);
@@ -3333,7 +3334,7 @@ test "up and down move by screen row in a wrapped line" {
 }
 
 test "line keys act on the current line of a multi-line command" {
-    var sh = try Shell.initBare(testing.allocator);
+    var sh = try testShell();
     defer sh.deinit();
     var ed = Editor.init(&sh, -1, -1);
     defer ed.deinit();
@@ -3452,7 +3453,7 @@ fn lowTierFixture(sh: *Shell) !void {
 }
 
 test "the low confidence tier shows no inline completion extension" {
-    var sh = try Shell.initBare(testing.allocator);
+    var sh = try testShell();
     defer sh.deinit();
     try lowTierFixture(&sh);
     sh.config.autocomplete = .auto;
@@ -3475,7 +3476,7 @@ test "the low confidence tier shows no inline completion extension" {
 }
 
 test "a history suggestion still shows inline in the low tier" {
-    var sh = try Shell.initBare(testing.allocator);
+    var sh = try testShell();
     defer sh.deinit();
     try lowTierFixture(&sh);
     try sh.hist.add(sh.gpa, "echo $ZQ_07 done");
@@ -3489,7 +3490,7 @@ test "a history suggestion still shows inline in the low tier" {
 }
 
 test "one edit ranks history and builds candidates once" {
-    var sh = try Shell.initBare(testing.allocator);
+    var sh = try testShell();
     defer sh.deinit();
     try lowTierFixture(&sh);
     sh.config.autocomplete = .auto;

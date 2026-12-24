@@ -9,6 +9,7 @@ const std = @import("std");
 const ast = @import("../lang/ast.zig");
 const shellmod = @import("shell.zig");
 const value = @import("../base/value.zig");
+const validName = @import("../base/names.zig").validName;
 const expand = @import("expand.zig");
 const arith = @import("arith.zig");
 const compound = @import("../base/compound.zig");
@@ -463,6 +464,24 @@ pub fn unsetElement(sh: *Shell, spec: []const u8) ?u8 {
         slot.* = .{ .list = shrunk };
     }
     return 0;
+}
+
+/// `name[subscript]` as the pieces of an array element reference, or null.
+pub fn splitElementName(text: []const u8) ?struct { name: []const u8, subscript: []const u8 } {
+    const open = std.mem.indexOfScalar(u8, text, '[') orelse return null;
+    if (open == 0 or text.len < open + 3 or text[text.len - 1] != ']') return null;
+    if (!validName(text[0..open])) return null;
+    return .{ .name = text[0..open], .subscript = text[open + 1 .. text.len - 1] };
+}
+
+/// Stores `text` in the variable or array element that `target` names
+/// (`name` or `name[subscript]`).
+pub fn assignText(sh: *Shell, target: []const u8, text: []const u8) !void {
+    if (splitElementName(target)) |element| {
+        if (sh.isReadonly(element.name)) return error.ReadonlyVariable;
+        return assignElement(sh, sh.scratch(), element.name, element.subscript, text, false);
+    }
+    return sh.assignVar(target, .{ .string = text });
 }
 
 const testing = std.testing;

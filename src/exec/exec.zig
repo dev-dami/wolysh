@@ -897,6 +897,7 @@ pub fn install(sh: *Shell) void {
 // --- tests ------------------------------------------------------------------
 
 const testing = std.testing;
+const testShell = @import("../testing.zig").shell;
 
 /// Runs `src` with stdout captured through a pipe.
 fn collectOutput(sh: *Shell, src: []const u8) ![]u8 {
@@ -923,7 +924,7 @@ fn collectOutput(sh: *Shell, src: []const u8) ![]u8 {
 }
 
 test "let and if" {
-    var sh = try Shell.initBare(testing.allocator);
+    var sh = try testShell();
     defer sh.deinit();
     install(&sh);
 
@@ -935,7 +936,7 @@ test "let and if" {
 }
 
 test "for loop over words" {
-    var sh = try Shell.initBare(testing.allocator);
+    var sh = try testShell();
     defer sh.deinit();
     install(&sh);
 
@@ -945,7 +946,7 @@ test "for loop over words" {
 }
 
 test "for loop globs and pauses on break" {
-    var sh = try Shell.initBare(testing.allocator);
+    var sh = try testShell();
     defer sh.deinit();
     install(&sh);
 
@@ -961,7 +962,7 @@ test "for loop globs and pauses on break" {
 }
 
 test "while loop accumulates" {
-    var sh = try Shell.initBare(testing.allocator);
+    var sh = try testShell();
     defer sh.deinit();
     install(&sh);
 
@@ -979,7 +980,7 @@ test "while loop accumulates" {
 }
 
 test "accumulating a sum over a word list adds numerically" {
-    var sh = try Shell.initBare(testing.allocator);
+    var sh = try testShell();
     defer sh.deinit();
     install(&sh);
 
@@ -997,7 +998,7 @@ test "accumulating a sum over a word list adds numerically" {
 }
 
 test "arithmetic and string concatenation" {
-    var sh = try Shell.initBare(testing.allocator);
+    var sh = try testShell();
     defer sh.deinit();
     install(&sh);
 
@@ -1009,7 +1010,7 @@ test "arithmetic and string concatenation" {
 }
 
 test "functions with parameters and defaults" {
-    var sh = try Shell.initBare(testing.allocator);
+    var sh = try testShell();
     defer sh.deinit();
     install(&sh);
 
@@ -1026,7 +1027,7 @@ test "functions with parameters and defaults" {
 }
 
 test "function return value becomes the status" {
-    var sh = try Shell.initBare(testing.allocator);
+    var sh = try testShell();
     defer sh.deinit();
     install(&sh);
 
@@ -1044,7 +1045,7 @@ test "function return value becomes the status" {
 }
 
 test "command substitution" {
-    var sh = try Shell.initBare(testing.allocator);
+    var sh = try testShell();
     defer sh.deinit();
     install(&sh);
 
@@ -1054,7 +1055,7 @@ test "command substitution" {
 }
 
 test "expression builtin functions" {
-    var sh = try Shell.initBare(testing.allocator);
+    var sh = try testShell();
     defer sh.deinit();
     install(&sh);
 
@@ -1072,7 +1073,7 @@ test "expression builtin functions" {
 }
 
 test "env assignment and append" {
-    var sh = try Shell.initBare(testing.allocator);
+    var sh = try testShell();
     defer sh.deinit();
     install(&sh);
 
@@ -1084,7 +1085,7 @@ test "env assignment and append" {
 }
 
 test "aliases expand only the command name" {
-    var sh = try Shell.initBare(testing.allocator);
+    var sh = try testShell();
     defer sh.deinit();
     install(&sh);
 
@@ -1095,7 +1096,7 @@ test "aliases expand only the command name" {
 }
 
 test "a failing command sets a non-zero status" {
-    var sh = try Shell.initBare(testing.allocator);
+    var sh = try testShell();
     defer sh.deinit();
     install(&sh);
 
@@ -1104,7 +1105,7 @@ test "a failing command sets a non-zero status" {
 }
 
 test "&& and || short circuit" {
-    var sh = try Shell.initBare(testing.allocator);
+    var sh = try testShell();
     defer sh.deinit();
     install(&sh);
 
@@ -1114,7 +1115,7 @@ test "&& and || short circuit" {
 }
 
 test "redirects write to files" {
-    var sh = try Shell.initBare(testing.allocator);
+    var sh = try testShell();
     defer sh.deinit();
     install(&sh);
 
@@ -1132,7 +1133,7 @@ test "redirects write to files" {
 }
 
 test "2>&1 merges stderr into pipeline stdout" {
-    var sh = try Shell.initBare(testing.allocator);
+    var sh = try testShell();
     defer sh.deinit();
     install(&sh);
 
@@ -1142,7 +1143,7 @@ test "2>&1 merges stderr into pipeline stdout" {
 }
 
 test "2>&1 preserves redirection order" {
-    var sh = try Shell.initBare(testing.allocator);
+    var sh = try testShell();
     defer sh.deinit();
     install(&sh);
 
@@ -1162,7 +1163,7 @@ test "2>&1 preserves redirection order" {
 }
 
 test "here-documents expand variables and preserve quoted bodies" {
-    var sh = try Shell.initBare(testing.allocator);
+    var sh = try testShell();
     defer sh.deinit();
     install(&sh);
 
@@ -1181,7 +1182,7 @@ test "here-documents expand variables and preserve quoted bodies" {
 }
 
 test "multiple here-documents on a semicolon-separated line use the final input" {
-    var sh = try Shell.initBare(testing.allocator);
+    var sh = try testShell();
     defer sh.deinit();
     install(&sh);
 
@@ -1198,7 +1199,7 @@ test "multiple here-documents on a semicolon-separated line use the final input"
 }
 
 test "subshells isolate state and work in pipelines" {
-    var sh = try Shell.initBare(testing.allocator);
+    var sh = try testShell();
     defer sh.deinit();
     install(&sh);
 
@@ -1215,7 +1216,7 @@ test "subshells isolate state and work in pipelines" {
 }
 
 test "misusing an expression function as a command is an error" {
-    var sh = try Shell.initBare(testing.allocator);
+    var sh = try testShell();
     defer sh.deinit();
     install(&sh);
 
@@ -1225,7 +1226,7 @@ test "misusing an expression function as a command is an error" {
 }
 
 test "isComplete distinguishes open constructs from real errors" {
-    var sh = try Shell.initBare(testing.allocator);
+    var sh = try testShell();
     defer sh.deinit();
     install(&sh);
 
@@ -1270,7 +1271,7 @@ test "isComplete distinguishes open constructs from real errors" {
 }
 
 test "isComplete knows about groups, here-strings and tab-stripping here-documents" {
-    var sh = try Shell.initBare(testing.allocator);
+    var sh = try testShell();
     defer sh.deinit();
     install(&sh);
 
@@ -1292,7 +1293,7 @@ test "isComplete knows about groups, here-strings and tab-stripping here-documen
 }
 
 test "a shell function can be called from an expression" {
-    var sh = try Shell.initBare(testing.allocator);
+    var sh = try testShell();
     defer sh.deinit();
     install(&sh);
 
@@ -1315,7 +1316,7 @@ test "a shell function can be called from an expression" {
 }
 
 test "quotes nested inside a substitution stay inside the string" {
-    var sh = try Shell.initBare(testing.allocator);
+    var sh = try testShell();
     defer sh.deinit();
     install(&sh);
 
@@ -1325,7 +1326,7 @@ test "quotes nested inside a substitution stay inside the string" {
 }
 
 test "text adjacent to quotes forms a single word" {
-    var sh = try Shell.initBare(testing.allocator);
+    var sh = try testShell();
     defer sh.deinit();
     install(&sh);
 
@@ -1335,7 +1336,7 @@ test "text adjacent to quotes forms a single word" {
 }
 
 test "pipelines connect stdout to stdin" {
-    var sh = try Shell.initBare(testing.allocator);
+    var sh = try testShell();
     defer sh.deinit();
     install(&sh);
 
@@ -1345,7 +1346,7 @@ test "pipelines connect stdout to stdin" {
 }
 
 test "break N leaves N enclosing loops" {
-    var sh = try Shell.initBare(testing.allocator);
+    var sh = try testShell();
     defer sh.deinit();
     install(&sh);
 
@@ -1365,7 +1366,7 @@ test "break N leaves N enclosing loops" {
 }
 
 test "continue N resumes the Nth enclosing loop" {
-    var sh = try Shell.initBare(testing.allocator);
+    var sh = try testShell();
     defer sh.deinit();
     install(&sh);
 
@@ -1385,7 +1386,7 @@ test "continue N resumes the Nth enclosing loop" {
 }
 
 test "break N deeper than the loop nest stops every loop" {
-    var sh = try Shell.initBare(testing.allocator);
+    var sh = try testShell();
     defer sh.deinit();
     install(&sh);
 
@@ -1402,7 +1403,7 @@ test "break N deeper than the loop nest stops every loop" {
 }
 
 test "brace groups run in the current shell" {
-    var sh = try Shell.initBare(testing.allocator);
+    var sh = try testShell();
     defer sh.deinit();
     install(&sh);
 
@@ -1419,7 +1420,7 @@ test "brace groups run in the current shell" {
 }
 
 test "brace groups change directory in the current shell" {
-    var sh = try Shell.initBare(testing.allocator);
+    var sh = try testShell();
     defer sh.deinit();
     install(&sh);
 
@@ -1439,7 +1440,7 @@ test "brace groups change directory in the current shell" {
 }
 
 test "a brace group honours redirections" {
-    var sh = try Shell.initBare(testing.allocator);
+    var sh = try testShell();
     defer sh.deinit();
     install(&sh);
 
@@ -1457,7 +1458,7 @@ test "a brace group honours redirections" {
 }
 
 test "! inverts a pipeline status" {
-    var sh = try Shell.initBare(testing.allocator);
+    var sh = try testShell();
     defer sh.deinit();
     install(&sh);
 
@@ -1480,7 +1481,7 @@ test "! inverts a pipeline status" {
 }
 
 test "command-prefix assignments are temporary" {
-    var sh = try Shell.initBare(testing.allocator);
+    var sh = try testShell();
     defer sh.deinit();
     install(&sh);
 
@@ -1508,7 +1509,7 @@ test "command-prefix assignments are temporary" {
 }
 
 test "a bare assignment persists in the shell" {
-    var sh = try Shell.initBare(testing.allocator);
+    var sh = try testShell();
     defer sh.deinit();
     install(&sh);
 
@@ -1519,7 +1520,7 @@ test "a bare assignment persists in the shell" {
 }
 
 test "redirects beyond the standard descriptors" {
-    var sh = try Shell.initBare(testing.allocator);
+    var sh = try testShell();
     defer sh.deinit();
     install(&sh);
 
@@ -1537,7 +1538,7 @@ test "redirects beyond the standard descriptors" {
 }
 
 test "descriptor duplication from a numbered descriptor" {
-    var sh = try Shell.initBare(testing.allocator);
+    var sh = try testShell();
     defer sh.deinit();
     install(&sh);
 
@@ -1555,7 +1556,7 @@ test "descriptor duplication from a numbered descriptor" {
 }
 
 test "a closed numbered descriptor is gone in the child" {
-    var sh = try Shell.initBare(testing.allocator);
+    var sh = try testShell();
     defer sh.deinit();
     install(&sh);
 
@@ -1572,7 +1573,7 @@ test "a closed numbered descriptor is gone in the child" {
 }
 
 test "&> redirects stdout and stderr to the same file" {
-    var sh = try Shell.initBare(testing.allocator);
+    var sh = try testShell();
     defer sh.deinit();
     install(&sh);
 
@@ -1590,7 +1591,7 @@ test "&> redirects stdout and stderr to the same file" {
 }
 
 test "$0 keeps naming the shell inside a function" {
-    var sh = try Shell.initBare(testing.allocator);
+    var sh = try testShell();
     defer sh.deinit();
     install(&sh);
     sh.script_name = "myscript";
@@ -1608,7 +1609,7 @@ test "$0 keeps naming the shell inside a function" {
 }
 
 test "source passes positional parameters" {
-    var sh = try Shell.initBare(testing.allocator);
+    var sh = try testShell();
     defer sh.deinit();
     install(&sh);
 
@@ -1630,7 +1631,7 @@ test "source passes positional parameters" {
 }
 
 test "tab-stripping here-documents feed the body" {
-    var sh = try Shell.initBare(testing.allocator);
+    var sh = try testShell();
     defer sh.deinit();
     install(&sh);
 
@@ -1640,7 +1641,7 @@ test "tab-stripping here-documents feed the body" {
 }
 
 test "here-strings feed the expanded word" {
-    var sh = try Shell.initBare(testing.allocator);
+    var sh = try testShell();
     defer sh.deinit();
     install(&sh);
 
@@ -1650,7 +1651,7 @@ test "here-strings feed the expanded word" {
 }
 
 test "braces that belong to a word are left alone" {
-    var sh = try Shell.initBare(testing.allocator);
+    var sh = try testShell();
     defer sh.deinit();
     install(&sh);
 
@@ -1660,7 +1661,7 @@ test "braces that belong to a word are left alone" {
 }
 
 test "POSIX if, loops and case" {
-    var sh = try Shell.initBare(testing.allocator);
+    var sh = try testShell();
     defer sh.deinit();
     install(&sh);
 
@@ -1686,7 +1687,7 @@ test "POSIX if, loops and case" {
 }
 
 test "case honours nocasematch" {
-    var sh = try Shell.initBare(testing.allocator);
+    var sh = try testShell();
     defer sh.deinit();
     install(&sh);
 
@@ -1696,7 +1697,7 @@ test "case honours nocasematch" {
 }
 
 test "POSIX functions take arguments, locals, return and redirections" {
-    var sh = try Shell.initBare(testing.allocator);
+    var sh = try testShell();
     defer sh.deinit();
     install(&sh);
 
@@ -1723,7 +1724,7 @@ test "POSIX functions take arguments, locals, return and redirections" {
 }
 
 test "native conditions run commands when they are not expressions" {
-    var sh = try Shell.initBare(testing.allocator);
+    var sh = try testShell();
     defer sh.deinit();
     install(&sh);
 
@@ -1745,7 +1746,7 @@ test "native conditions run commands when they are not expressions" {
 }
 
 test "compound commands are redirected and piped" {
-    var sh = try Shell.initBare(testing.allocator);
+    var sh = try testShell();
     defer sh.deinit();
     install(&sh);
 
@@ -1766,7 +1767,7 @@ test "compound commands are redirected and piped" {
 }
 
 test "an interrupt stops loops and statement lists" {
-    var sh = try Shell.initBare(testing.allocator);
+    var sh = try testShell();
     defer sh.deinit();
     install(&sh);
 
@@ -1786,7 +1787,7 @@ fn recordLine(sh: *Shell, _: []const u8, _: std.mem.Allocator) anyerror![]const 
 }
 
 test "statements set the current line, and function bodies keep theirs" {
-    var sh = try Shell.initBare(testing.allocator);
+    var sh = try testShell();
     defer sh.deinit();
     install(&sh);
     sh.subst_runner = recordLine;
@@ -1828,7 +1829,7 @@ test "isComplete waits for POSIX blocks and function bodies" {
 }
 
 test "time reports on standard error" {
-    var sh = try Shell.initBare(testing.allocator);
+    var sh = try testShell();
     defer sh.deinit();
     install(&sh);
 

@@ -8,7 +8,7 @@ const std = @import("std");
 const linux = @import("../base/os.zig").linux;
 const posix = std.posix;
 const validName = @import("../base/names.zig").validName;
-const builtins = @import("builtins.zig");
+const Ctx = @import("../exec/builtin.zig").Ctx;
 const options = @import("options.zig");
 const printf = @import("printf.zig");
 const shellmod = @import("../shell/shell.zig");
@@ -16,7 +16,6 @@ const value = @import("../base/value.zig");
 const sys = @import("../base/sys.zig");
 const arith = @import("../shell/arith.zig");
 
-const Ctx = builtins.Ctx;
 const Shell = shellmod.Shell;
 const Allocator = std.mem.Allocator;
 

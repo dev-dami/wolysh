@@ -9,7 +9,8 @@ const exec = @import("exec/exec.zig");
 const strict = @import("shell/strict.zig");
 const set_builtin = @import("builtins/set.zig");
 const fs = @import("base/fs.zig");
-const builtins = @import("builtins/builtins.zig");
+const builtins = @import("exec/builtin.zig");
+const builtin_table = @import("builtins/builtins.zig");
 const proc = @import("base/proc.zig");
 const editor_mod = @import("interactive/editor.zig");
 const prompt = @import("interactive/prompt.zig");
@@ -84,6 +85,7 @@ const help_text =
 ;
 
 pub fn main(init: std.process.Init.Minimal) u8 {
+    builtin_table.install();
     const gpa = std.heap.smp_allocator;
     proc.recordEntryDispositions();
 

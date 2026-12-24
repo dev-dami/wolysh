@@ -4,7 +4,7 @@
 //! name found on `PATH` runs instead.
 
 const std = @import("std");
-const builtins = @import("builtins.zig");
+const builtins = @import("../exec/builtin.zig");
 const options = @import("options.zig");
 
 const Ctx = builtins.Ctx;

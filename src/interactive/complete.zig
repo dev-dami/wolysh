@@ -20,7 +20,7 @@ const linux = os.linux;
 const posix = std.posix;
 const shellmod = @import("../shell/shell.zig");
 const validName = @import("../base/names.zig").validName;
-const builtins = @import("../builtins/builtins.zig");
+const builtins = @import("../exec/builtin.zig");
 const compspec = @import("../builtins/complete.zig");
 const fs = @import("../base/fs.zig");
 const sys = @import("../base/sys.zig");
@@ -3014,9 +3014,10 @@ pub fn commonPrefix(items: []const []const u8) usize {
 // --- tests ----------------------------------------------------------------------------------
 
 const testing = std.testing;
+const testShell = @import("../testing.zig").shell;
 
 test "completion finds files and commands" {
-    var sh = try Shell.initBare(testing.allocator);
+    var sh = try testShell();
     defer sh.deinit();
 
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
@@ -3052,7 +3053,7 @@ test "completion finds files and commands" {
 }
 
 test "a command position offers directories and runnable files, not plain files" {
-    var sh = try Shell.initBare(testing.allocator);
+    var sh = try testShell();
     defer sh.deinit();
 
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
@@ -3076,7 +3077,7 @@ test "a command position offers directories and runnable files, not plain files"
 }
 
 test "completion of variables" {
-    var sh = try Shell.initBare(testing.allocator);
+    var sh = try testShell();
     defer sh.deinit();
     try sh.setVar("greeting", .{ .string = "hi" });
 
@@ -3131,7 +3132,7 @@ test "line parsing finds the command and the current word" {
 
 test "programmable completion with word lists and functions" {
     const exec = @import("../exec/exec.zig");
-    var sh = try Shell.initBare(testing.allocator);
+    var sh = try testShell();
     defer sh.deinit();
     exec.install(&sh);
     defer compspec.reset();
@@ -3201,7 +3202,7 @@ test "long options are read from help text" {
 }
 
 test "job specs complete for fg" {
-    var sh = try Shell.initBare(testing.allocator);
+    var sh = try testShell();
     defer sh.deinit();
     _ = try sh.jobs.add(sh.gpa, 4242, &.{4242}, "sleep 30", false);
 
@@ -3213,7 +3214,7 @@ test "job specs complete for fg" {
 }
 
 test "helper processes time out" {
-    var sh = try Shell.initBare(testing.allocator);
+    var sh = try testShell();
     defer sh.deinit();
     try sh.setEnv("PATH", "/usr/bin:/bin");
 
@@ -3228,7 +3229,7 @@ test "helper processes time out" {
 }
 
 test "a helper that closes stdout and keeps running does not freeze completion" {
-    var sh = try Shell.initBare(testing.allocator);
+    var sh = try testShell();
     defer sh.deinit();
     try sh.setEnv("PATH", "/usr/bin:/bin");
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
@@ -3241,7 +3242,7 @@ test "a helper that closes stdout and keeps running does not freeze completion" 
 
 test "long options of a command come from its --help" {
     if (os.is_darwin) return error.SkipZigTest; // the BSD `ls` has no --help
-    var sh = try Shell.initBare(testing.allocator);
+    var sh = try testShell();
     defer sh.deinit();
     defer resetCaches();
     try sh.setEnv("PATH", "/usr/bin:/bin");
@@ -3255,7 +3256,7 @@ test "long options of a command come from its --help" {
 }
 
 test "a helper that failed is not run again at once, but is after its backoff" {
-    var sh = try Shell.initBare(testing.allocator);
+    var sh = try testShell();
     defer sh.deinit();
     defer resetCaches();
     try sh.setEnv("PATH", "/usr/bin:/bin");
@@ -3278,7 +3279,7 @@ test "a helper that failed is not run again at once, but is after its backoff" {
 }
 
 test "one failing invocation is not rerun under another cache key" {
-    var sh = try Shell.initBare(testing.allocator);
+    var sh = try testShell();
     defer sh.deinit();
     defer resetCaches();
     try sh.setEnv("PATH", "/usr/bin:/bin");
@@ -3301,7 +3302,7 @@ test "one failing invocation is not rerun under another cache key" {
 }
 
 test "menu descriptions name each command's kind" {
-    var sh = try Shell.initBare(testing.allocator);
+    var sh = try testShell();
     defer sh.deinit();
     try sh.defineFunc("myfunc", "{ :; }");
     try sh.setAlias("ll", "ls -l --color=auto");
@@ -3330,7 +3331,7 @@ test "menu descriptions name each command's kind" {
 }
 
 test "an autoloadable function completes in every match mode" {
-    var sh = try Shell.initBare(testing.allocator);
+    var sh = try testShell();
     defer sh.deinit();
     sh.interactive = true; // autoload lookup is off outside an interactive shell
     try sh.setEnv("PATH", "/nonexistent");
@@ -3362,7 +3363,7 @@ test "an autoloadable function completes in every match mode" {
 }
 
 test "command completion offers keywords, as Bash does" {
-    var sh = try Shell.initBare(testing.allocator);
+    var sh = try testShell();
     defer sh.deinit();
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
@@ -3372,7 +3373,7 @@ test "command completion offers keywords, as Bash does" {
 }
 
 test "menu descriptions show variable values with control characters visible" {
-    var sh = try Shell.initBare(testing.allocator);
+    var sh = try testShell();
     defer sh.deinit();
     try sh.setVar("greeting", .{ .string = "hi\tthere\x1b" });
     try sh.setEnv("ENVONLY", "from env");
@@ -3397,7 +3398,7 @@ test "menu descriptions show variable values with control characters visible" {
 }
 
 test "menu descriptions mark directories, links and executables" {
-    var sh = try Shell.initBare(testing.allocator);
+    var sh = try testShell();
     defer sh.deinit();
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
@@ -3484,7 +3485,7 @@ test "two-column name lists are read with their descriptions" {
 }
 
 test "a word that is no prefix matches without case, then inside, then fuzzily" {
-    var sh = try Shell.initBare(testing.allocator);
+    var sh = try testShell();
     defer sh.deinit();
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
@@ -3507,7 +3508,7 @@ test "a word that is no prefix matches without case, then inside, then fuzzily" 
 }
 
 test "abbreviated directories expand, as in zsh" {
-    var sh = try Shell.initBare(testing.allocator);
+    var sh = try testShell();
     defer sh.deinit();
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
@@ -3522,7 +3523,7 @@ test "abbreviated directories expand, as in zsh" {
 }
 
 test "the value after = completes as a path" {
-    var sh = try Shell.initBare(testing.allocator);
+    var sh = try testShell();
     defer sh.deinit();
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
@@ -3537,7 +3538,7 @@ test "the value after = completes as a path" {
 }
 
 test "unset offers variable names with their values" {
-    var sh = try Shell.initBare(testing.allocator);
+    var sh = try testShell();
     defer sh.deinit();
     try sh.setVar("my_setting", .{ .string = "on" });
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
@@ -3552,7 +3553,7 @@ test "unset offers variable names with their values" {
 }
 
 test "kill offers signals after a dash" {
-    var sh = try Shell.initBare(testing.allocator);
+    var sh = try testShell();
     defer sh.deinit();
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
@@ -3596,7 +3597,7 @@ test "process status, man page names, scripts and units are parsed" {
 }
 
 test "inline hints come from unambiguous completions" {
-    var sh = try Shell.initBare(testing.allocator);
+    var sh = try testShell();
     defer sh.deinit();
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
@@ -3612,7 +3613,7 @@ test "inline hints come from unambiguous completions" {
 }
 
 test "cd offers the directories under CDPATH" {
-    var sh = try Shell.initBare(testing.allocator);
+    var sh = try testShell();
     defer sh.deinit();
     try sh.setVar("CDPATH", .{ .string = "src" });
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
@@ -3699,7 +3700,7 @@ test "the value of a prefix option is not the command" {
     try testing.expectEqual(@as(?usize, null), ctx.command_index);
     try testing.expect(ctx.prefix_option == null);
 
-    var sh = try Shell.initBare(testing.allocator);
+    var sh = try testShell();
     defer sh.deinit();
     const res = try complete(&sh, arena, "sudo -u roo", 11);
     try testing.expectEqualStrings("root ", res.items[0]);
@@ -3747,7 +3748,7 @@ const BigDir = struct {
 };
 
 test "live completion leaves a glob word alone and bounds the substring scan" {
-    var sh = try Shell.initBare(testing.allocator);
+    var sh = try testShell();
     defer sh.deinit();
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
@@ -3774,7 +3775,7 @@ test "live completion leaves a glob word alone and bounds the substring scan" {
 }
 
 test "a live scan that hit its budget offers no inline extension" {
-    var sh = try Shell.initBare(testing.allocator);
+    var sh = try testShell();
     defer sh.deinit();
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
@@ -3794,7 +3795,7 @@ test "a live scan that hit its budget offers no inline extension" {
 }
 
 test "a live PATH scan that hit its budget is partial" {
-    var sh = try Shell.initBare(testing.allocator);
+    var sh = try testShell();
     defer sh.deinit();
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
@@ -3818,7 +3819,7 @@ test "a live PATH scan that hit its budget is partial" {
 }
 
 test "an exhausted live scan budget does not limit an explicit Tab" {
-    var sh = try Shell.initBare(testing.allocator);
+    var sh = try testShell();
     defer sh.deinit();
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
@@ -3838,7 +3839,7 @@ test "an exhausted live scan budget does not limit an explicit Tab" {
 }
 
 test "runHelper never runs zig build without workspace_exec" {
-    var sh = try Shell.initBare(testing.allocator);
+    var sh = try testShell();
     defer sh.deinit();
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();

@@ -137,11 +137,12 @@ pub fn open(sh: *Shell, arena: std.mem.Allocator, list: []const u8, direction: D
 }
 
 const testing = std.testing;
+const testShell = @import("../testing.zig").shell;
 
 test "a read substitution carries the list's output and is released" {
     const exec = @import("exec.zig");
     const fs = @import("../base/fs.zig");
-    var sh = try Shell.initBare(testing.allocator);
+    var sh = try testShell();
     defer sh.deinit();
     exec.install(&sh);
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);

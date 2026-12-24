@@ -58,9 +58,12 @@ A file holds at most 700 lines of code, not counting tests.
 
 `python3 tests/layout_test.py` checks all this in under a second, without a
 build. It lists the files that still break a rule. Remove a file from the list
-once it is fixed, and don't add new ones. A file with unit tests must also be
-imported in `src/tests.zig`, or Zig may skip them. The
-[refactor plan](docs/architecture/refactor-plan.md) says what comes next.
+once it is fixed, and don't add new ones.
+
+A file with unit tests must also be imported in `src/tests.zig`, or Zig may skip
+them. A test that runs builtins makes its shell with `shell()` from
+`src/testing.zig`. The [refactor plan](docs/architecture/refactor-plan.md) says
+what comes next.
 
 ## Measure performance
 

@@ -8,11 +8,9 @@
 const std = @import("std");
 const os = @import("../base/os.zig");
 const linux = os.linux;
-const builtins = @import("builtins.zig");
+const Ctx = @import("../exec/builtin.zig").Ctx;
 const fs = @import("../base/fs.zig");
 const sys = @import("../base/sys.zig");
-
-const Ctx = builtins.Ctx;
 
 /// A socket in LISTEN state: the local port and the socket inode that
 /// `/proc/PID/fd` names in its links.

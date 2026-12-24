@@ -8,7 +8,7 @@ const std = @import("std");
 const agent_state = @import("../runtime/state.zig");
 const os = @import("../base/os.zig");
 const linux = os.linux;
-const builtins = @import("builtins.zig");
+const Ctx = @import("../exec/builtin.zig").Ctx;
 const sys = @import("../base/sys.zig");
 const fs = @import("../base/fs.zig");
 const proc = @import("../base/proc.zig");
@@ -17,7 +17,6 @@ const oq = @import("../query/output_query.zig");
 const put = oq.put;
 const putByte = oq.putByte;
 
-const Ctx = builtins.Ctx;
 const Allocator = std.mem.Allocator;
 const Writer = std.Io.Writer;
 

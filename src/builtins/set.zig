@@ -1,12 +1,11 @@
 //! `set`: shell options, the positional parameters and the variable listing.
 
 const std = @import("std");
-const builtins = @import("builtins.zig");
+const Ctx = @import("../exec/builtin.zig").Ctx;
 const shellmod = @import("../shell/shell.zig");
 const quote = @import("../base/quote.zig");
 const value = @import("../base/value.zig");
 
-const Ctx = builtins.Ctx;
 const Shell = shellmod.Shell;
 const Options = shellmod.Options;
 

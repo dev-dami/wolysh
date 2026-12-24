@@ -4,10 +4,9 @@
 //! rest live in `Shell.dir_stack`, most recent first.
 
 const std = @import("std");
-const builtins = @import("builtins.zig");
+const Ctx = @import("../exec/builtin.zig").Ctx;
 const fs = @import("../base/fs.zig");
 
-const Ctx = builtins.Ctx;
 const Allocator = std.mem.Allocator;
 
 /// A `+N` / `-N` operand: N counts from the left (0 is the current

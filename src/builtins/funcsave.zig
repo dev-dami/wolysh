@@ -4,13 +4,11 @@
 
 const std = @import("std");
 const linux = @import("../base/os.zig").linux;
-const builtins = @import("builtins.zig");
+const Ctx = @import("../exec/builtin.zig").Ctx;
 const options = @import("options.zig");
 const autoload = @import("../shell/autoload.zig");
 const fs = @import("../base/fs.zig");
 const atomic_file = @import("../base/atomic_file.zig");
-
-const Ctx = builtins.Ctx;
 
 const usage = "wsh: funcsave: usage: funcsave [-d DIR] NAME [NAME ...]\n";
 

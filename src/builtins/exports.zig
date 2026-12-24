@@ -2,14 +2,13 @@
 
 const std = @import("std");
 const validName = @import("../base/names.zig").validName;
-const builtins = @import("builtins.zig");
+const Ctx = @import("../exec/builtin.zig").Ctx;
 const options = @import("options.zig");
 const printf = @import("printf.zig");
 const arrays = @import("../shell/arrays.zig");
 const special_vars = @import("../shell/special_vars.zig");
 const value = @import("../base/value.zig");
 
-const Ctx = builtins.Ctx;
 const Allocator = std.mem.Allocator;
 
 fn lessThan(_: void, a: []const u8, b: []const u8) bool {

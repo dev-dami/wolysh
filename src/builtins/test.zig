@@ -5,11 +5,10 @@
 const std = @import("std");
 const set_options = @import("../shell/set_options.zig");
 const linux = @import("../base/os.zig").linux;
-const builtins = @import("builtins.zig");
+const Ctx = @import("../exec/builtin.zig").Ctx;
 const shellmod = @import("../shell/shell.zig");
 const sys = @import("../base/sys.zig");
 
-const Ctx = builtins.Ctx;
 const Shell = shellmod.Shell;
 
 pub const IntegerError = error{IntegerExpected};

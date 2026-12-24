@@ -2,10 +2,9 @@
 
 const std = @import("std");
 const validName = @import("../base/names.zig").validName;
-const builtins = @import("builtins.zig");
+const Ctx = @import("../exec/builtin.zig").Ctx;
 const shellmod = @import("../shell/shell.zig");
 
-const Ctx = builtins.Ctx;
 const Shell = shellmod.Shell;
 
 /// Position inside a bundle such as `-abc` between calls. bash keeps the same

@@ -2,7 +2,7 @@
 
 const std = @import("std");
 const linux = @import("../base/os.zig").linux;
-const builtins = @import("builtins.zig");
+const builtins = @import("../exec/builtin.zig");
 const shellmod = @import("../shell/shell.zig");
 const sys = @import("../base/sys.zig");
 const set_builtin = @import("set.zig");

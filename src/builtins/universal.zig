@@ -4,13 +4,12 @@
 
 const std = @import("std");
 const validName = @import("../base/names.zig").validName;
-const builtins = @import("builtins.zig");
+const Ctx = @import("../exec/builtin.zig").Ctx;
 const options = @import("options.zig");
 const workspace = @import("../context/workspace.zig");
 const store = @import("../shell/universal.zig");
 const fs = @import("../base/fs.zig");
 
-const Ctx = builtins.Ctx;
 const Allocator = std.mem.Allocator;
 
 const universal_usage = "wsh: universal: usage: universal [-x] NAME=VALUE | universal [-x] NAME VALUE | universal -e NAME... | universal\n";

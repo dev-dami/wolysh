@@ -5,10 +5,8 @@
 //! prints what a specification generates for a word.
 
 const std = @import("std");
-const builtins = @import("builtins.zig");
+const Ctx = @import("../exec/builtin.zig").Ctx;
 const completion = @import("../interactive/complete.zig");
-
-const Ctx = builtins.Ctx;
 
 pub const Actions = struct {
     alias: bool = false,
@@ -491,6 +489,7 @@ fn writeQuoted(w: *std.Io.Writer, text: []const u8) !void {
 // --- tests --------------------------------------------------------------------------
 
 const testing = std.testing;
+const testShell = @import("../testing.zig").shell;
 const linux = @import("../base/os.zig").linux;
 const sys = @import("../base/sys.zig");
 const Shell = @import("../shell/shell.zig").Shell;
@@ -526,7 +525,7 @@ fn freeCaptured(captured: Captured) void {
 }
 
 test "complete stores, prints and removes specifications" {
-    var sh = try Shell.initBare(testing.allocator);
+    var sh = try testShell();
     defer sh.deinit();
     defer reset();
 
@@ -560,7 +559,7 @@ test "complete stores, prints and removes specifications" {
 }
 
 test "complete rejects what it does not support" {
-    var sh = try Shell.initBare(testing.allocator);
+    var sh = try testShell();
     defer sh.deinit();
     defer reset();
 
@@ -581,7 +580,7 @@ test "complete rejects what it does not support" {
 }
 
 test "compgen generates words and actions" {
-    var sh = try Shell.initBare(testing.allocator);
+    var sh = try testShell();
     defer sh.deinit();
 
     var r = try capture(&sh, runCompgen, &.{ "compgen", "-W", "alpha beta alps", "al" });
