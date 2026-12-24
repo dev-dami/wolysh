@@ -1,10 +1,10 @@
 //! Offers the options of a command, less those already typed.
 
 const std = @import("std");
-const match_mod = @import("match.zig");
-const candidates_mod = @import("candidates.zig");
-const line_mod = @import("line.zig");
-const helptext = @import("helptext.zig");
+const match_mod = @import("../../context/completion/match.zig");
+const candidates_mod = @import("../../context/completion/candidates.zig");
+const line_mod = @import("../../context/completion/line.zig");
+const helptext = @import("../../context/completion/helptext.zig");
 
 const Allocator = std.mem.Allocator;
 const testing = std.testing;

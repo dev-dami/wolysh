@@ -4,8 +4,8 @@ const std = @import("std");
 const os = @import("../../base/os.zig");
 const fs = @import("../../base/fs.zig");
 const proc = @import("../../base/proc.zig");
-const match_mod = @import("match.zig");
-const candidates_mod = @import("candidates.zig");
+const match_mod = @import("../../context/completion/match.zig");
+const candidates_mod = @import("../../context/completion/candidates.zig");
 
 const linux = os.linux;
 const Allocator = std.mem.Allocator;

@@ -3,7 +3,7 @@
 const std = @import("std");
 const shellmod = @import("../../shell/shell.zig");
 const builtins = @import("../../exec/builtin.zig");
-const compspec = @import("../../builtins/complete.zig");
+const compspec = @import("spec.zig");
 const fs = @import("../../base/fs.zig");
 const sys = @import("../../base/sys.zig");
 const proc = @import("../../base/proc.zig");
@@ -11,8 +11,8 @@ const glob = @import("../../shell/glob.zig");
 const value = @import("../../base/value.zig");
 const expand = @import("../../shell/expand.zig");
 const bindings = @import("../../shell/bindings.zig");
-const set_builtin = @import("../../builtins/set.zig");
-const shopt_builtin = @import("../../builtins/shopt.zig");
+const set_options = @import("../../shell/set_options.zig");
+const shopt_names = @import("../../shell/shopt_names.zig");
 const match_mod = @import("match.zig");
 const candidates_mod = @import("candidates.zig");
 const line_mod = @import("line.zig");
@@ -97,14 +97,10 @@ pub fn programmable(sh: *Shell, arena: Allocator, line: []const u8, cursor: usiz
     return !opts.nosort;
 }
 
-pub fn generateWord(sh: *Shell, arena: Allocator, spec: Spec, word: []const u8, out: *std.ArrayList([]const u8)) anyerror!void {
-    return generate(sh, arena, spec, .{ .word = word }, out);
-}
-
 /// The candidates a specification produces for `request.word`, in bash's
 /// order: actions, `-G`, `-W`, `-F`, `-C`, then the `-X` filter and the
 /// `-P`/`-S` affixes. Shared by Tab and `compgen`.
-fn generate(sh: *Shell, arena: Allocator, spec: Spec, request: Request, out: *std.ArrayList([]const u8)) !void {
+pub fn generate(sh: *Shell, arena: Allocator, spec: Spec, request: Request, out: *std.ArrayList([]const u8)) !void {
     const word = request.word;
     const actions = spec.actions;
     var generated: std.ArrayList([]const u8) = .empty;
@@ -180,13 +176,13 @@ fn generate(sh: *Shell, arena: Allocator, spec: Spec, request: Request, out: *st
     if (actions.service) try serviceNames(arena, word, &generated);
     if (actions.setopt) {
         var index: usize = 0;
-        while (index < set_builtin.option_count) : (index += 1) {
-            const name = set_builtin.optionName(index);
+        while (index < set_options.options.len) : (index += 1) {
+            const name = set_options.options[index].name;
             if (std.mem.startsWith(u8, name, word)) try generated.append(arena, name);
         }
     }
     if (actions.shopt) {
-        for (shopt_builtin.names) |name| if (std.mem.startsWith(u8, name, word)) try generated.append(arena, name);
+        for (shopt_names.names) |name| if (std.mem.startsWith(u8, name, word)) try generated.append(arena, name);
     }
 
     if (spec.glob) |pattern| {

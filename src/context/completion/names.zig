@@ -6,9 +6,9 @@ const shellmod = @import("../../shell/shell.zig");
 const builtins = @import("../../exec/builtin.zig");
 const fs = @import("../../base/fs.zig");
 const autoload = @import("../../shell/autoload.zig");
-const type_builtin = @import("../../builtins/describe.zig");
+const reserved = @import("../../lang/keywords.zig");
 const node = @import("../../exec/node.zig");
-const workspace = @import("../../context/workspace.zig");
+const workspace = @import("../workspace.zig");
 const match_mod = @import("match.zig");
 const candidates_mod = @import("candidates.zig");
 const line_mod = @import("line.zig");
@@ -84,7 +84,7 @@ pub fn commandNames(sh: *Shell, arena: Allocator, prefix: []const u8, out: *std.
 
     // Reserved words complete too, as `compgen -c` does in Bash; the
     // punctuation ones (`[[`, `{`, `!`) are left out.
-    for (type_builtin.keywords) |word| {
+    for (reserved.keywords) |word| {
         if (!std.ascii.isAlphabetic(word[0])) continue;
         if (!wordMatches(word, prefix) or seen.contains(word)) continue;
         try seen.put(word, {});

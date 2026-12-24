@@ -6,184 +6,31 @@
 
 const std = @import("std");
 const Ctx = @import("../exec/builtin.zig").Ctx;
+const completion = @import("../context/completion/generate.zig");
+const testShell = @import("../testing.zig").shell;
+const linux = @import("../base/os.zig").linux;
+const sys = @import("../base/sys.zig");
+const Shell = @import("../shell/shell.zig").Shell;
+const compspec = @import("../context/completion/spec.zig");
 
-/// Appends the candidates a specification produces for a word. Completion is a
-/// layer up, so `main` installs this.
-pub var generate: ?*const fn (*Shell, std.mem.Allocator, Spec, []const u8, *std.ArrayList([]const u8)) anyerror!void = null;
+const testing = std.testing;
 
-pub const Actions = struct {
-    alias: bool = false,
-    arrayvar: bool = false,
-    binding: bool = false,
-    disabled: bool = false,
-    enabled: bool = false,
-    helptopic: bool = false,
-    service: bool = false,
-    setopt: bool = false,
-    shopt: bool = false,
-    builtin: bool = false,
-    command: bool = false,
-    directory: bool = false,
-    @"export": bool = false,
-    file: bool = false,
-    function: bool = false,
-    group: bool = false,
-    hostname: bool = false,
-    job: bool = false,
-    keyword: bool = false,
-    running: bool = false,
-    signal: bool = false,
-    stopped: bool = false,
-    user: bool = false,
-    variable: bool = false,
-};
+const action_letters = compspec.action_letters;
+const long_actions = compspec.long_actions;
+const option_names = compspec.option_names;
+const setAction = compspec.setAction;
+const hasAction = compspec.hasAction;
+const setOption = compspec.setOption;
+const clearOption = compspec.clearOption;
+const hasOption = compspec.hasOption;
+const define = compspec.define;
+const remove = compspec.remove;
 
-pub const Options = struct {
-    bashdefault: bool = false,
-    default: bool = false,
-    dirnames: bool = false,
-    filenames: bool = false,
-    noquote: bool = false,
-    nosort: bool = false,
-    nospace: bool = false,
-    plusdirs: bool = false,
-};
-
-pub const Spec = struct {
-    actions: Actions = .{},
-    options: Options = .{},
-    glob: ?[]const u8 = null,
-    words: ?[]const u8 = null,
-    prefix: ?[]const u8 = null,
-    suffix: ?[]const u8 = null,
-    filter: ?[]const u8 = null,
-    command: ?[]const u8 = null,
-    function: ?[]const u8 = null,
-};
-
-/// Action letters in the order `complete -p` prints them.
-const action_letters = [_]struct { u8, []const u8 }{
-    .{ 'a', "alias" },   .{ 'b', "builtin" }, .{ 'c', "command" }, .{ 'd', "directory" },
-    .{ 'e', "export" },  .{ 'f', "file" },    .{ 'g', "group" },   .{ 'j', "job" },
-    .{ 'k', "keyword" }, .{ 's', "service" }, .{ 'u', "user" },    .{ 'v', "variable" },
-};
-
-/// Actions that only have a long `-A` name.
-const long_actions = [_][]const u8{ "arrayvar", "binding", "disabled", "enabled", "function", "helptopic", "hostname", "running", "setopt", "shopt", "signal", "stopped" };
-
-const option_names = [_][]const u8{ "bashdefault", "default", "dirnames", "filenames", "noquote", "nosort", "nospace", "plusdirs" };
-
-fn setAction(actions: *Actions, name: []const u8) bool {
-    inline for (std.meta.fields(Actions)) |field| {
-        if (std.mem.eql(u8, field.name, name)) {
-            @field(actions, field.name) = true;
-            return true;
-        }
-    }
-    return false;
-}
-
-fn hasAction(actions: Actions, name: []const u8) bool {
-    inline for (std.meta.fields(Actions)) |field| {
-        if (std.mem.eql(u8, field.name, name)) return @field(actions, field.name);
-    }
-    return false;
-}
-
-fn setOption(options: *Options, name: []const u8) bool {
-    inline for (std.meta.fields(Options)) |field| {
-        if (std.mem.eql(u8, field.name, name)) {
-            @field(options, field.name) = true;
-            return true;
-        }
-    }
-    return false;
-}
-
-fn clearOption(options: *Options, name: []const u8) bool {
-    inline for (std.meta.fields(Options)) |field| {
-        if (std.mem.eql(u8, field.name, name)) {
-            @field(options, field.name) = false;
-            return true;
-        }
-    }
-    return false;
-}
-
-/// The options of the specification being completed with, while a completion
-/// function runs; `compopt` without a command name edits them.
-pub var active_options: ?*Options = null;
-
-fn hasOption(options: Options, name: []const u8) bool {
-    inline for (std.meta.fields(Options)) |field| {
-        if (std.mem.eql(u8, field.name, name)) return @field(options, field.name);
-    }
-    return false;
-}
-
-// --- registry -------------------------------------------------------------------
-
-/// Specifications by command name, in definition order. Process-wide, like
-/// the shell's other interactive state; strings are owned by `gpa`.
-var registry: std.StringArrayHashMapUnmanaged(Spec) = .empty;
-var registry_gpa: ?std.mem.Allocator = null;
-
-pub fn lookup(name: []const u8) ?Spec {
-    return registry.get(name);
-}
-
-fn ownSpec(gpa: std.mem.Allocator, spec: Spec) !Spec {
-    var owned = spec;
-    inline for (.{ "glob", "words", "prefix", "suffix", "filter", "command", "function" }) |name| {
-        if (@field(spec, name)) |text| @field(owned, name) = try gpa.dupe(u8, text);
-    }
-    return owned;
-}
-
-fn freeSpec(gpa: std.mem.Allocator, spec: Spec) void {
-    inline for (.{ "glob", "words", "prefix", "suffix", "filter", "command", "function" }) |name| {
-        if (@field(spec, name)) |text| gpa.free(text);
-    }
-}
-
-fn define(gpa: std.mem.Allocator, name: []const u8, spec: Spec) !void {
-    if (registry_gpa == null) registry_gpa = gpa;
-    const owner = registry_gpa.?;
-    const owned = try ownSpec(owner, spec);
-    errdefer freeSpec(owner, owned);
-    const gop = try registry.getOrPut(owner, name);
-    if (gop.found_existing) {
-        freeSpec(owner, gop.value_ptr.*);
-    } else {
-        gop.key_ptr.* = owner.dupe(u8, name) catch |err| {
-            _ = registry.orderedRemove(name);
-            return err;
-        };
-    }
-    gop.value_ptr.* = owned;
-}
-
-fn remove(name: []const u8) bool {
-    const owner = registry_gpa orelse return false;
-    const index = registry.getIndex(name) orelse return false;
-    const key = registry.keys()[index];
-    freeSpec(owner, registry.values()[index]);
-    registry.orderedRemoveAt(index);
-    owner.free(key);
-    return true;
-}
-
-/// Drops every specification.
-pub fn reset() void {
-    const owner = registry_gpa orelse return;
-    for (registry.keys(), registry.values()) |key, spec| {
-        owner.free(key);
-        freeSpec(owner, spec);
-    }
-    registry.deinit(owner);
-    registry = .empty;
-    registry_gpa = null;
-}
+pub const Actions = compspec.Actions;
+pub const Options = compspec.Options;
+pub const Spec = compspec.Spec;
+pub const lookup = compspec.lookup;
+pub const reset = compspec.reset;
 
 // --- argument parsing -------------------------------------------------------------
 
@@ -383,7 +230,7 @@ pub fn runCompopt(ctx: Ctx) u8 {
     const names: []const []const u8 = if (special != null) &special_names else ctx.argv[i..];
 
     if (names.len == 0) {
-        const active = active_options orelse {
+        const active = compspec.active_options orelse {
             ctx.err("wsh: compopt: not currently executing completion function\n");
             return 1;
         };
@@ -393,7 +240,7 @@ pub fn runCompopt(ctx: Ctx) u8 {
 
     var status: u8 = 0;
     for (names) |name| {
-        const spec = registry.getPtr(name) orelse {
+        const spec = compspec.registry.getPtr(name) orelse {
             ctx.errFmt("wsh: compopt: {s}: no completion specification\n", .{name});
             status = 1;
             continue;
@@ -417,11 +264,7 @@ pub fn runCompgen(ctx: Ctx) u8 {
     const arena = arena_state.allocator();
 
     var candidates: std.ArrayList([]const u8) = .empty;
-    const run = generate orelse {
-        ctx.err("wsh: compgen: completion is not installed\n");
-        return 1;
-    };
-    run(ctx.sh, arena, parsed.spec, word, &candidates) catch {
+    completion.generate(ctx.sh, arena, parsed.spec, .{ .word = word }, &candidates) catch {
         ctx.err("wsh: compgen: out of memory\n");
         return 1;
     };
@@ -435,7 +278,7 @@ pub fn runCompgen(ctx: Ctx) u8 {
 
 fn printSpecs(ctx: Ctx, names: []const []const u8) u8 {
     if (names.len == 0) {
-        for (registry.keys(), registry.values()) |name, spec| printSpec(ctx, name, spec);
+        for (compspec.registry.keys(), compspec.registry.values()) |name, spec| printSpec(ctx, name, spec);
         return 0;
     }
     var status: u8 = 0;
@@ -492,14 +335,6 @@ fn writeQuoted(w: *std.Io.Writer, text: []const u8) !void {
     }
     try w.writeByte('\'');
 }
-
-// --- tests --------------------------------------------------------------------------
-
-const testing = std.testing;
-const testShell = @import("../testing.zig").shell;
-const linux = @import("../base/os.zig").linux;
-const sys = @import("../base/sys.zig");
-const Shell = @import("../shell/shell.zig").Shell;
 
 const Captured = struct { status: u8, out: []u8, err: []u8 };
 
@@ -583,11 +418,10 @@ test "complete rejects what it does not support" {
         try testing.expectEqual(@as(u8, 2), r.status);
         try testing.expectEqualStrings(case.message, r.err);
     }
-    try testing.expectEqual(@as(usize, 0), registry.count());
+    try testing.expectEqual(@as(usize, 0), compspec.registry.count());
 }
 
 test "compgen generates words and actions" {
-    @import("../interactive/complete.zig").install();
     var sh = try testShell();
     defer sh.deinit();
 
@@ -632,4 +466,8 @@ test "compgen generates words and actions" {
     r = try capture(&sh, runCompgen, &.{ "compgen", "-p" });
     try testing.expectEqual(@as(u8, 2), r.status);
     freeCaptured(r);
+}
+
+test {
+    _ = @import("../context/completion/spec.zig");
 }

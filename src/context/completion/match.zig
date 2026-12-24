@@ -3,7 +3,11 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const fuzzy = @import("../../base/fuzzy.zig");
-const globhint = @import("../globhint.zig");
+
+/// Most directory entries one preview reads, and most directories it opens.
+/// The cap is on the walk, not on the matches: `*.unlikely` in a directory
+/// of a million files matches nothing and would still read them all.
+pub const max_entries = 5000;
 
 /// How the built-in sources compare a name with the typed word. `complete`
 /// widens it pass by pass when the word matches nothing.
@@ -67,7 +71,7 @@ pub var scan_exceeded = false;
 /// read in full (it is not a "directory too big"), so running out only
 /// stops the list there.
 /// A variable so a test can lower it.
-pub var path_scan_limit: usize = 4 * globhint.max_entries;
+pub var path_scan_limit: usize = 4 * max_entries;
 pub var path_left: usize = 0;
 /// Set when the `PATH` budget ran out: the list may lack later matches, so
 /// the result is partial and offers no inline extension.

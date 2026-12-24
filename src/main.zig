@@ -11,7 +11,6 @@ const builtin_table = @import("builtins/builtins.zig");
 const proc = @import("base/proc.zig");
 const prompt = @import("interactive/prompt.zig");
 const attached = @import("interactive/attached.zig");
-const completion = @import("interactive/complete.zig");
 const login = @import("exec/login.zig");
 const stdin_script = @import("exec/stdin_script.zig");
 const agent = @import("builtins/agent.zig");
@@ -42,7 +41,6 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     builtin_table.install();
     expand.render_prompt = prompt.render;
     attached.install();
-    completion.install();
     const gpa = std.heap.smp_allocator;
     proc.recordEntryDispositions();
 

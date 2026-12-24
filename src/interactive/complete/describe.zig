@@ -6,11 +6,11 @@ const shellmod = @import("../../shell/shell.zig");
 const builtins = @import("../../exec/builtin.zig");
 const fs = @import("../../base/fs.zig");
 const autoload = @import("../../shell/autoload.zig");
-const type_builtin = @import("../../builtins/describe.zig");
+const reserved = @import("../../lang/keywords.zig");
 const node = @import("../../exec/node.zig");
 const testShell = @import("../../testing.zig").shell;
-const candidates_mod = @import("candidates.zig");
-const line_mod = @import("line.zig");
+const candidates_mod = @import("../../context/completion/candidates.zig");
+const line_mod = @import("../../context/completion/line.zig");
 
 const linux = os.linux;
 const Shell = shellmod.Shell;
@@ -85,7 +85,7 @@ fn describeCommand(sh: *Shell, arena: Allocator, item: []const u8) Allocator.Err
     if (sh.getFunc(name) != null) return "function";
     if (builtins.lookup(name)) |b| return b.summary;
     if (autoload.find(sh, arena, name) != null) return "function";
-    if (type_builtin.isKeyword(name)) return "keyword";
+    if (reserved.isKeyword(name)) return "keyword";
     // Anything else came from PATH, unless it is a file here that PATH
     // does not have.
     const plain = try dequote(arena, name);

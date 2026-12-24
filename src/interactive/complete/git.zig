@@ -2,12 +2,12 @@
 
 const std = @import("std");
 const shellmod = @import("../../shell/shell.zig");
-const match_mod = @import("match.zig");
-const candidates_mod = @import("candidates.zig");
-const line_mod = @import("line.zig");
-const paths_mod = @import("paths.zig");
-const helptext = @import("helptext.zig");
-const helper = @import("helper.zig");
+const match_mod = @import("../../context/completion/match.zig");
+const candidates_mod = @import("../../context/completion/candidates.zig");
+const line_mod = @import("../../context/completion/line.zig");
+const paths_mod = @import("../../context/completion/paths.zig");
+const helptext = @import("../../context/completion/helptext.zig");
+const helper = @import("../../context/completion/helper.zig");
 const options_mod = @import("options.zig");
 
 const Shell = shellmod.Shell;

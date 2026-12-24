@@ -16,21 +16,21 @@
 const std = @import("std");
 const os = @import("../base/os.zig");
 const shellmod = @import("../shell/shell.zig");
-const compspec = @import("../builtins/complete.zig");
+const compspec = @import("../context/completion/spec.zig");
 const fs = @import("../base/fs.zig");
 const command_suggest = @import("../exec/command_suggest.zig");
 const fuzzy = @import("../base/fuzzy.zig");
 const globhint = @import("globhint.zig");
 const testShell = @import("../testing.zig").shell;
-const match_mod = @import("complete/match.zig");
-const candidates_mod = @import("complete/candidates.zig");
-const line_mod = @import("complete/line.zig");
-const paths_mod = @import("complete/paths.zig");
-const names_mod = @import("complete/names.zig");
+const match_mod = @import("../context/completion/match.zig");
+const candidates_mod = @import("../context/completion/candidates.zig");
+const line_mod = @import("../context/completion/line.zig");
+const paths_mod = @import("../context/completion/paths.zig");
+const names_mod = @import("../context/completion/names.zig");
 const describe_mod = @import("complete/describe.zig");
-const helptext = @import("complete/helptext.zig");
-const helper = @import("complete/helper.zig");
-const generate = @import("complete/generate.zig");
+const helptext = @import("../context/completion/helptext.zig");
+const helper = @import("../context/completion/helper.zig");
+const generate = @import("../context/completion/generate.zig");
 const arguments = @import("complete/arguments.zig");
 const processes = @import("complete/processes.zig");
 const tools = @import("complete/tools.zig");
@@ -54,7 +54,6 @@ const completeVariables = names_mod.completeVariables;
 const variableNames = names_mod.variableNames;
 const completeCommands = names_mod.completeCommands;
 const programmable = generate.programmable;
-const generateWord = generate.generateWord;
 const completeArgument = arguments.completeArgument;
 const ArgumentKind = arguments.ArgumentKind;
 const completeArgumentValue = arguments.completeArgumentValue;
@@ -309,11 +308,6 @@ fn dedupe(arena: Allocator, items: []const []const u8) ![]const []const u8 {
 }
 
 // --- programmable completion -------------------------------------------------------------
-
-/// Gives `compgen` the same candidates as Tab.
-pub fn install() void {
-    compspec.generate = generateWord;
-}
 
 test "completion finds files and commands" {
     var sh = try testShell();
@@ -801,16 +795,16 @@ test "an exhausted live scan budget does not limit an explicit Tab" {
 }
 
 test {
-    _ = @import("complete/match.zig");
-    _ = @import("complete/candidates.zig");
-    _ = @import("complete/line.zig");
-    _ = @import("complete/paths.zig");
-    _ = @import("complete/names.zig");
+    _ = @import("../context/completion/match.zig");
+    _ = @import("../context/completion/candidates.zig");
+    _ = @import("../context/completion/line.zig");
+    _ = @import("../context/completion/paths.zig");
+    _ = @import("../context/completion/names.zig");
     _ = @import("complete/describe.zig");
-    _ = @import("complete/helptext.zig");
-    _ = @import("complete/helper.zig");
+    _ = @import("../context/completion/helptext.zig");
+    _ = @import("../context/completion/helper.zig");
     _ = @import("complete/options.zig");
-    _ = @import("complete/generate.zig");
+    _ = @import("../context/completion/generate.zig");
     _ = @import("complete/arguments.zig");
     _ = @import("complete/git.zig");
     _ = @import("complete/processes.zig");
