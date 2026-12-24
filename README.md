@@ -32,9 +32,23 @@
 
 ## Install
 
-macOS 13 or later (Apple silicon or Intel), or Linux x86_64. One binary, no
-dependencies. Paste this in a terminal (from fish, start `bash` first). It finds
-the newest release and the build for your machine, and checks the download:
+macOS 13 or later (Apple silicon or Intel), or Linux x86_64:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/dev-dami/wolysh/master/install.sh | sh
+```
+
+[The script](install.sh) checks the download and puts one binary in
+`~/.local/bin`. It changes nothing else.
+
+With `~/.local/bin` on your `PATH`, start it with `wsh` and get new releases with
+`wsh update`.
+
+<details>
+<summary>Install by hand</summary>
+
+Paste this in Bash or zsh. On a Mac, don't use a browser instead: the builds are
+not notarised by Apple, and macOS refuses to open one a browser downloaded.
 
 ```sh
 v=$(curl -fsSLo /dev/null -w '%{url_effective}' https://github.com/dev-dami/wolysh/releases/latest)
@@ -49,11 +63,7 @@ curl -fL -O "$u/$f.tar.gz" -O "$u/$f.tar.gz.sha256" &&
   ~/.local/bin/wsh
 ```
 
-With `~/.local/bin` on your `PATH`, start it with `wsh` and get new releases with
-`wsh update`.
-
-On a Mac, use the terminal rather than a browser: the builds are not notarised by
-Apple, and macOS refuses to open one a browser downloaded.
+</details>
 
 <details>
 <summary>Build from source</summary>
@@ -127,7 +137,7 @@ It only prints the hint. It never runs it.
 <kbd>Alt</kbd>+<kbd>R</kbd> brings back the line you just cancelled.
 <kbd>Ctrl</kbd>+<kbd>R</kbd> finds one from your history, ready to edit.
 
-![A cancelled git commit line returns with Alt+R; then Ctrl+R finds docker compose up -d web from "comp", and web is changed to db](assets/gifs/rescue.gif)
+![A cancelled git commit line returns with Alt+R and runs; then Ctrl+R finds git log --oneline --graph from "gra", and it shows the new commit](assets/gifs/rescue.gif)
 
 ## Short to type, clear to read
 
@@ -187,16 +197,17 @@ Same script, both shells, same bytes. [What still differs](docs/language.md#know
 | <kbd>Alt</kbd>+<kbd>Enter</kbd> | add a line without running it |
 | <kbd>Ctrl</kbd>+<kbd>_</kbd> | undo |
 
-[All of them](docs/language.md#interactive-shell), and vi mode if you prefer it.
+[All of them](docs/language.md#keys), and vi mode with `set -o vi`.
 
 ## What's next
 
 | Release | What it brings |
 | --- | --- |
-| **0.10** | Inline hints from your project for `zig`, `cargo` and `git`. The source is already reorganised for it |
+| **0.10** | Grey text for build steps, `cargo` commands and git branches you have never typed. Today only <kbd>Tab</kbd> offers them |
 | **0.11** | Suggestions that say why, history you can search by folder, status or date, and a free port when yours is taken |
 | **0.12** | One list for all background work, with restarts, readiness checks and events |
 | **0.13** | Limits on what a command may do, and one versioned result format for agents |
+| **1.0** | Formats and extension points that stay stable |
 
 These are plans and may change. [What wolysh does today](docs/architecture/capabilities.md)
 lists what works and what's missing, and [the plan](docs/architecture/refactor-plan.md#releases)
@@ -211,9 +222,9 @@ may only use its own layer or a lower one. A test enforces that.
 | --- | --- |
 | [`app`](src/app) | settings and updates |
 | [`interactive`](src/interactive) | line editor, menus, prompt, hints |
-| [`builtins`](src/builtins) | `cd`, `parallel`, `out` and the rest |
+| [`builtins`](src/builtins) | `cd`, `printf`, `out` and the rest |
 | [`context`](src/context), [`runtime`](src/runtime) | your project; background runs and sessions |
-| [`exec`](src/exec) | pipelines, redirections, functions |
+| [`exec`](src/exec) | pipelines, redirections, functions, `parallel` |
 | [`shell`](src/shell) | variables, expansion, history |
 | [`lang`](src/lang), [`query`](src/query) | lexer and parser; the engine behind `out` |
 | [`base`](src/base) | system calls, files, processes |

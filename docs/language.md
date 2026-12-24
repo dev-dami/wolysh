@@ -226,6 +226,10 @@ existing paths, underline by default). A value is a space-separated list of
 `let color_command = "bold #5fd7ff"`. An unset or invalid value keeps the
 built-in colour.
 
+### Keys
+
+`set -o vi` in your config switches to vi keys, and `set -o emacs` back to these.
+
 | Key | Action |
 | --- | --- |
 | Up / Down | Move up or down a screen row, keeping the column; browse history from the first or last row |
