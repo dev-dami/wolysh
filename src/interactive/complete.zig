@@ -569,9 +569,9 @@ test "abbreviated directories expand, as in zsh" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    const res = try complete(&sh, arena, "cat s/inter/edi", 15);
+    const res = try complete(&sh, arena, "cat s/inter/hig", 15);
     try testing.expectEqual(@as(usize, 1), res.items.len);
-    try testing.expectEqualStrings("src/interactive/editor.zig ", res.items[0]);
+    try testing.expectEqualStrings("src/interactive/highlight.zig ", res.items[0]);
     const dirs = try complete(&sh, arena, "cd s/bui", 8);
     try testing.expectEqual(@as(usize, 1), dirs.items.len);
     try testing.expectEqualStrings("src/builtins/", dirs.items[0]);

@@ -57,7 +57,6 @@ OVERSIZED = {
     "builtins/builtins": 1150,
     "builtins/printf": 1000,
     "builtins/read": 750,
-    "interactive/editor": 2800,
 }
 
 
