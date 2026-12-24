@@ -125,16 +125,24 @@ OVERSIZED = {
 }
 
 
+# Strings come first, so that a `//` inside one is not taken for a comment.
+STRING_OR_COMMENT = re.compile(r"""\\\\[^\n]*|"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|(//[^\n]*)""")
+# A `test` block, on one line or up to the brace that closes it.
+TEST = re.compile(r'(?ms)^( *)test\b *(?:"(?:\\.|[^"\\\n])*"|\w+)? *\{(?:[^\n]*\} *\n| *\n.*?^\1\}\n)')
+
+
+def without_comments(text):
+    return STRING_OR_COMMENT.sub(lambda match: "" if match[1] else match[0], text)
+
+
 def without_tests(text):
-    return re.sub(r"(?ms)^test\b[^\n]*\{\n.*?^\}\n", "", text)
+    return TEST.sub("", text)
 
 
 def imports(name, text):
-    """The files that `text`, the file `name`, imports outside its tests and comments."""
-    code = re.sub(r"(?m)^\s*//.*$", "", without_tests(text))
-    folder = os.path.dirname(name)
-    found = re.findall(r'@import\("([^"]+)\.zig"\)', code)
-    return {os.path.normpath(os.path.join(folder, path)) for path in found}
+    """The files that `text`, code from the file `name`, imports."""
+    found = re.findall(r'@import\("([^"]+)\.zig"\)', text)
+    return {os.path.normpath(os.path.join(os.path.dirname(name), path)) for path in found}
 
 
 def folder_of(name):
@@ -150,6 +158,7 @@ def allowed(importer, imported):
 
 
 def sources():
+    """Every file but the list of tests, without its comments."""
     found = {}
     for folder, _, files in os.walk(SRC):
         for file in files:
@@ -157,8 +166,27 @@ def sources():
             name, extension = os.path.splitext(os.path.relpath(path, SRC))
             if extension == ".zig" and name != "tests":
                 with open(path, encoding="utf-8") as source:
-                    found[name] = source.read()
+                    found[name] = without_comments(source.read())
     return found
+
+
+class ReadingTests(unittest.TestCase):
+    """The parts that read Zig, on code this repository may not contain today."""
+
+    def test_comments_go_and_strings_stay(self):
+        code = 'a("https://x"); // b\n\\\\ c // d\nconst e = \'"\'; // "f"\n'
+        self.assertEqual(without_comments(code), 'a("https://x"); \n\\\\ c // d\nconst e = \'"\'; \n')
+
+    def test_every_form_of_test_block_goes(self):
+        for block in (
+            'test "a" {\n    b();\n}\n',
+            'test "a" { // why\n    b();\n}\n',
+            "test { b(); }\n",
+            "test a {\n    b();\n}\n",
+            '    test "a" {\n        if (b) {\n        }\n    }\n',
+        ):
+            code = "const c = 1;\n" + block + "const testing = 2;\n"
+            self.assertEqual(without_tests(without_comments(code)), "const c = 1;\nconst testing = 2;\n")
 
 
 class LayoutTests(unittest.TestCase):
@@ -178,7 +206,7 @@ class LayoutTests(unittest.TestCase):
         wrong = {
             (name, imported)
             for name, text in self.sources.items()
-            for imported in imports(name, text)
+            for imported in imports(name, without_tests(text))
             if imported in self.sources and not allowed(folder_of(name), folder_of(imported))
         }
         known = {pair for pairs in WRONG_WAY.values() for pair in pairs}
@@ -194,6 +222,12 @@ class LayoutTests(unittest.TestCase):
             if size > OVERSIZED.get(name, MAX_LINES)
         ]
         self.assertEqual(grown, [], "split the file, or put the new code in one of its own")
+        loose = [
+            f"{name}: {-(-sizes[name] // 50) * 50}"
+            for name, limit in sorted(OVERSIZED.items())
+            if limit >= sizes.get(name, limit) + 50
+        ]
+        self.assertEqual(loose, [], "these shrank; lower them in OVERSIZED")
         small = sorted(name for name in OVERSIZED if sizes.get(name, 0) <= MAX_LINES)
         self.assertEqual(small, [], f"now within {MAX_LINES} lines; remove these from OVERSIZED")
 
@@ -202,19 +236,17 @@ class LayoutTests(unittest.TestCase):
         says nothing when it skips them. So src/tests.zig, or a test in a file it
         lists, must name every file that has tests."""
         with open(os.path.join(SRC, "tests.zig"), encoding="utf-8") as source:
-            waiting = [("tests", source.read())]
+            waiting = [("tests", without_comments(source.read()))]
         seen = set()
         while waiting:
             name, text = waiting.pop()
-            for block in re.findall(r"(?ms)^test\b[^\n]*\{\n.*?^\}\n", text):
-                for path in re.findall(r'_ = @import\("([^"]+)\.zig"\)', block):
-                    imported = os.path.normpath(os.path.join(os.path.dirname(name), path))
-                    if imported in self.sources and imported not in seen:
+            for block in TEST.finditer(text):
+                listed = "".join(re.findall(r"_ = @import\([^)]*\);", block[0]))
+                for imported in imports(name, listed) - seen:
+                    if imported in self.sources:
                         seen.add(imported)
                         waiting.append((imported, self.sources[imported]))
-        skipped = sorted(
-            name for name, text in self.sources.items() if re.search(r"(?m)^test\b", text) and name not in seen
-        )
+        skipped = sorted(name for name, text in self.sources.items() if TEST.search(text) and name not in seen)
         self.assertEqual(skipped, [], "import these in src/tests.zig, or their tests can be skipped")
 
 
