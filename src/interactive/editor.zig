@@ -66,6 +66,8 @@ pub const Editor = struct {
     view_top: usize = 0,
     /// Scratch buffers reused between frames.
     body: std.Io.Writer.Allocating,
+    /// What one redraw sends to the terminal, written in one call.
+    out: std.Io.Writer.Allocating,
     frame: std.Io.Writer.Allocating,
     visible_scratch: std.ArrayList(u8) = .empty,
     command_frame_active: bool = false,
@@ -194,6 +196,7 @@ pub const Editor = struct {
             .in_fd = in_fd,
             .out_fd = out_fd,
             .body = .init(sh.gpa),
+            .out = .init(sh.gpa),
             .frame = .init(sh.gpa),
         };
     }
@@ -203,6 +206,7 @@ pub const Editor = struct {
         self.buf.deinit(gpa);
         self.stashed.deinit(gpa);
         self.body.deinit();
+        self.out.deinit();
         self.frame.deinit();
         self.visible_scratch.deinit(gpa);
         self.prev_frame.deinit(gpa);
