@@ -428,13 +428,15 @@ fn executeExpressionCall(sh: *Shell, arena: std.mem.Allocator, callee: []const u
     sh.condition_depth += 1;
     defer sh.condition_depth -= 1;
 
-    command.autoloadFunction(sh, callee, runSource);
+    var target = command.resolve(sh, callee);
+    if (target == null) if (command.autoloadPath(sh, callee)) |path| {
+        command.autoloadFunction(sh, callee, path, runSource);
+        target = command.resolve(sh, callee);
+    };
     // A file that ran `exit N` ends the shell with N; nothing else runs, as
     // in a pipeline stage.
     if (sh.should_exit) return error.ExecutionFailed;
-    if (command.isInternal(sh, callee)) {
-        return Value{ .boolean = command.dispatch(sh, argv, commandRuntime()) == 0 };
-    }
+    if (target) |found| return Value{ .boolean = command.runTarget(sh, found, argv, commandRuntime()) == 0 };
 
     if (try proc.resolve(arena, callee, sh.pathEnv()) != null) {
         const stage = try pipeline.launchStage(sh, arena, argv, &.{});

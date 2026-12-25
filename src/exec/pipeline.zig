@@ -46,9 +46,6 @@ const ChildPayload = struct {
     argv: []const []const u8,
     command_runtime: command.Runtime,
     scope: assign.State,
-    /// The name may be an autoloadable function: source its file here, in the
-    /// stage's own process, and fall through to `PATH` when it defines nothing.
-    autoload: bool = false,
     /// See `Shell.stdin_redirected`.
     stdin_redirected: bool,
 };
@@ -73,19 +70,21 @@ fn childExecute(ctx_ptr: *anyopaque) noreturn {
     sh.should_exit = false;
     strict.enterSubshell(sh);
     payload.scope.apply() catch linux.exit(1);
-    if (payload.autoload) {
-        command.autoloadFunction(sh, payload.argv[0], payload.command_runtime.run_source);
+    const name = payload.argv[0];
+    const target = command.resolve(sh, name) orelse found: {
+        // An autoloadable function's file is sourced here, in the stage's own
+        // process, and the name falls through to `PATH` when it defines nothing.
+        if (command.autoloadPath(sh, name)) |path| command.autoloadFunction(sh, name, path, payload.command_runtime.run_source);
         // A file that ran `exit N` ends the stage with N; nothing else runs.
         if (sh.should_exit) strict.exitChild(sh, sh.exit_code);
-        if (!command.isInternal(sh, payload.argv[0])) {
-            const arena = sh.scratch();
-            const stage = launchStage(sh, arena, payload.argv, &.{}) catch linux.exit(126);
+        break :found command.resolve(sh, name) orelse {
+            const stage = launchStage(sh, sh.scratch(), payload.argv, &.{}) catch linux.exit(126);
             if (stage.child_fn) |f| f(stage.child_ctx.?);
             if (stage.exec) |e| proc.execReplace(e);
             linux.exit(127);
-        }
-    }
-    strict.exitChild(sh, command.dispatch(sh, payload.argv, payload.command_runtime));
+        };
+    };
+    strict.exitChild(sh, command.runTarget(sh, target, payload.argv, payload.command_runtime));
 }
 
 pub fn runChain(sh: *Shell, chain: ast.Pipeline, runtime: Runtime) u8 {
@@ -362,10 +361,9 @@ pub fn makeStage(
 ) Error!proc.Stage {
     // A pipeline stage runs in a forked child, so an autoloaded file is
     // sourced there and never changes the parent shell while it is built.
-    const autoloadable = command.isAutoloadable(sh, argv[0]);
-    if (autoloadable or command.isInternal(sh, argv[0])) {
+    if (command.resolve(sh, argv[0]) != null or command.autoloadPath(sh, argv[0]) != null) {
         const payload = try arena.create(ChildPayload);
-        payload.* = .{ .sh = sh, .argv = argv, .command_runtime = runtime.command, .scope = scope, .autoload = autoloadable, .stdin_redirected = sh.stdin_redirected };
+        payload.* = .{ .sh = sh, .argv = argv, .command_runtime = runtime.command, .scope = scope, .stdin_redirected = sh.stdin_redirected };
         return .{
             .child_fn = childExecute,
             .child_ctx = payload,
@@ -503,9 +501,10 @@ fn runSingle(
     const call_argv = argv.toOwnedSlice(arena) catch return 1;
     const name = call_argv[0];
     strict.traceCommand(sh, call_argv);
+    var target = command.resolve(sh, name);
     // `name &` runs in a forked child, which sources the file itself (see
     // makeStage), so the file cannot change this shell.
-    if (!background and command.isAutoloadable(sh, name)) {
+    if (!background and target == null) if (command.autoloadPath(sh, name)) |path| {
         // Inside the command's own redirections, so `f >out` sends what the
         // file prints while loading to `out`, as it would the body's output.
         // The scope is left again before the command itself runs below.
@@ -514,15 +513,16 @@ fn runSingle(
         sh.default_in = prepared.fds.in;
         sh.default_out = prepared.fds.out;
         sh.default_err = prepared.fds.err;
-        command.autoloadFunction(sh, name, runtime.command.run_source);
+        command.autoloadFunction(sh, name, path, runtime.command.run_source);
         sh.default_in = saved.in;
         sh.default_out = saved.out;
         sh.default_err = saved.err;
         high.restore();
         if (sh.should_exit) return sh.exit_code;
-    }
+        target = command.resolve(sh, name);
+    };
 
-    if (sh.interactive and std.mem.eql(u8, name, "cat") and !command.isInternal(sh, name) and
+    if (sh.interactive and std.mem.eql(u8, name, "cat") and target == null and
         catHasNothingToRead(call_argv[1..]) and sys.isTty(prepared.fds.in))
     {
         // A bare `cat` at the prompt would just sit waiting for typed input.
@@ -531,7 +531,7 @@ fn runSingle(
         return 1;
     }
 
-    if (command.isInternal(sh, name) and !background) {
+    if (target != null and !background) {
         const high = prepared.enter(arena) catch |err| return runtime.expression_error(sh, err);
         defer high.restore();
         const saved = redirect.Fds{ .in = sh.default_in, .out = sh.default_out, .err = sh.default_err };
@@ -543,7 +543,7 @@ fn runSingle(
             sh.default_out = saved.out;
             sh.default_err = saved.err;
         }
-        return command.dispatch(sh, call_argv, runtime.command);
+        return command.runTarget(sh, target.?, call_argv, runtime.command);
     }
 
     const stage = makeStage(sh, arena, call_argv, prepared.redirects, scope, runtime) catch |err| {
