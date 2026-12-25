@@ -725,6 +725,40 @@ test "$0 keeps naming the shell inside a function" {
     try testing.expectEqualStrings("myscript ada\nmyscript\n", out);
 }
 
+test "a function's parsed body outlives its own redefinition and is then freed" {
+    var sh = try testShell();
+    defer sh.deinit();
+    install(&sh);
+
+    const source =
+        \\f() { f() { echo second $1; }; echo first $1; }
+        \\f a
+        \\f b
+        \\g() { if [ $1 -gt 0 ]; then unset -f g; echo g $1; fi; }
+        \\g 1
+        \\r() { if [ $1 -gt 0 ]; then r $(($1 - 1)); echo r $1; fi; }
+        \\r 2
+    ;
+    const out = try collectOutput(&sh, source);
+    defer testing.allocator.free(out);
+    try testing.expectEqualStrings("first a\nsecond b\ng 1\nr 1\nr 2\n", out);
+    try testing.expect(sh.funcs.get("g") == null);
+    try testing.expectEqual(1, sh.funcs.get("r").?.refs);
+    try testing.expect(sh.funcs.get("r").?.parsed != null);
+}
+
+test "a function that does not parse reports it on every call" {
+    var sh = try testShell();
+    defer sh.deinit();
+    install(&sh);
+    try sh.defineFunc("bad", "bad() { if; }");
+    const quiet = sys.openWrite("/dev/null", false) orelse return error.OpenFailed;
+    defer sys.closeFd(quiet);
+    sh.default_err = quiet;
+    for (0..2) |_| try testing.expectEqual(2, exec.callFunction(&sh, "bad", &.{}));
+    try testing.expect(sh.funcs.get("bad").?.parsed == null);
+}
+
 test "source passes positional parameters" {
     var sh = try testShell();
     defer sh.deinit();

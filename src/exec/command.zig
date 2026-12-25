@@ -20,7 +20,7 @@ pub const Error = expand_mod.Error || std.Io.Writer.Error || error{ CommandNotFo
 
 pub const Runtime = struct {
     run_source: RunSource,
-    run_function: *const fn (*Shell, []const u8, []const u8, []const []const u8) u8,
+    run_function: *const fn (*Shell, []const u8, *Shell.Function, []const []const u8) u8,
 };
 
 pub fn isInternal(sh: *Shell, name: []const u8) bool {
@@ -197,7 +197,7 @@ pub fn dispatch(sh: *Shell, argv: []const []const u8, runtime: Runtime) u8 {
     const name = argv[0];
 
     // A function shadows a builtin of the same name (`cd() { builtin cd "$@"; }`).
-    if (sh.getFunc(name)) |source| return runtime.run_function(sh, name, source, argv);
+    if (sh.funcs.get(name)) |function| return runtime.run_function(sh, name, function, argv);
 
     if (std.mem.eql(u8, name, "source") or std.mem.eql(u8, name, ".")) return builtinSource(sh, argv, runtime.run_source);
     if (std.mem.eql(u8, name, "eval")) return builtinEval(sh, argv, runtime.run_source);

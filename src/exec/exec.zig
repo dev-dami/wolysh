@@ -69,7 +69,6 @@ pub fn importFunction(sh: *Shell, name: []const u8, definition: []const u8) bool
     };
     if (!std.mem.eql(u8, decl.name, name)) return false;
     sh.defineFunc(name, decl.source) catch return false;
-    sh.setFuncLine(name, 1) catch return false;
     return true;
 }
 
@@ -255,8 +254,7 @@ fn runStmt(sh: *Shell, stmt: ast.Stmt) u8 {
                 }
                 return statementFailed(sh, 1);
             };
-            sh.setFuncLine(decl.name, decl.line) catch return 1;
-            sh.setFuncFile(decl.name, sh.source_file) catch return 1;
+            sh.setFuncOrigin(decl.name, decl.line, sh.source_file) catch return 1;
             return 0;
         },
 
@@ -470,8 +468,8 @@ fn pipelineRuntime() pipeline.Runtime {
     };
 }
 
-fn runFunction(sh: *Shell, name: []const u8, source: []const u8, argv: []const []const u8) u8 {
-    return function.run(sh, name, source, argv, .{
+fn runFunction(sh: *Shell, name: []const u8, called: *Shell.Function, argv: []const []const u8) u8 {
+    return function.run(sh, name, called, argv, .{
         .evaluate = evalExpr,
         .expression_error = exprError,
         .run_statements = runStmts,
@@ -482,7 +480,7 @@ fn runFunction(sh: *Shell, name: []const u8, source: []const u8, argv: []const [
 /// any loop the caller is in, so a stray `break` in it cannot leak out.
 /// Returns null when no such function is defined.
 pub fn callFunction(sh: *Shell, name: []const u8, args: []const []const u8) ?u8 {
-    const source = sh.getFunc(name) orelse return null;
+    const called = sh.funcs.get(name) orelse return null;
     const argv = sh.scratch().alloc([]const u8, args.len + 1) catch return 1;
     argv[0] = name;
     @memcpy(argv[1..], args);
@@ -494,7 +492,7 @@ pub fn callFunction(sh: *Shell, name: []const u8, args: []const []const u8) ?u8 
     sh.break_pending = false;
     sh.continue_pending = false;
     defer loops.loop_depth, loops.break_level, loops.continue_level, sh.break_pending, sh.continue_pending = saved;
-    return runFunction(sh, name, source, argv);
+    return runFunction(sh, name, called, argv);
 }
 
 // --- substitution -----------------------------------------------------------
