@@ -437,6 +437,49 @@ class CoreCompatTests(unittest.TestCase):
                 self.assertEqual(result.stderr.decode(), f"wsh: not a number: '{operand}'\n")
         self.assert_output("let total = 0; for n in 1 2 3 { let total = total + n }; echo $total", "6\n")
 
+    # --- command substitution without a process --------------------------------
+
+    def test_substitutions_of_printing_builtins_match_bash(self):
+        # Those that only print run in the shell itself; the rest must not.
+        setup = "v='a  b'; star='*'; n=1; set -- one 'two  three'; "
+        for command in (
+            'x=$(echo hi); echo "[$x]$?"',
+            'x=$(false); echo "$?"; x=$(false || echo "$?"); echo "$x"',
+            'x=$(true && echo a; false && echo b || printf c); echo "$x$?"',
+            'x=$(printf "a\\n\\n\\n"); echo "[$x]"',
+            'echo $(echo "$v" $v ${v}) "$(echo "$2" $2 $# "$star")"',
+            "x=$(printf '%s|%03d' \"$v\" $n); echo \"$x\"",
+            'cd /; echo "$(pwd)" $(pwd -P)',
+            'x=$(echo $star); [ "$x" != "*" ] && echo listed',
+            'x=$(printf -v n 5; echo "$n"); echo "$x $n"',
+            'x=$(echo ${new=1}); echo "$x[$new]"',
+            'x=$(n=9; echo "$n"; exit 4); echo "$x $? $n"',
+            'x=$(cd /; pwd); [ "$PWD" = / ] || echo "$x"',
+            'echo() { printf "f:%s" "$1"; }; x=$(echo hi); echo "$x"',
+            'set -u; x=$(echo "$nope" 2>/dev/null); echo "after[$x]"',
+            'set -e; x=$(false; echo on); echo "$x"',
+            'set -e; x=$(echo a; false); echo unreached',
+            'set -e; shopt -s inherit_errexit; x=$(false; echo on); echo unreached',
+            'set -E; trap "printf E" ERR; x=$(false; echo a); echo "$x"',
+            'trap "printf D" DEBUG; x=$(echo a; echo b); trap - DEBUG; echo "$x"',
+            'false | true; x=$(echo a); echo "${PIPESTATUS[@]}"',
+            'declare -A m; declare -n r="arr[n=7]"; arr=(x); x=$(echo $r); echo "$n"',
+            'RANDOM=5; a=$RANDOM; RANDOM=5; x=$(echo $RANDOM); [ $a = $RANDOM ] && echo same',
+            'x=$(printf "%d" zz 2>/dev/null); echo "$x $?"',
+            'x=$(echo "$(echo "$(echo deep)")"); echo $x',
+            'exec 1>&-; x=$(echo quiet); echo "$x" >&2',
+        ):
+            with self.subTest(command=command):
+                expected = subprocess.run(
+                    ["bash", "-c", setup + command], cwd=ROOT, capture_output=True, timeout=10
+                )
+                result = run_shell(setup + command)
+                self.assertEqual(
+                    (result.stdout, result.returncode), (expected.stdout, expected.returncode)
+                )
+                if "exec" in command:
+                    self.assertEqual(result.stderr, expected.stderr)
+
 
 class Session:
     """A pty-driven interactive shell, as in tests/pty_test.py."""

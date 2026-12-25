@@ -62,6 +62,7 @@ test {
     _ = @import("builtins/shopt.zig");
     _ = @import("exec/redirect.zig");
     _ = @import("exec/procsub.zig");
+    _ = @import("exec/pure.zig");
     _ = @import("exec/exec.zig");
     _ = @import("exec/timing.zig");
     _ = @import("lang/cmdtext.zig");
