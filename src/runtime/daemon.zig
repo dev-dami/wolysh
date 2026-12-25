@@ -154,10 +154,8 @@ pub fn main(ctx: Context) u8 {
     const pid_path = std.fmt.allocPrint(ctx.arena, "{s}/daemon.pid", .{root}) catch return 1;
     _ = atomic_file.writeAtomic(ctx.arena, pid_path, std.fmt.allocPrint(ctx.arena, "{d}\n", .{linux.getpid()}) catch return 1);
 
-    var ignore = std.mem.zeroes(linux.Sigaction);
-    ignore.handler = .{ .handler = linux.SIG.IGN };
-    _ = linux.sigaction(.PIPE, &ignore, null);
-    _ = linux.sigaction(.HUP, &ignore, null);
+    proc.setHandler(.PIPE, linux.SIG.IGN);
+    proc.setHandler(.HUP, linux.SIG.IGN);
 
     var self = Daemon{
         .gpa = gpa,

@@ -200,9 +200,7 @@ pub fn keepOnly(keep: []const i32) void {
 
 fn supervise(launch: *const Launch) noreturn {
     proc.resetSignals();
-    var ignore = std.mem.zeroes(linux.Sigaction);
-    ignore.handler = .{ .handler = linux.SIG.IGN };
-    _ = linux.sigaction(.PIPE, &ignore, null);
+    proc.setHandler(.PIPE, linux.SIG.IGN);
     state.nullStdio();
 
     const log_fd = launch.log_fd;

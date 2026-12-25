@@ -17,6 +17,7 @@ pub const signalName = signals.signalName;
 pub const interruptRaised = signals.interruptRaised;
 pub const hangupPending = signals.hangupPending;
 pub const shellSignals = signals.shellSignals;
+pub const setHandler = signals.setHandler;
 pub const resetSignals = signals.resetSignals;
 pub const ignoreTrappedChld = signals.ignoreTrappedChld;
 pub const unignoreTrappedChld = signals.unignoreTrappedChld;

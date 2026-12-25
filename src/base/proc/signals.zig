@@ -6,7 +6,23 @@ const sys = @import("../sys.zig");
 
 const linux = os.linux;
 
+/// Signals whose disposition may differ from the default, so that a child
+/// resets only those. All of them until `recordEntryDispositions` has looked.
+var nondefault: u64 = std.math.maxInt(u64);
+
+fn noteHandler(sig: linux.SIG, handler: ?linux.Sigaction.handler_fn) void {
+    // SIG_DFL is the null handler.
+    if (handler == null) nondefault &= ~signalBit(sig) else nondefault |= signalBit(sig);
+}
+
 pub fn setHandler(sig: linux.SIG, handler: ?linux.Sigaction.handler_fn) void {
+    noteHandler(sig, handler);
+    setHandlerUnrecorded(sig, handler);
+}
+
+/// For a child that borrows the shell's memory: its dispositions are its own,
+/// but the record of them is the shell's.
+pub fn setHandlerUnrecorded(sig: linux.SIG, handler: ?linux.Sigaction.handler_fn) void {
     var act = std.mem.zeroes(linux.Sigaction);
     act.handler = .{ .handler = handler };
     _ = linux.sigaction(sig, &act, null);
@@ -18,6 +34,8 @@ pub fn setHandler(sig: linux.SIG, handler: ?linux.Sigaction.handler_fn) void {
 var original_actions: [linux.NSIG]?linux.Sigaction = [_]?linux.Sigaction{null} ** linux.NSIG;
 /// Signals a `trap '' SIG` ignores. Children keep ignoring them.
 pub var trap_ignored: u64 = 0;
+/// Signals a trap handler catches.
+var trap_caught: u64 = 0;
 
 /// Signals already ignored when the shell started. Bash lists them in `trap`
 /// output (`trap -- '' SIGTSTP`), so a script sees what it inherited.
@@ -32,6 +50,7 @@ pub fn recordEntryDispositions() void {
         if (sig == @intFromEnum(linux.SIG.KILL) or sig == @intFromEnum(linux.SIG.STOP)) continue;
         var current: linux.Sigaction = undefined;
         if (linux.errno(linux.sigaction(@enumFromInt(sig), null, &current)) != .SUCCESS) continue;
+        noteHandler(@enumFromInt(sig), current.handler.handler);
         const handler = current.handler.handler orelse continue;
         if (@intFromPtr(handler) == @intFromPtr(linux.SIG.IGN.?)) entry_ignored |= @as(u64, 1) << @intCast(sig - 1);
     }
@@ -66,9 +85,12 @@ pub fn installHandler(sig: linux.SIG, handler: ?linux.Sigaction.handler_fn) void
     act.handler = .{ .handler = if (ignoring and sig == .CHLD) linux.SIG.DFL else handler };
     var old: linux.Sigaction = undefined;
     if (linux.errno(linux.sigaction(sig, &act, &old)) != .SUCCESS) return;
+    noteHandler(sig, act.handler.handler);
     const index = @intFromEnum(sig);
     if (original_actions[index] == null) original_actions[index] = old;
-    if (ignoring) trap_ignored |= signalBit(sig) else trap_ignored &= ~signalBit(sig);
+    trap_ignored &= ~signalBit(sig);
+    trap_caught &= ~signalBit(sig);
+    if (ignoring) trap_ignored |= signalBit(sig) else if (handler != null) trap_caught |= signalBit(sig);
 }
 
 /// `trap - SIG`: puts back the disposition the shell had before any trap. In
@@ -77,10 +99,12 @@ pub fn installHandler(sig: linux.SIG, handler: ?linux.Sigaction.handler_fn) void
 pub fn restoreHandler(sig: linux.SIG) void {
     if (sig == .KILL or sig == .STOP) return;
     trap_ignored &= ~signalBit(sig);
+    trap_caught &= ~signalBit(sig);
     if (interrupt_flag != null) {
         if (interactiveDisposition(sig)) |own| return setHandler(sig, own);
     }
     const original = original_actions[@intFromEnum(sig)] orelse return setHandler(sig, linux.SIG.DFL);
+    noteHandler(sig, original.handler.handler);
     _ = linux.sigaction(sig, &original, null);
 }
 
@@ -238,26 +262,46 @@ pub fn shellSignals(interrupted: *bool) void {
 /// `trap ''` ignores stay ignored, as in other shells.
 pub fn resetSignals() void {
     interrupt_flag = null;
-    for ([_]linux.SIG{ .INT, .HUP, .TERM, .QUIT, .TSTP, .TTIN, .TTOU, .PIPE, .CHLD }) |sig| {
-        if (trap_ignored & signalBit(sig) == 0) setHandler(sig, linux.SIG.DFL);
+    for (shell_signals) |sig| {
+        if (nondefault & ~trap_ignored & signalBit(sig) != 0) setHandler(sig, linux.SIG.DFL);
     }
 }
 
-pub var sent_child_signal = false;
+const shell_signals = [_]linux.SIG{ .INT, .HUP, .TERM, .QUIT, .TSTP, .TTIN, .TTOU, .PIPE, .CHLD };
+const stop_signals = [_]linux.SIG{ .TSTP, .TTIN, .TTOU };
 
-/// Signals the terminal sends the foreground group for a typed Ctrl-Z, Ctrl-C
-/// or Ctrl-Backslash. The shell hands a job the terminal (`tcsetpgrp`) as soon as the
-/// job is forked, often before the child has run, while the child still has
-/// the shell's TSTP/INT/QUIT dispositions (ignored or caught). A key typed in
-/// that window would be lost, so `launch` blocks these signals across `fork`:
-/// the child starts with them held pending and releases them only after
-/// `resetSignals`, when a pending one takes its default action. A signal
-/// blocked at generation is queued even if ignored, so none is dropped.
-pub fn jobControlSignals() linux.sigset_t {
-    var set = linux.sigemptyset();
-    for ([_]linux.SIG{ .INT, .QUIT, .TSTP }) |sig| linux.sigaddset(&set, sig);
-    return set;
+/// Stop signals that reached a child between its start and its `execve`.
+var early_stops = std.atomic.Value(u64).init(0);
+
+fn noteStop(sig: linux.SIG) callconv(.c) void {
+    _ = early_stops.fetchOr(signalBit(sig), .monotonic);
 }
+
+/// `resetSignals` for a child that shares the shell's memory until `execve`
+/// and keeps the shell suspended until then, so it may change nothing the
+/// shell reads. No trap handler may run in it either: it would record the
+/// signal as the shell's own. And it must not stop, because a suspended shell
+/// can neither see that nor continue it: a stop signal is only noted, for
+/// `resendStops`, and `execve` puts its default action back.
+pub fn resetSignalsForExec() void {
+    for (shell_signals) |sig| {
+        if (trap_ignored & signalBit(sig) != 0) continue;
+        if (std.mem.indexOfScalar(linux.SIG, &stop_signals, sig) != null) {
+            setHandlerUnrecorded(sig, noteStop);
+        } else if (nondefault & signalBit(sig) != 0) setHandlerUnrecorded(sig, linux.SIG.DFL);
+    }
+    var caught = trap_caught;
+    for (shell_signals) |sig| caught &= ~signalBit(sig);
+    while (caught != 0) : (caught &= caught - 1) setHandlerUnrecorded(@enumFromInt(@ctz(caught) + 1), linux.SIG.DFL);
+}
+
+/// Stops the started program `pid` if a stop signal came before its `execve`.
+pub fn resendStops(pid: i32) void {
+    const noted = early_stops.swap(0, .monotonic);
+    for (stop_signals) |sig| if (noted & signalBit(sig) != 0) signalProcess(pid, sig);
+}
+
+pub var sent_child_signal = false;
 
 /// `execve` of `e`, falling back to its script runner; on failure, reports
 /// why and returns the exit status.
@@ -266,7 +310,7 @@ pub fn jobControlSignals() linux.sigset_t {
 /// Call just before `execve`, never in a child that goes on running shell
 /// code, which has to wait for its own children.
 pub fn ignoreTrappedChld() void {
-    if (trap_ignored & signalBit(.CHLD) != 0) setHandler(.CHLD, linux.SIG.IGN);
+    if (trap_ignored & signalBit(.CHLD) != 0) setHandlerUnrecorded(.CHLD, linux.SIG.IGN);
 }
 
 /// Undoes `ignoreTrappedChld` after a failed `execve`, before this process
@@ -274,7 +318,7 @@ pub fn ignoreTrappedChld() void {
 /// `exec`, or the copy of wsh that runs a script without `#!`, which Bash
 /// also runs with its own SIGCHLD handling and no `trap '' CHLD`.
 pub fn unignoreTrappedChld() void {
-    if (trap_ignored & signalBit(.CHLD) != 0) setHandler(.CHLD, linux.SIG.DFL);
+    if (trap_ignored & signalBit(.CHLD) != 0) setHandlerUnrecorded(.CHLD, linux.SIG.DFL);
 }
 
 pub fn signalProcess(pid: i32, sig: linux.SIG) void {
@@ -344,4 +388,57 @@ test "signal names round-trip" {
     try std.testing.expectEqualStrings("TERM", signalName(15));
     try std.testing.expect(isUncatchable(linux.SIG.KILL));
     try std.testing.expect(!isUncatchable(linux.SIG.INT));
+}
+
+test "a stop signal that came before execve stops the program after it" {
+    const rc = linux.fork();
+    if (rc == 0) while (true) {
+        _ = linux.nanosleep(&.{ .sec = 1, .nsec = 0 }, null);
+    };
+    const pid: i32 = @intCast(rc);
+    // The kernel drops a terminal stop in an orphaned group, which a group
+    // of its own under this process is not.
+    _ = linux.setpgid(pid, pid);
+    defer {
+        signalProcess(pid, .KILL);
+        var ended: u32 = 0;
+        _ = linux.waitpid(pid, &ended, 0);
+    }
+    noteStop(.TSTP);
+    try std.testing.expect(early_stops.load(.monotonic) == signalBit(.TSTP));
+    resendStops(pid);
+    var status: u32 = 0;
+    _ = linux.waitpid(pid, &status, linux.W.UNTRACED);
+    try std.testing.expect(linux.W.IFSTOPPED(status));
+    try std.testing.expectEqual(@as(u64, 0), early_stops.load(.monotonic));
+}
+
+test "a child that borrows the shell's memory catches no trapped signal" {
+    const saved = .{ trap_caught, trap_ignored, nondefault, interrupt_flag };
+    defer {
+        trap_caught, trap_ignored, nondefault, interrupt_flag = saved;
+        setHandlerUnrecorded(.USR1, linux.SIG.DFL);
+        setHandlerUnrecorded(.USR2, linux.SIG.DFL);
+        original_actions[@intFromEnum(linux.SIG.USR1)] = null;
+        original_actions[@intFromEnum(linux.SIG.USR2)] = null;
+    }
+    installHandler(.USR1, onInterrupt);
+    installHandler(.USR2, linux.SIG.IGN);
+    const recorded = nondefault;
+    const rc = linux.fork();
+    if (rc == 0) {
+        resetSignalsForExec();
+        var usr1: linux.Sigaction = undefined;
+        var usr2: linux.Sigaction = undefined;
+        var tstp: linux.Sigaction = undefined;
+        _ = linux.sigaction(.USR1, null, &usr1);
+        _ = linux.sigaction(.USR2, null, &usr2);
+        _ = linux.sigaction(.TSTP, null, &tstp);
+        const right = usr1.handler.handler == null and usr2.handler.handler == linux.SIG.IGN and
+            tstp.handler.handler == noteStop and nondefault == recorded and trap_caught & signalBit(.USR1) != 0;
+        linux.exit(if (right) 0 else 1);
+    }
+    var status: u32 = 0;
+    _ = linux.waitpid(@intCast(rc), &status, 0);
+    try std.testing.expectEqual(@as(u32, 0), status);
 }
