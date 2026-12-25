@@ -89,11 +89,6 @@ pub const Parser = struct {
         return .{ .stmts = stmts, .tail = tail };
     }
 
-    /// Parses the statements of `src` only; used by `eval` and the REPL.
-    pub fn parseBlockSource(self: *Parser) Error!ast.Block {
-        return .{ .stmts = try self.parseAll(null) };
-    }
-
     fn parseAll(self: *Parser, tail: ?*ast.Tail) Error![]ast.Stmt {
         var stmts: std.ArrayList(ast.Stmt) = .empty;
         if (tail) |t| try self.parseTopList(&stmts, t) else try self.parseStmtList(&stmts);
@@ -295,7 +290,7 @@ pub const Parser = struct {
             commands[0] = .{ .words = &.{}, .redirects = &.{}, .compound = try self.newCompound(.{ .statement = stmt }, start) };
             return .{ .pipeline = try self.parseLinks(.{ .commands = commands, .line = stmt.fn_decl.line }) };
         }
-        return .{ .pipeline = try self.parseCommandChain() };
+        return .{ .pipeline = try self.parseChain() };
     }
 
     fn endsWithAmp(stmt: ast.Stmt) bool {
@@ -305,10 +300,6 @@ pub const Parser = struct {
         };
         if (chain.links.len != 0) return chain.links[chain.links.len - 1].pipeline.background;
         return chain.background;
-    }
-
-    fn parseCommandChain(self: *Parser) Error!ast.Pipeline {
-        return self.parseChain();
     }
 
     /// `break [n]` / `continue [n]`. The optional count must be a positive
@@ -435,13 +426,13 @@ pub const Parser = struct {
         self.advance(); // `alias`
         if (self.tok.tag != .word or !isIdentifier(self.tok.text)) {
             self.restore(saved);
-            return .{ .pipeline = try self.parseCommandChain() };
+            return .{ .pipeline = try self.parseChain() };
         }
         const name = self.tok.text;
         self.advance();
         if (!isKeyword(self.tok, "=")) {
             self.restore(saved);
-            return .{ .pipeline = try self.parseCommandChain() };
+            return .{ .pipeline = try self.parseChain() };
         }
         self.advance();
         const value = std.mem.trim(u8, self.restOfLine(), " \t\r");

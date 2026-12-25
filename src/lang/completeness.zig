@@ -45,39 +45,39 @@ const Blocks = struct {
                     return;
                 }
                 const text = tok.text;
-                if (eql(text, "if")) {
+                if (std.mem.eql(u8, text, "if")) {
                     self.push(.if_);
-                } else if (eql(text, "elif")) {
+                } else if (std.mem.eql(u8, text, "elif")) {
                     self.push(.elif);
-                } else if (eql(text, "while") or eql(text, "until") or eql(text, "for") or eql(text, "select")) {
+                } else if (std.mem.eql(u8, text, "while") or std.mem.eql(u8, text, "until") or std.mem.eql(u8, text, "for") or std.mem.eql(u8, text, "select")) {
                     self.push(.loop);
-                } else if (eql(text, "function")) {
+                } else if (std.mem.eql(u8, text, "function")) {
                     self.push(.function);
-                } else if (eql(text, "then")) {
+                } else if (std.mem.eql(u8, text, "then")) {
                     if (self.top()) |header| {
                         if (header == .if_ or header == .elif) self.header_count -= 1;
                         if (header == .if_) self.depth += 1;
                     }
-                } else if (eql(text, "do")) {
+                } else if (std.mem.eql(u8, text, "do")) {
                     if (self.top() == .loop) {
                         self.header_count -= 1;
                         self.depth += 1;
                     }
-                } else if (eql(text, "case")) {
+                } else if (std.mem.eql(u8, text, "case")) {
                     self.depth += 1;
                     self.case_depth += 1;
-                } else if (eql(text, "esac")) {
+                } else if (std.mem.eql(u8, text, "esac")) {
                     self.depth -= 1;
                     self.case_depth -= 1;
-                } else if (eql(text, "fi") or eql(text, "done")) {
+                } else if (std.mem.eql(u8, text, "fi") or std.mem.eql(u8, text, "done")) {
                     self.depth -= 1;
                 } else if (std.mem.endsWith(u8, text, "()")) {
                     self.open_definition = true;
                 }
                 // These keep the next word in command position.
-                self.command_start = eql(text, "if") or eql(text, "elif") or eql(text, "then") or
-                    eql(text, "else") or eql(text, "while") or eql(text, "until") or eql(text, "do") or
-                    eql(text, "!") or eql(text, "time");
+                self.command_start = std.mem.eql(u8, text, "if") or std.mem.eql(u8, text, "elif") or std.mem.eql(u8, text, "then") or
+                    std.mem.eql(u8, text, "else") or std.mem.eql(u8, text, "while") or std.mem.eql(u8, text, "until") or std.mem.eql(u8, text, "do") or
+                    std.mem.eql(u8, text, "!") or std.mem.eql(u8, text, "time");
             },
             .lbrace => {
                 // A `{` after a word opens a native body.
@@ -98,10 +98,6 @@ const Blocks = struct {
         return self.depth > 0 or self.header_count > 0 or self.open_definition;
     }
 };
-
-fn eql(a: []const u8, b: []const u8) bool {
-    return std.mem.eql(u8, a, b);
-}
 
 pub fn isComplete(src: []const u8) bool {
     if (!quotesBalanced(src)) return false;
@@ -127,8 +123,8 @@ pub fn isComplete(src: []const u8) bool {
             break;
         }
         if (tok.tag == .word) {
-            if (blocks.command_start and eql(tok.text, "[[")) conds += 1;
-            if (conds > 0 and eql(tok.text, "]]")) conds -= 1;
+            if (blocks.command_start and std.mem.eql(u8, tok.text, "[[")) conds += 1;
+            if (conds > 0 and std.mem.eql(u8, tok.text, "]]")) conds -= 1;
         }
         blocks.see(tok);
         if (needs_heredoc_delimiter) {

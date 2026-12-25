@@ -103,10 +103,6 @@ pub const Recognizer = struct {
         };
     }
 
-    fn detect(self: *Recognizer, framework: Framework) void {
-        self.frameworks.insert(framework);
-    }
-
     noinline fn dupe(self: *Recognizer, s: []const u8) []const u8 {
         return self.arena.dupe(u8, utf8Prefix(trim(s), max_field)) catch self.noMemory("");
     }
@@ -123,7 +119,7 @@ pub const Recognizer = struct {
 
     /// Records a failure, or returns the one already recorded under `name`.
     noinline fn add(self: *Recognizer, framework: Framework, name_text: []const u8, line: u64) ?u32 {
-        self.detect(framework);
+        self.frameworks.insert(framework);
         const name = utf8Prefix(trim(name_text), max_field);
         if (self.by_name.get(name)) |index| return index;
         if (self.list.items.len >= max_failures) {
@@ -151,7 +147,7 @@ pub const Recognizer = struct {
                         const owned = self.arena.dupe(u8, name) catch return self.noMemory(@as(?u32, index));
                         self.list.items[index].name = owned;
                         self.by_name.put(self.arena, owned, index) catch return self.noMemory(@as(?u32, index));
-                        self.detect(framework);
+                        self.frameworks.insert(framework);
                         return index;
                     }
                     from = at + separator.len;
@@ -174,7 +170,7 @@ pub const Recognizer = struct {
     }
 
     noinline fn addCounts(self: *Recognizer, framework: Framework, counts: Counts) void {
-        self.detect(framework);
+        self.frameworks.insert(framework);
         if (counts.passed) |n| self.counts.passed = (self.counts.passed orelse 0) + n;
         if (counts.failed) |n| self.counts.failed = (self.counts.failed orelse 0) + n;
         if (counts.skipped) |n| self.counts.skipped = (self.counts.skipped orelse 0) + n;
