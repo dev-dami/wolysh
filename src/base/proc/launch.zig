@@ -230,12 +230,12 @@ pub fn childRun(child: *const Child) noreturn {
         _ = linux.write(2, msg.ptr, msg.len);
         linux.exit(127);
     };
-    execReplace(e);
+    linux.exit(tryExec(e, child.borrowed));
 }
 
 /// Replaces the forked child with `e`, reporting a failure the way bash does.
 pub fn execReplace(e: *const Exec) noreturn {
-    linux.exit(tryExec(e));
+    linux.exit(tryExec(e, false));
 }
 
 /// Runs the external command of `stage` in place of the shell, as Bash runs
@@ -248,10 +248,10 @@ pub fn execInPlace(stage: Stage) u8 {
     // Only a subshell's last command has any: the shell is a forked child.
     for (stage.redirects) |redirect| if (!applyRedirection(redirect)) return 1;
     resetSignals();
-    return tryExec(stage.exec.?);
+    return tryExec(stage.exec.?, false);
 }
 
-fn tryExec(e: *const Exec) u8 {
+fn tryExec(e: *const Exec, borrowed: bool) u8 {
     ignoreTrappedChld();
     const err = linux.errno(linux.execve(e.path, e.argv, e.envp));
     unignoreTrappedChld();
@@ -260,6 +260,9 @@ fn tryExec(e: *const Exec) u8 {
             if (e.shell_argv) |argv| _ = linux.execve(sh, argv, e.envp);
         }
     }
+    // Under `stty tostop` a background job's write raises SIGTTOU, which a
+    // borrowed child only notes: the write would fail and lose the message.
+    if (borrowed) signals.setHandlerUnrecorded(.TTOU, linux.SIG.IGN);
     var buf: [linux.PATH_MAX + 512]u8 = undefined;
     const failure = describeExecFailure(&buf, std.mem.span(e.path), err);
     _ = linux.write(2, failure.text.ptr, failure.text.len);
@@ -318,8 +321,12 @@ fn start(child: *Child) usize {
             child.borrowed = true;
             const flags = linux.CLONE.VM | linux.CLONE.VFORK | @intFromEnum(linux.SIG.CHLD);
             const rc = linux.clone(borrowedMain, stack_top, flags, @intFromPtr(child), null, 0, null);
-            if (linux.errno(rc) == .SUCCESS) signals.resendStops(@intCast(rc));
-            return rc;
+            if (linux.errno(rc) == .SUCCESS) {
+                signals.resendSignals(@intCast(rc));
+                return rc;
+            }
+            // A sandbox may refuse this `clone` and still allow a fork.
+            child.borrowed = false;
         }
     }
     const rc = linux.fork();

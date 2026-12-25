@@ -81,6 +81,7 @@ pub fn watchChildren(enable: bool) void {
         act.handler = .{ .handler = onChild };
         act.flags |= linux.SA.RESTART;
         _ = linux.sigaction(.CHLD, &act, null);
+        proc.noteHandler(.CHLD, onChild);
         return;
     }
     child_changed.store(false, .monotonic);

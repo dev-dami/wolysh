@@ -27,6 +27,8 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 - A port held by Node 24 is reported as `node`, not `MainThread`, in `ports` and
   in the hint after a command fails on a busy port.
+- A signal that was ignored when the shell started stays ignored in the programs
+  it runs, as in Bash, so `nohup wsh script` protects them from a hangup too.
 
 ## [0.9.0] - 2026-12-22
 

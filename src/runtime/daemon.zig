@@ -507,7 +507,7 @@ fn newSession(self: *Daemon, conn: i32, arena: std.mem.Allocator, name: []const 
         // The host must not keep the daemon's lock, listening socket or the
         // other hosts' sockets: those would outlive the daemon in it.
         runs.keepOnly(&.{pair[1]});
-        proc.resetSignals();
+        proc.defaultSignals();
         sessions.host(self.gpa, pair[1], name, cwd, req.env orelse &.{});
     }
     _ = linux.close(pair[1]);

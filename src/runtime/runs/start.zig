@@ -199,7 +199,7 @@ pub fn keepOnly(keep: []const i32) void {
 }
 
 fn supervise(launch: *const Launch) noreturn {
-    proc.resetSignals();
+    proc.defaultSignals();
     proc.setHandler(.PIPE, linux.SIG.IGN);
     state.nullStdio();
 
