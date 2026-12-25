@@ -54,13 +54,7 @@ pub fn run(
     };
     _ = linux.close(fds[1]);
 
-    var out: std.ArrayList(u8) = .empty;
-    var buf: [4096]u8 = undefined;
-    while (true) {
-        const n = sys.readSome(fds[0], &buf) orelse break;
-        if (n == 0) break;
-        try out.appendSlice(arena, buf[0..n]);
-    }
+    const out = readOutput(arena, fds[0]);
     _ = linux.close(fds[0]);
 
     if (proc.waitPid(launched.pids[0], 0)) |st| sh.last_status = st.exitCode();
@@ -68,5 +62,19 @@ pub fn run(
     // a script's `wait %1; x=$(...); wait %1` no longer finds the job.
     if (!sh.interactive) sh.jobs.sweep(sh.gpa);
     sh.substitutions +%= 1;
-    return try out.toOwnedSlice(arena);
+    return try out;
+}
+
+/// Reads a whole pipe-full at a time. Not inlined: a nested substitution runs
+/// in a child forked from inside `run`, whose stack would otherwise carry one
+/// of these buffers per level.
+noinline fn readOutput(arena: std.mem.Allocator, fd: i32) error{OutOfMemory}![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    var buf: [64 * 1024]u8 = undefined;
+    while (true) {
+        const n = sys.readSome(fd, &buf) orelse break;
+        if (n == 0) break;
+        try out.appendSlice(arena, buf[0..n]);
+    }
+    return out.toOwnedSlice(arena);
 }
