@@ -97,6 +97,11 @@ pub const Editor = struct {
     /// Set when `term.wake_fd` ended the last edit. The line is kept, and
     /// the next edit resumes it with the same cursor.
     woken: bool = false,
+    /// Keys handled while more input was already waiting skip the live list
+    /// (a directory scan per key); it is refreshed once the input is
+    /// drained. `live_changed` is whether any of those keys edited the line.
+    live_due: bool = false,
+    live_changed: bool = false,
 
     prompt_text: []const u8 = "",
     /// The lines of a multi-line prompt before its last line. They are
@@ -243,6 +248,8 @@ pub const Editor = struct {
         self.recall_used = false;
         self.hint_hist = null;
         self.hint_taken = false;
+        self.live_due = false;
+        self.live_changed = false;
     }
 
     /// Reads one line, with editing when stdin is a terminal. Returns null at
@@ -346,7 +353,9 @@ pub const Editor = struct {
                 .cancel => return self.buf.items,
                 .eof => return null,
             }
-            self.render();
+            // A line already waiting in the input (type-ahead, a paste) is
+            // drawn once, after its last key, not once per key.
+            if (!term.inputWaiting(self.in_fd)) self.render();
         }
     }
 
