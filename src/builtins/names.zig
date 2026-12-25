@@ -86,11 +86,7 @@ fn unsetFunction(ctx: Ctx, name: []const u8) bool {
         ctx.errFmt("wsh: unset: {s}: cannot unset: readonly function\n", .{name});
         return false;
     }
-    ctx.sh.unexportFunc(name);
-    if (ctx.sh.funcs.fetchRemove(name)) |kv| {
-        ctx.sh.gpa.free(kv.key);
-        ctx.sh.gpa.free(kv.value);
-    }
+    ctx.sh.unsetFunc(name);
     return true;
 }
 

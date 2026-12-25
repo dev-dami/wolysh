@@ -55,10 +55,15 @@ pub const Builtin = struct {
     enabled: bool = true,
 };
 
-var table: []Builtin = &.{};
+pub const IndexOf = *const fn ([]const u8) ?usize;
 
-pub fn install(all_builtins: []Builtin) void {
+var table: []Builtin = &.{};
+/// Where a name is in `table`.
+var index_of: IndexOf = undefined;
+
+pub fn install(all_builtins: []Builtin, indexOf: IndexOf) void {
     table = all_builtins;
+    index_of = indexOf;
 }
 
 /// Every builtin, turned off or not.
@@ -77,10 +82,8 @@ fn installed() []Builtin {
 }
 
 fn find(name: []const u8) ?*Builtin {
-    for (installed()) |*b| {
-        if (std.mem.eql(u8, b.name, name)) return b;
-    }
-    return null;
+    const builtins = installed();
+    return &builtins[index_of(name) orelse return null];
 }
 
 /// The builtin called `name` unless `enable -n` turned it off.

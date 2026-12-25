@@ -133,6 +133,20 @@ PRINTF_CASES = [
 ]
 
 
+class EnableTests(unittest.TestCase):
+    def test_a_disabled_builtin_is_looked_up_as_a_program_until_enabled(self):
+        for command in (
+            "enable -n echo; type -t echo; echo hi; enable echo; type -t echo; echo ok",
+            "enable -n test; type -t test; enable test; type -t test; test 1 -eq 1; echo $?",
+            "enable -n echo; enable echo; enable -n nosuchbuiltin; echo $?",
+        ):
+            with self.subTest(command=command):
+                ours = run_shell(command)
+                theirs = run_bash(command)
+                self.assertEqual(ours.stdout, theirs.stdout)
+                self.assertEqual(ours.returncode, theirs.returncode)
+
+
 class PrintfTests(unittest.TestCase):
     def test_printf_matches_bash(self):
         for case in PRINTF_CASES:

@@ -20,30 +20,41 @@ pub const Error = expand_mod.Error || std.Io.Writer.Error || error{ CommandNotFo
 
 pub const Runtime = struct {
     run_source: RunSource,
-    run_function: *const fn (*Shell, []const u8, []const u8, []const []const u8) u8,
+    run_function: *const fn (*Shell, []const u8, *Shell.Function, []const []const u8) u8,
 };
 
-pub fn isInternal(sh: *Shell, name: []const u8) bool {
-    return isExecBuiltin(name) or builtins.isBuiltin(name) or sh.getFunc(name) != null;
+/// What a command name runs inside the shell.
+pub const Target = union(enum) {
+    function: *Shell.Function,
+    source,
+    eval,
+    builtin: *const builtins.Builtin,
+};
+
+/// Finds the function or builtin called `name`; null leaves it to autoloading
+/// and `PATH`. The answer is only good until shell code runs again, which may
+/// define or unset the function.
+pub fn resolve(sh: *Shell, name: []const u8) ?Target {
+    // A function shadows a builtin of the same name (`cd() { builtin cd "$@"; }`).
+    if (sh.funcs.get(name)) |function| return .{ .function = function };
+    if (std.mem.eql(u8, name, "source") or std.mem.eql(u8, name, ".")) return .source;
+    if (std.mem.eql(u8, name, "eval")) return .eval;
+    return .{ .builtin = builtins.lookup(name) orelse return null };
 }
 
-fn autoloadPath(sh: *Shell, name: []const u8) ?[]const u8 {
-    if (std.mem.indexOfScalar(u8, name, '/') != null or isInternal(sh, name)) return null;
+/// The file on the function path that would define `name`, which `resolve`
+/// did not find.
+pub fn autoloadPath(sh: *Shell, name: []const u8) ?[]const u8 {
+    if (std.mem.indexOfScalar(u8, name, '/') != null) return null;
     if (sh.options.expand_aliases and sh.getAlias(name) != null) return null;
     return autoload.find(sh, sh.scratch(), name);
 }
 
-/// Whether `name` would be autoloaded, without sourcing anything.
-pub fn isAutoloadable(sh: *Shell, name: []const u8) bool {
-    return autoloadPath(sh, name) != null;
-}
-
-/// Sources `NAME.wsh` from the function path when `name` is not a function,
-/// builtin or alias, so the lookup that follows finds the function it
-/// defines. A file that does not define `name` is not sourced again, and the
-/// lookup then falls through to `PATH`. `$?` is left as it was.
-pub fn autoloadFunction(sh: *Shell, name: []const u8, run_source: RunSource) void {
-    const path = autoloadPath(sh, name) orelse return;
+/// Sources `path`, which `autoloadPath` gave for `name`, so that `resolve`
+/// finds the function it defines. A file that does not define `name` is not
+/// sourced again, and the lookup then falls through to `PATH`. `$?` is left
+/// as it was.
+pub fn autoloadFunction(sh: *Shell, name: []const u8, path: []const u8, run_source: RunSource) void {
     autoload.markTried(sh, name);
     const saved = sh.last_status;
     _ = builtinSource(sh, &.{ "source", path }, run_source);
@@ -194,28 +205,26 @@ fn reportSyntaxError(sh: *Shell, parser: *const parser_mod.Parser) void {
 
 pub fn dispatch(sh: *Shell, argv: []const []const u8, runtime: Runtime) u8 {
     if (argv.len == 0) return 0;
-    const name = argv[0];
+    if (resolve(sh, argv[0])) |target| return runTarget(sh, target, argv, runtime);
+    reportCommandNotFound(sh, sh.scratch(), argv[0]);
+    return 127;
+}
 
-    // A function shadows a builtin of the same name (`cd() { builtin cd "$@"; }`).
-    if (sh.getFunc(name)) |source| return runtime.run_function(sh, name, source, argv);
-
-    if (std.mem.eql(u8, name, "source") or std.mem.eql(u8, name, ".")) return builtinSource(sh, argv, runtime.run_source);
-    if (std.mem.eql(u8, name, "eval")) return builtinEval(sh, argv, runtime.run_source);
-
-    if (builtins.lookup(name)) |builtin| {
-        const ctx = builtins.Ctx{
+/// Runs what `resolve` found for `argv[0]`.
+pub fn runTarget(sh: *Shell, target: Target, argv: []const []const u8, runtime: Runtime) u8 {
+    return switch (target) {
+        .function => |function| runtime.run_function(sh, argv[0], function, argv),
+        .source => builtinSource(sh, argv, runtime.run_source),
+        .eval => builtinEval(sh, argv, runtime.run_source),
+        .builtin => |builtin| builtin.run(.{
             .sh = sh,
             .argv = argv,
             .stdin = sh.default_in,
             .stdout = sh.default_out,
             .stderr = sh.default_err,
             .run_source = runtime.run_source,
-        };
-        return builtin.run(ctx);
-    }
-
-    reportCommandNotFound(sh, sh.scratch(), name);
-    return 127;
+        }),
+    };
 }
 
 pub fn commandNotFoundMessage(sh: *Shell, arena: std.mem.Allocator, name: []const u8) Error![]const u8 {
@@ -243,12 +252,6 @@ pub fn commandNotFoundMessage(sh: *Shell, arena: std.mem.Allocator, name: []cons
         try message.appendSlice(arena, "?\n");
     }
     return try message.toOwnedSlice(arena);
-}
-
-fn isExecBuiltin(name: []const u8) bool {
-    return std.mem.eql(u8, name, "source") or
-        std.mem.eql(u8, name, "eval") or
-        std.mem.eql(u8, name, ".");
 }
 
 fn builtinSource(sh: *Shell, argv: []const []const u8, run_source: RunSource) u8 {

@@ -145,6 +145,22 @@ class AutoloadTests(unittest.TestCase):
         r = self.wsh("echo abc | up; x=$(val); echo $x")
         self.assertEqual(r.stdout, "ABC\n42\n", r.stderr)
 
+    def test_autoloaded_function_runs_in_every_kind_of_call(self):
+        # The name is looked up again once its file has been sourced, so the
+        # function the file defines runs: as a command, as a pipeline stage,
+        # as a background job and inside an expression.
+        for name in ("one", "two", "three", "four"):
+            (self.funcs / f"{name}.wsh").write_text(f"{name}() {{ echo {name}-ran; }}\n")
+        r = self.wsh("one; echo x | two; three & wait; if four { echo yes }")
+        self.assertEqual(r.stdout, "one-ran\ntwo-ran\nthree-ran\nfour-ran\nyes\n", r.stderr)
+
+    def test_disabled_builtin_is_not_found_and_autoloads(self):
+        # `enable -n` turns a builtin off at run time, so a file of that name
+        # is autoloaded in its place until `enable` turns it back on.
+        (self.funcs / "echo.wsh").write_text("echo() { command echo autoloaded; }\n")
+        r = self.wsh("echo a; enable -n echo; echo b; enable echo; echo c")
+        self.assertEqual(r.stdout, "a\nautoloaded\nautoloaded\n", r.stderr)
+
     def test_no_directory_changes_nothing(self):
         r = self.wsh("nosuchcmd", env={"XDG_CONFIG_HOME": str(self.home / "none")})
         self.assertEqual(r.returncode, 127)

@@ -211,10 +211,26 @@ fn builtinShift(ctx: Ctx) u8 {
 
 /// Hands the table to the executor. `main` calls this before anything else.
 pub fn install() void {
-    builtins.install(&table);
+    builtins.install(&table, indexOf);
 }
 
-var table = [_]builtins.Builtin{
+fn indexOf(name: []const u8) ?usize {
+    const index = index_by_name.get(name) orelse return null;
+    return index;
+}
+
+/// Every command looks its name up here, so it is not a scan of the table. It
+/// holds positions because `enable -n` changes the entries at run time.
+const index_by_name = blk: {
+    @setEvalBranchQuota(20_000);
+    var entries: [definitions.len]struct { []const u8, u8 } = undefined;
+    for (&entries, definitions, 0..) |*entry, definition, index| entry.* = .{ definition.name, index };
+    break :blk std.StaticStringMap(u8).initComptime(entries);
+};
+
+var table = definitions;
+
+const definitions = [_]builtins.Builtin{
     .{ .name = ":", .summary = "do nothing successfully", .run = builtinNoop },
     .{ .name = "cd", .summary = "change the working directory", .run = cd.builtinCd },
     .{ .name = "pwd", .summary = "print the working directory", .run = cd.builtinPwd },
@@ -545,6 +561,15 @@ test "colon, exec and clear are well behaved" {
 
     const missing = [_][]const u8{ "exec", "definitely-not-a-real-binary-xyz" };
     try testing.expectEqual(@as(u8, 127), builtinExec(Ctx{ .sh = &sh, .argv = &missing, .stderr = -1 }));
+}
+
+test "every builtin is found by its own name, and only by that" {
+    for (definitions, 0..) |definition, index| {
+        try testing.expectEqual(index, indexOf(definition.name));
+    }
+    for ([_][]const u8{ "", "ech", "echoo", "ECHO", "source", "not-a-builtin-at-all" }) |name| {
+        try testing.expectEqual(null, indexOf(name));
+    }
 }
 
 test {

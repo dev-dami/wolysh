@@ -94,6 +94,27 @@ class CoreCompatTests(unittest.TestCase):
     def test_function_can_unset_itself_while_running(self):
         self.assert_output("fn once() { unset -f once; echo still running }; once; once || echo gone", "still running\ngone\n")
 
+    def test_repeated_function_calls_match_bash(self):
+        for script in (
+            # Redefinition from inside the body, seen by the next call only.
+            "f() { f() { echo new $1; }; echo old $1; }; f 1; f 2; f 3",
+            "f() { unset -f f; f() { echo b; }; f; echo a; }; f; f",
+            "f() {\n echo $LINENO\n echo $LINENO\n}\nf; f",
+            "f() {\n echo $LINENO\n}\nf\n\n\nf() {\n echo $LINENO\n}\nf",
+            "f() { [ $1 = 0 ] || { f $(($1 - 1)); echo $1; }; }; f 3; f 2",
+            # The RETURN trap runs after the body has unset the function.
+            "set -T; f() { trap 'echo ret $1' RETURN; unset -f f; echo body; }; f x",
+            "f() { echo hi; }; f; export -f f; bash -c f; unset -f f; bash -c 'f 2>/dev/null; echo $?'",
+            "f() { cat <<E\n$1\nE\n}; f a; f b",
+            "f() { for i in 1 2; do [ $i = 2 ] && return 3; done; }; f; echo $?; f; echo $?",
+        ):
+            with self.subTest(script=script):
+                bash = subprocess.run(["bash", "-c", script], capture_output=True, timeout=10, check=False)
+                self.assert_output(script, bash.stdout.decode())
+
+    def test_declare_f_prints_the_source_after_a_call(self):
+        self.assert_output("f() { echo hi; }; declare -f f; f; declare -f f", "f() { echo hi; }\nhi\nf() { echo hi; }\n")
+
     def test_large_variable_does_not_break_external_commands(self):
         result = run_shell("big=$(head -c 300000 /dev/zero | tr '\\0' a); /bin/echo ok; echo ${#big}")
         self.assert_success(result)

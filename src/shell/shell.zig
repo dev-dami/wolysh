@@ -65,13 +65,7 @@ pub const Shell = struct {
 
     vars: std.StringHashMap(value.Value),
     env: std.StringHashMap([]const u8),
-    /// Function name -> source text of its `fn` declaration.
-    funcs: std.StringHashMap([]const u8),
-    /// Function name -> line its definition starts on, so a body re-parsed
-    /// from `funcs` reports the original line numbers.
-    func_lines: std.StringHashMap(u32),
-    /// Function name -> the file it was defined in, for `BASH_SOURCE`.
-    func_files: std.StringHashMap([]const u8),
+    funcs: std.StringHashMap(*funcs.Function),
     /// Functions marked by `export -f`; children receive them as
     /// `BASH_FUNC_name%%` environment entries.
     exported_funcs: std.StringHashMap(void),
@@ -293,9 +287,7 @@ pub const Shell = struct {
             .gpa = gpa,
             .vars = std.StringHashMap(value.Value).init(gpa),
             .env = std.StringHashMap([]const u8).init(gpa),
-            .funcs = std.StringHashMap([]const u8).init(gpa),
-            .func_lines = std.StringHashMap(u32).init(gpa),
-            .func_files = std.StringHashMap([]const u8).init(gpa),
+            .funcs = std.StringHashMap(*funcs.Function).init(gpa),
             .exported_funcs = std.StringHashMap(void).init(gpa),
             .readonly_funcs = std.StringHashMap(void).init(gpa),
             .aliases = std.StringHashMap([]const u8).init(gpa),
@@ -382,7 +374,7 @@ pub const Shell = struct {
         var fit = self.funcs.iterator();
         while (fit.next()) |entry| {
             self.gpa.free(entry.key_ptr.*);
-            self.gpa.free(entry.value_ptr.*);
+            entry.value_ptr.*.release();
         }
         self.funcs.deinit();
 
@@ -393,17 +385,6 @@ pub const Shell = struct {
         var rfit = self.readonly_funcs.keyIterator();
         while (rfit.next()) |key| self.gpa.free(key.*);
         self.readonly_funcs.deinit();
-
-        var lit = self.func_lines.keyIterator();
-        while (lit.next()) |key| self.gpa.free(key.*);
-        self.func_lines.deinit();
-
-        var file_it = self.func_files.iterator();
-        while (file_it.next()) |entry| {
-            self.gpa.free(entry.key_ptr.*);
-            self.gpa.free(entry.value_ptr.*);
-        }
-        self.func_files.deinit();
 
         var ait = self.aliases.iterator();
         while (ait.next()) |entry| {
@@ -549,7 +530,10 @@ pub const Shell = struct {
 
     // --- functions and aliases ---------------------------------------------
 
+    pub const Function = funcs.Function;
     pub const defineFunc = funcs.defineFunc;
+    pub const setFuncOrigin = funcs.setFuncOrigin;
+    pub const unsetFunc = funcs.unsetFunc;
     pub const markFunc = funcs.markFunc;
     pub const exportFunc = funcs.exportFunc;
     pub const unexportFunc = funcs.unexportFunc;
@@ -557,13 +541,9 @@ pub const Shell = struct {
     pub const isFuncReadonly = funcs.isFuncReadonly;
     pub const pushFrame = funcs.pushFrame;
     pub const popFrame = funcs.popFrame;
-    pub const setFuncFile = funcs.setFuncFile;
-    pub const getFuncFile = funcs.getFuncFile;
     pub const isEnteredLine = funcs.isEnteredLine;
     pub const exportForm = funcs.exportForm;
     pub const getFunc = funcs.getFunc;
-    pub const setFuncLine = funcs.setFuncLine;
-    pub const getFuncLine = funcs.getFuncLine;
     pub const setAlias = funcs.setAlias;
     pub const getAlias = funcs.getAlias;
     pub const setAbbr = funcs.setAbbr;
