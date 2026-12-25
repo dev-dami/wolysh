@@ -135,7 +135,28 @@ fn processName(arena: std.mem.Allocator, pid: []const u8) []const u8 {
     // the process's own, so show it escaped rather than let a name forge a
     // row or drive the terminal.
     const name = if (std.mem.endsWith(u8, text, "\n")) text[0 .. text.len - 1] else text;
+    // Node 24 names its main thread, and so its whole process, `MainThread`.
+    // The program's file still says what it is.
+    if (std.mem.eql(u8, name, "MainThread")) {
+        if (executableName(arena, pid)) |program| return program;
+    }
     return escapeControls(arena, name);
+}
+
+/// The file name of the program a process runs, or null when it can't be read.
+fn executableName(arena: std.mem.Allocator, pid: []const u8) ?[]const u8 {
+    var buf: [32]u8 = undefined;
+    const path = std.fmt.bufPrintSentinel(&buf, "/proc/{s}/exe", .{pid}, 0) catch return null;
+    var target: [4096]u8 = undefined;
+    const rc = linux.readlink(path, &target, target.len);
+    if (linux.errno(rc) != .SUCCESS) return null;
+    // The kernel marks a program that was replaced while it runs.
+    const deleted = " (deleted)";
+    const link = target[0..rc];
+    const file = if (std.mem.endsWith(u8, link, deleted)) link[0 .. link.len - deleted.len] else link;
+    const name = std.fs.path.basename(file);
+    if (name.len == 0) return null;
+    return escapeControls(arena, arena.dupe(u8, name) catch return null);
 }
 
 fn escapeControls(arena: std.mem.Allocator, text: []const u8) []const u8 {
@@ -341,4 +362,22 @@ test "a process name with control bytes is shown escaped" {
     const shown = processName(arena, pid);
     for (shown) |c| try testing.expect(c >= 0x20 and c != 0x7f);
     try testing.expectEqualStrings("a\\x0a80 x\\x1b[2J\\x7f", shown);
+}
+
+test "a process that calls itself MainThread is named after its program" {
+    if (os.is_darwin) return error.SkipZigTest; // The name is set with prctl.
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var saved: [16:0]u8 = @splat(0);
+    _ = linux.prctl(@intFromEnum(linux.PR.GET_NAME), @intFromPtr(&saved), 0, 0, 0);
+    defer _ = linux.prctl(@intFromEnum(linux.PR.SET_NAME), @intFromPtr(&saved), 0, 0, 0);
+    const node: [:0]const u8 = "MainThread";
+    try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.prctl(@intFromEnum(linux.PR.SET_NAME), @intFromPtr(node.ptr), 0, 0, 0)));
+    var pid_buf: [16]u8 = undefined;
+    const pid = try std.fmt.bufPrint(&pid_buf, "{d}", .{linux.getpid()});
+    var target: [4096]u8 = undefined;
+    const rc = linux.readlink("/proc/self/exe", &target, target.len);
+    try testing.expectEqual(linux.E.SUCCESS, linux.errno(rc));
+    try testing.expectEqualStrings(std.fs.path.basename(target[0..rc]), processName(arena, pid));
 }

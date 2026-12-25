@@ -5,12 +5,15 @@ const Ctx = @import("../exec/builtin.zig").Ctx;
 const ports = @import("../context/ports.zig");
 
 fn writeRow(ctx: Ctx, listener: ports.Listener) void {
-    var buf: [256]u8 = undefined;
+    var buf: [64]u8 = undefined;
     var pid_text_buf: [16]u8 = undefined;
     const pid_text = if (listener.pid == 0) "?" else std.fmt.bufPrint(&pid_text_buf, "{d}", .{listener.pid}) catch "?";
     const name = if (listener.comm.len == 0) "?" else listener.comm;
-    const row = std.fmt.bufPrint(&buf, "{d: <6}{s: <8}{s}\n", .{ listener.port, pid_text, name }) catch return;
-    ctx.out(row);
+    ctx.out(std.fmt.bufPrint(&buf, "{d: <6}{s: <8}", .{ listener.port, pid_text }) catch return);
+    // On its own, because an executable's name can be longer than any buffer
+    // worth keeping here.
+    ctx.out(name);
+    ctx.out("\n");
 }
 
 /// `ports [PORT...]`: every listening socket, or only the ports named. A port
