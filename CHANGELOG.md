@@ -23,6 +23,11 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 - The source is organised in layers, one folder each, and the largest files are
   split. Nothing changes in how the shell behaves.
 
+### Fixed
+
+- A port held by Node 24 is reported as `node`, not `MainThread`, in `ports` and
+  in the hint after a command fails on a busy port.
+
 ## [0.9.0] - 2026-12-22
 
 ### Added
