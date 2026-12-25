@@ -587,7 +587,6 @@ pub const Shell = struct {
 
     // --- job control --------------------------------------------------------
 
-    pub const setupJobControl = wait_mod.setupJobControl;
     pub const settleTerminalModes = wait_mod.settleTerminalModes;
     pub const giveTerminal = wait_mod.giveTerminal;
     pub const takeTerminal = wait_mod.takeTerminal;

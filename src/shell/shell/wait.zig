@@ -16,20 +16,6 @@ const Shell = shell.Shell;
 const endProcess = reap.endProcess;
 const takeForegroundExit = reap.takeForegroundExit;
 
-/// Puts the shell in its own process group and takes over the terminal.
-pub fn setupJobControl(self: *Shell, tty_fd: i32) void {
-    if (!sys.isTty(tty_fd)) return;
-    self.tty_fd = tty_fd;
-    self.job_control = true;
-
-    while (true) {
-        const fg = sys.tcgetpgrp(tty_fd) orelse break;
-        const mine = sys.getpgid(0) orelse break;
-        if (fg == mine) break;
-        proc.signalGroup(mine, .TTOU);
-    }
-}
-
 /// After a foreground job, as Bash's `wait_for`: a job that stopped or
 /// died of a signal (an editor on Ctrl-Z, `stty raw` then `kill -9`)
 /// may have left the terminal raw, so the saved modes go back; one that

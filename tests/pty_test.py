@@ -228,6 +228,91 @@ def strip_ansi(b):
     return bytes(out)
 
 
+def background_start_test():
+    """`wsh -i` started in a background group stops itself with SIGTTOU, as
+    Bash does, and costs no CPU while stopped; brought to the foreground and
+    continued it draws a prompt and runs a command."""
+    home = tempfile.TemporaryDirectory(prefix="wsh-bg-")
+    env = {"HOME": home.name, "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+           "TERM": "xterm", "LANG": "C.UTF-8"}
+    rpipe, wpipe = os.pipe()
+    gor, gow = os.pipe()
+    pid, fd = pty.fork()
+    if pid == 0:
+        child = os.fork()
+        if child == 0:
+            os.setpgid(0, 0)
+            os.chdir(home.name)
+            os.execve(SHELL, ["wsh", "--no-config", "-i"], env)
+            os._exit(127)
+        os.write(wpipe, b"%d\n" % child)
+        # The group leader of the terminal's session stays alive, so the
+        # background group is not orphaned.
+        signal.signal(signal.SIGTTOU, signal.SIG_IGN)
+        os.waitpid(child, os.WUNTRACED)
+        os.write(wpipe, b"stopped\n")
+        os.read(gor, 1)
+        os.tcsetpgrp(0, child)
+        os.kill(child, signal.SIGCONT)
+        os.waitpid(child, 0)
+        os._exit(0)
+    os.close(wpipe)
+    said = b""
+    while b"stopped" not in said:
+        said += os.read(rpipe, 32)
+    shell = int(said.split()[0])
+
+    def ticks():
+        with open(f"/proc/{shell}/stat") as f:
+            fields = f.read().rsplit(")", 1)[1].split()
+        return int(fields[11]) + int(fields[12])
+
+    deadline = time.time() + TIMEOUT
+    while process_state(shell) != "T" and time.time() < deadline:
+        time.sleep(0.05)
+    check("a background shell stops itself", process_state(shell) == "T", str(process_state(shell)))
+    if not MACOS:
+        before = ticks()
+        time.sleep(1.0)
+        check("a stopped background shell uses no CPU", ticks() - before <= 1, str(ticks() - before))
+
+    # The terminal's foreground group puts the shell's group in front and continues it.
+    os.write(gow, b"g")
+    buf = b""
+    deadline = time.time() + TIMEOUT
+    while b"\xe2\x9d\xaf" not in buf and time.time() < deadline:
+        ready, _, _ = select.select([fd], [], [], 0.2)
+        if ready:
+            try:
+                buf += os.read(fd, 4096)
+            except OSError:
+                break
+    check("a background shell draws its prompt once in the foreground", b"\xe2\x9d\xaf" in buf, repr(buf[-200:]))
+    os.write(fd, b"echo back-$((1+2))\r")
+    deadline = time.time() + TIMEOUT
+    while b"back-3\r\n" not in buf and time.time() < deadline:
+        ready, _, _ = select.select([fd], [], [], 0.2)
+        if ready:
+            try:
+                buf += os.read(fd, 4096)
+            except OSError:
+                break
+    check("it runs a command after being continued", b"back-3\r\n" in buf, repr(buf[-200:]))
+    for victim in (shell, pid):
+        try:
+            os.kill(victim, signal.SIGKILL)
+        except OSError:
+            pass
+    try:
+        os.waitpid(pid, 0)
+    except ChildProcessError:
+        pass
+    os.close(fd)
+    for end in (rpipe, gow):
+        os.close(end)
+    home.cleanup()
+
+
 def main():
     s = Session()
 
@@ -1156,6 +1241,8 @@ def main():
     except ChildProcessError:
         pass
     s.close()
+
+    background_start_test()
 
     failed = [r for r in results if not r[1]]
     print(f"\n{len(results) - len(failed)}/{len(results)} interactive checks passed")
