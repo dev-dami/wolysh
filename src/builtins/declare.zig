@@ -149,7 +149,6 @@ fn parseSpec(arg: []const u8) Spec {
 
 fn declareOne(ctx: Ctx, arg: []const u8, opts: Options, is_local: bool) !void {
     const sh = ctx.sh;
-    const arena = sh.scratch();
     const spec = parseSpec(arg);
     if (!validName(spec.name) or (spec.list and spec.subscript != null)) {
         ctx.errFmt("wsh: {s}: `{s}': not a valid identifier\n", .{ ctx.argv[0], arg[@intFromBool(spec.list)..] });
