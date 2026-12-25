@@ -88,8 +88,19 @@ pub const Redirection = struct {
     /// fails the command with the error Bash prints for `reopen_path`.
     reopen: i32 = -1,
     reopen_flags: u32 = 0,
-    reopen_path: []const u8 = "",
+    reopen_path: [:0]const u8 = "",
+
+    /// As `reopen`: the child opens `reopen_path` itself. Opening a FIFO waits
+    /// for its other end, which must not hold up the shell.
+    pub const named_path = std.math.maxInt(i32);
 };
+
+/// Whether the child is to open a FIFO, which may take until another process
+/// opens the other end.
+pub fn opensFifo(redirects: []const Redirection) bool {
+    for (redirects) |redirect| if (redirect.reopen == Redirection.named_path) return true;
+    return false;
+}
 
 /// Puts one redirection in place in a forked child. Returns false, after
 /// reporting why, when a reopened path cannot be opened.
@@ -100,7 +111,10 @@ fn applyRedirection(redirect: Redirection) bool {
     }
     if (redirect.reopen >= 0) {
         var buf: [40]u8 = undefined;
-        const path = std.fmt.bufPrintZ(&buf, os.fd_dir ++ "/{d}", .{redirect.reopen}) catch unreachable;
+        const path = if (redirect.reopen == Redirection.named_path)
+            redirect.reopen_path
+        else
+            std.fmt.bufPrintZ(&buf, os.fd_dir ++ "/{d}", .{redirect.reopen}) catch unreachable;
         const rc = linux.openat(linux.AT.FDCWD, path.ptr, @bitCast(redirect.reopen_flags), 0o644);
         const err = linux.errno(rc);
         if (err != .SUCCESS) {
@@ -194,11 +208,7 @@ pub fn childRun(child: *const Child) noreturn {
     _ = linux.sigprocmask(linux.SIG.SETMASK, child.unblock_mask, null);
 
     const sources = [3]i32{ child.fd_in, child.fd_out, stage.stdio.err };
-    var cross_standard = false;
-    for (sources, 0..) |source, target| {
-        if (source >= 0 and source < 3 and source != @as(i32, @intCast(target))) cross_standard = true;
-    }
-    if (cross_standard) {
+    if (crossesStandard(sources)) {
         // Preserve standard descriptors before a remapping can overwrite them.
         var saved: [3]i32 = undefined;
         for (sources, 0..) |source, index| saved[index] = sys.duplicate(source) orelse linux.exit(126);
@@ -315,9 +325,10 @@ pub fn abortLaunch(pids: []const i32, pgid: i32, terminal_fd: i32) void {
 /// Starts `child`, as `fork` returns. A program needs none of the shell's
 /// memory, and copying the page tables is most of what starting one costs.
 fn start(child: *Child) usize {
-    // macOS has no `clone`.
-    if (!os.is_darwin and startsProgram(child.stage)) {
-        if (borrowedStack()) |stack_top| {
+    if (startsProgram(child.stage)) {
+        if (os.is_darwin) {
+            if (spawn(child)) |pid| return @intCast(pid);
+        } else if (borrowedStack()) |stack_top| {
             child.borrowed = true;
             const flags = linux.CLONE.VM | linux.CLONE.VFORK | @intFromEnum(linux.SIG.CHLD);
             const rc = linux.clone(borrowedMain, stack_top, flags, @intFromPtr(child), null, 0, null);
@@ -332,6 +343,63 @@ fn start(child: *Child) usize {
     const rc = linux.fork();
     if (rc == 0) childRun(child);
     return rc;
+}
+
+/// Starts `child` with macOS's `posix_spawn`, which, like `clone` on Linux,
+/// copies no page tables. Null when it cannot do all that `childRun` does, or
+/// failed: the fork that follows then reports the error.
+fn spawn(child: *const Child) ?i32 {
+    const c = std.c;
+    const ext = struct {
+        extern "c" fn posix_spawnattr_setpgroup(attr: *c.posix_spawnattr_t, pgroup: c.pid_t) c_int;
+        extern "c" fn posix_spawnattr_setsigdefault(attr: *c.posix_spawnattr_t, set: *const c.sigset_t) c_int;
+        extern "c" fn posix_spawnattr_setsigmask(attr: *c.posix_spawnattr_t, set: *const c.sigset_t) c_int;
+    };
+    if (child.terminal_fd >= 0 or child.ignore_interrupts) return null;
+    const stage = child.stage;
+    const sources = [3]i32{ child.fd_in, child.fd_out, stage.stdio.err };
+    if (crossesStandard(sources)) return null;
+    const defaults = signals.spawnDefaults() orelse return null;
+
+    var attr: c.posix_spawnattr_t = undefined;
+    if (c.posix_spawnattr_init(&attr) != 0) return null;
+    defer _ = c.posix_spawnattr_destroy(&attr);
+    const flags: c.POSIX_SPAWN = .{ .SETPGROUP = child.group != null, .SETSIGDEF = true, .SETSIGMASK = true };
+    if (c.posix_spawnattr_setflags(&attr, flags) != 0) return null;
+    if (ext.posix_spawnattr_setpgroup(&attr, child.group orelse 0) != 0) return null;
+    if (ext.posix_spawnattr_setsigdefault(&attr, &defaults) != 0) return null;
+    if (ext.posix_spawnattr_setsigmask(&attr, child.unblock_mask) != 0) return null;
+
+    var actions: c.posix_spawn_file_actions_t = undefined;
+    if (c.posix_spawn_file_actions_init(&actions) != 0) return null;
+    defer _ = c.posix_spawn_file_actions_destroy(&actions);
+    for (sources, 0..) |source, target| {
+        if (source == @as(i32, @intCast(target))) continue;
+        if (c.posix_spawn_file_actions_adddup2(&actions, source, @intCast(target)) != 0) return null;
+    }
+    for (stage.close_in_child) |fd| if (c.posix_spawn_file_actions_addclose(&actions, fd) != 0) return null;
+    for (stage.redirects) |redirect| {
+        // As `applyRedirection` does, step by step.
+        const closes = if (redirect.source < 0) redirect.target else if (redirect.close_source) redirect.source else -1;
+        if (redirect.source >= 0 and redirect.source != redirect.target) {
+            if (c.posix_spawn_file_actions_adddup2(&actions, redirect.source, redirect.target) != 0) return null;
+        }
+        if (closes >= 0 and c.posix_spawn_file_actions_addclose(&actions, closes) != 0) return null;
+    }
+
+    const exec = stage.exec.?;
+    var pid: c.pid_t = 0;
+    if (c.posix_spawn(&pid, exec.path, &actions, &attr, exec.argv, exec.envp) != 0) return null;
+    return pid;
+}
+
+/// Whether one standard descriptor is to become another (`2>&1` of a function
+/// around the command), which takes a copy of each before any is replaced.
+fn crossesStandard(sources: [3]i32) bool {
+    for (sources, 0..) |source, target| {
+        if (source >= 0 and source < 3 and source != @as(i32, @intCast(target))) return true;
+    }
+    return false;
 }
 
 /// Whether the stage only sets up descriptors and runs a program. Reopening

@@ -49,6 +49,7 @@ pub const Exec = launch_mod.Exec;
 pub const addScriptFallback = launch_mod.addScriptFallback;
 pub const Stage = launch_mod.Stage;
 pub const Redirection = launch_mod.Redirection;
+pub const opensFifo = launch_mod.opensFifo;
 pub const LaunchOptions = launch_mod.LaunchOptions;
 pub const Launched = launch_mod.Launched;
 pub const buildArgv = launch_mod.buildArgv;

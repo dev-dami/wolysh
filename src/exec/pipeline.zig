@@ -292,7 +292,7 @@ const Stages = struct {
             if (argv.items.len == 0) return null;
         }
 
-        const prepared = redirect.apply(sh, arena, cmd, self.opened, true) catch |err| return self.failed(err);
+        const prepared = redirect.apply(sh, arena, cmd, self.opened, .stage) catch |err| return self.failed(err);
         keepNamed(arena, self.named, scope, prepared.named) catch {
             redirect.releaseNamed(sh, prepared.named);
             return 1;
@@ -438,8 +438,10 @@ fn runSingle(
         return command.dispatch(sh, argv.items, runtime.command);
     }
 
-    const prepared = redirect.apply(sh, arena, cmd, opened, false) catch |err| return runtime.expression_error(sh, err);
-    if (argv.items.len == 0 and cmd.subshell == null and cmd.group == null and cmd.compound == null) {
+    const prepared = redirect.apply(sh, arena, cmd, opened, if (background) .background else .shell) catch |err| return runtime.expression_error(sh, err);
+    const bare = argv.items.len == 0 and cmd.subshell == null and cmd.group == null and cmd.compound == null;
+    // `>fifo &` still needs a child, to wait for the other end.
+    if (bare and !(background and proc.opensFifo(prepared.redirects))) {
         // `NAME=value` on its own outlives the command line.
         assign.persist(sh, arena, cmd.assigns) catch |err| return runtime.expression_error(sh, err);
         // POSIX: the status of the last command substitution performed, else 0.
@@ -463,7 +465,7 @@ fn runSingle(
         if (!background and cmd.redirects.len == 0 and mayReuseSubshell(sh)) return reuseSubshell(sh, statements, runtime);
     }
 
-    const body = stageBody(arena, cmd) catch |err| return runtime.expression_error(sh, err);
+    const body = if (bare) &.{} else stageBody(arena, cmd) catch |err| return runtime.expression_error(sh, err);
     const stage = if (body) |statements|
         subshell.makeStage(sh, arena, statements, prepared.redirects, scope, runtime.run_statements)
     else stage: {
