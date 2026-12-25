@@ -334,11 +334,14 @@ class TrapTests(BashComparison):
                 self.assertEqual(ours.stdout, self.run_ignoring([BASH], script).stdout)
 
     def test_a_script_cannot_trap_a_signal_it_inherited_as_ignored(self):
-        for script in ("trap 'echo hi' INT; trap -p; kill -INT $$; echo end", "trap - INT; trap -p; kill -INT $$; echo end",
-                       "trap '' INT; trap - INT; trap -p", "(trap 'echo hi' INT; sh -c 'kill -INT $PPID'; echo end)"):
+        for script in ("trap 'echo hi' INT; trap -p; kill -INT $$; echo end", "trap '' INT; trap - INT; trap -p", "(trap 'echo hi' INT; sh -c 'kill -INT $PPID'; echo end)"):
             with self.subTest(script=script):
                 ours = self.run_ignoring([str(SHELL), "--no-config"], script, "INT")
                 self.assertEqual(ours.stdout, self.run_ignoring([BASH], script, "INT").stdout)
+
+        # Bash itself dies here, though its programs still ignore the signal.
+        ours = self.run_ignoring([str(SHELL), "--no-config"], "trap - INT; trap -p; kill -INT $$; echo end", "INT")
+        self.assertEqual(ours.stdout, b"trap -- '' SIGINT\nend\n")
 
     def test_a_program_survives_a_signal_the_shell_inherited_as_ignored(self):
         # The same without /proc.
