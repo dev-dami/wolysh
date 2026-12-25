@@ -82,16 +82,61 @@ pub fn expandWord(
     out: *std.ArrayList([]const u8),
 ) Error!void {
     var ex = Expander{ .sh = sh, .arena = arena, .out = out, .mode = .command_word };
-    try ex.scan(word);
+    if (simpleWord(word)) |simple| switch (simple) {
+        .literal => |text| return out.append(arena, try arena.dupe(u8, text)),
+        .variable => |v| {
+            const p = try ex.namedParam(v.name);
+            if (v.quoted) return out.append(arena, try arena.dupe(u8, p.text));
+            try ex.emitParam(p, false);
+        },
+    } else try ex.scan(word);
     try ex.flush();
 }
 
 /// Expands a word to exactly one value: no splitting, no globbing, no escape
 /// markers left behind.
 pub fn expandLiteral(sh: *shell.Shell, arena: std.mem.Allocator, word: []const u8) Error![]const u8 {
-    var ex = Expander{ .sh = sh, .arena = arena, .mode = .literal };
+    return expandValue(sh, arena, word, false);
+}
+
+fn expandValue(sh: *shell.Shell, arena: std.mem.Allocator, word: []const u8, assignment: bool) Error![]const u8 {
+    var ex = Expander{ .sh = sh, .arena = arena, .mode = .literal, .assignment = assignment };
+    if (simpleWord(word)) |simple| switch (simple) {
+        .literal => |text| return arena.dupe(u8, text),
+        .variable => |v| return arena.dupe(u8, (try ex.namedParam(v.name)).text),
+    };
     try ex.scan(word);
     return ex.buf.items;
+}
+
+const SimpleWord = union(enum) {
+    literal: []const u8,
+    variable: struct { name: []const u8, quoted: bool },
+};
+
+/// Recognises a word that is only literal text, `$name` or `"$name"`, which
+/// needs none of the brace, tilde, quote and glob passes; null for any other.
+fn simpleWord(word: []const u8) ?SimpleWord {
+    if (word.len == 0) return null;
+    const last = word.len - 1;
+    if (word[0] == '\'' and last != 0) {
+        const inner = word[1..last];
+        return if (word[last] == '\'' and runEnd(inner, 0, "'") == inner.len) .{ .literal = inner } else null;
+    }
+    const quoted = word[0] == '"' and last != 0 and word[last] == '"';
+    const inner = if (quoted) word[1..last] else word;
+    if (inner.len > 1 and inner[0] == '$') {
+        const name = bareIdentifier(inner[1..]) orelse return null;
+        return .{ .variable = .{ .name = name, .quoted = quoted } };
+    }
+    const end = if (quoted)
+        runEnd(inner, 0, "\"\\$`")
+    else
+        // An extglob group needs a `(` and a bracket expression a `]`, so
+        // `[`, `!` and `+x` are literal. So is a lone `]`, which ends a test.
+        runEnd(word, 0, "~<>\\'\"$` \t\n\r{*?(]");
+    if (end == inner.len or (!quoted and word.len == 1 and word[0] == ']')) return .{ .literal = inner };
+    return null;
 }
 
 /// Expands a word to one glob pattern for `glob.matchSegment`: quoted parts
@@ -114,9 +159,7 @@ pub fn expandRegex(sh: *shell.Shell, arena: std.mem.Allocator, word: []const u8)
 /// `expandLiteral`, but `~` also expands after every unquoted `:`, so
 /// `PATH=~/bin:~/.local/bin` works.
 pub fn expandAssignment(sh: *shell.Shell, arena: std.mem.Allocator, word: []const u8) Error![]const u8 {
-    var ex = Expander{ .sh = sh, .arena = arena, .mode = .literal, .assignment = true };
-    try ex.scan(word);
-    return ex.buf.items;
+    return expandValue(sh, arena, word, true);
 }
 
 pub fn expandHereDoc(sh: *shell.Shell, arena: std.mem.Allocator, body: []const u8) Error![]const u8 {
@@ -245,7 +288,7 @@ pub const Expander = struct {
     pub const appendSplitRaw = fields_mod.appendSplitRaw;
     pub const appendExpanded = fields_mod.appendExpanded;
     pub const closeField = fields_mod.closeField;
-    pub const ifsSpec = fields_mod.ifsSpec;
+    pub const separators = fields_mod.separators;
     pub const flush = fields_mod.flush;
 
     /// Prints `wsh: <what>: <subject>` to the shell's standard error.
@@ -582,6 +625,7 @@ pub const Expander = struct {
     // --- parameters ---------------------------------------------------------
 
     pub const Param = param.Param;
+    const namedParam = param.namedParam;
     const expandSimple = param.expandSimple;
     const expandBraced = param.expandBraced;
     pub const emitParam = param.emitParam;
@@ -1345,6 +1389,63 @@ test "literal runs keep escapes, separators and patterns apart" {
     try testing.expectEqualStrings("a\\\"$b", try expandHereDoc(&sh, arena, "a\\\"\\$b"));
     try testing.expectEqualStrings("a\"$b", try expandLiteral(&sh, arena, "\"a\\\"\\$b\""));
     try testing.expectEqualStrings("\\a\\*b*", try expandPattern(&sh, arena, "\"a*\"b*"));
+}
+
+test "simple words keep every rule of the general path" {
+    var sh = try testShell();
+    defer sh.deinit();
+    var state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+
+    try sh.setEnv("HOME", "/h");
+    try sh.setVar("two", .{ .string = "a  b" });
+    try sh.setVar("star", .{ .string = "sr?" });
+    try sh.setVar("empty", .{ .string = "" });
+    try sh.setVar("arr", .{ .list = &.{ .{ .string = "x y" }, .{ .string = "z" } } });
+    try sh.bindNative("native", .{ .list = &.{ .{ .string = "x y" }, .{ .string = "z" } } });
+    try sh.setNameref("ref", "two");
+
+    // Variables: quoted is one field, unquoted is split and globbed.
+    try expectFields(&sh, arena, "$two", &.{ "a", "b" });
+    try expectFields(&sh, arena, "\"$two\"", &.{"a  b"});
+    try expectFields(&sh, arena, "$star", &.{"src"});
+    try expectFields(&sh, arena, "\"$star\"", &.{"sr?"});
+    try expectFields(&sh, arena, "$empty", &.{});
+    try expectFields(&sh, arena, "\"$empty\"", &.{""});
+    try expectFields(&sh, arena, "$missing", &.{});
+    try expectFields(&sh, arena, "\"$missing\"", &.{""});
+    try expectFields(&sh, arena, "\"$ref\"", &.{"a  b"});
+    try expectFields(&sh, arena, "\"$arr\"", &.{"x y"});
+    try expectFields(&sh, arena, "\"$native\"", &.{"x y z"});
+    try testing.expectEqualStrings("x y z", try expandLiteral(&sh, arena, "$native"));
+    sh.current_line = 7;
+    try expectFields(&sh, arena, "$LINENO", &.{"7"});
+    try sh.setVar("IFS", .{ .string = "7" });
+    try expectFields(&sh, arena, "a$LINENO", &.{"a"});
+    _ = sh.unsetVar("IFS");
+
+    // Words that look literal but are not, and the ones that are.
+    try expectFields(&sh, arena, "~", &.{"/h"});
+    try expectFields(&sh, arena, "x=~", &.{"x=/h"});
+    try expectFields(&sh, arena, "{a,b}", &.{ "a", "b" });
+    try expectFields(&sh, arena, "sr[c]", &.{"src"});
+    try expectFields(&sh, arena, "sr@(c)", &.{"src"});
+    try expectFields(&sh, arena, "\"a\"b\"", &.{"ab"});
+    try expectFields(&sh, arena, "'a'b'", &.{"ab"});
+    try expectFields(&sh, arena, "'a'\\''b'", &.{"a'b"});
+    try expectFields(&sh, arena, "\"\"", &.{""});
+    try expectFields(&sh, arena, "'~ {a,b} $two *'", &.{"~ {a,b} $two *"});
+    try expectFields(&sh, arena, "\"~ {a,b} *\"", &.{"~ {a,b} *"});
+    try expectFields(&sh, arena, "[", &.{"["});
+    try expectFields(&sh, arena, "]", &.{"]"});
+
+    sh.options.nounset = true;
+    sh.default_err = -1;
+    var fields: std.ArrayList([]const u8) = .empty;
+    try testing.expectError(error.UnboundVariable, expandWord(&sh, arena, "\"$missing\"", &fields));
+    try testing.expectError(error.UnboundVariable, expandWord(&sh, arena, "$missing", &fields));
+    try testing.expectError(error.UnboundVariable, expandAssignment(&sh, arena, "$missing"));
 }
 
 test {
