@@ -76,7 +76,8 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         return 0;
     }
 
-    var sh = Shell.init(gpa, init) catch {
+    var sh: Shell = undefined;
+    sh.init(gpa, init) catch {
         sys.writeStr(2, "wsh: cannot initialise the shell\n");
         return 1;
     };

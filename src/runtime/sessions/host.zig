@@ -71,7 +71,8 @@ pub fn host(gpa: std.mem.Allocator, ctl: i32, name: []const u8, cwd: []const u8,
     entries.append(setup, null) catch linux.exit(1);
     const block: [:null]const ?[*:0]const u8 = entries.items[0 .. entries.items.len - 1 :null];
 
-    var sh = Shell.init(gpa, .{ .environ = .{ .block = .{ .slice = block } }, .args = .{ .vector = &.{} } }) catch linux.exit(1);
+    var sh: Shell = undefined;
+    sh.init(gpa, .{ .environ = .{ .block = .{ .slice = block } }, .args = .{ .vector = &.{} } }) catch linux.exit(1);
     exec.install(&sh);
     sh.interactive = false;
     sh.job_control = false;
