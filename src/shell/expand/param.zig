@@ -74,9 +74,14 @@ pub const Param = struct {
 
 /// `$name`, `$1`, `$!` and the other unbraced forms.
 pub fn expandSimple(self: *Expander, name: []const u8, quoted: bool) Error!void {
+    try self.emitParam(try namedParam(self, name), quoted);
+}
+
+/// The value of an unbraced parameter, which `set -u` may reject.
+pub fn namedParam(self: *Expander, name: []const u8) Error!Param {
     const p = try self.resolve(name, null);
     try self.requireSet(p, .{ .name = name, .subscript = null });
-    try self.emitParam(p, quoted);
+    return p;
 }
 
 /// `${...}`; `Braced` lists the forms.
@@ -529,12 +534,10 @@ pub fn textOf(self: *Expander, v: value.Value) Error![]const u8 {
 }
 
 /// The first character of `IFS` that `"$*"` joins with.
-pub fn starSeparator(self: *Expander) []const u8 {
-    var seps: [64]u8 = undefined;
-    const ifs = self.ifsSpec(&seps);
-    if (!ifs.user_set) return " ";
-    if (ifs.seps.len == 0) return "";
-    const c = ifs.seps[0];
+pub fn starSeparator(self: *Expander) Error![]const u8 {
+    const seps = try self.separators();
+    if (seps.len == 0) return "";
+    const c = seps[0];
     return all_bytes[c .. @as(usize, c) + 1];
 }
 
