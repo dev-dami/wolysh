@@ -79,9 +79,7 @@ pub fn host(gpa: std.mem.Allocator, ctl: i32, name: []const u8, cwd: []const u8,
     // stops the command line instead of killing the session. SIGHUP is
     // ignored because `session kill` hangs up the whole process group.
     proc.shellSignals(&sh.interrupted);
-    var ignore = std.mem.zeroes(linux.Sigaction);
-    ignore.handler = .{ .handler = linux.SIG.IGN };
-    _ = linux.sigaction(.HUP, &ignore, null);
+    proc.setHandler(.HUP, linux.SIG.IGN);
     term.wake_fd = ctl;
 
     var tty: i32 = -1;

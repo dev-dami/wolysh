@@ -159,10 +159,8 @@ const Relay = struct {
 /// host, which hangs up its session, or when the daemon goes away.
 pub fn relay(channel: i32, master: i32, first: i32, stall_ms: i64) noreturn {
     proc.resetSignals();
-    var ignore = std.mem.zeroes(linux.Sigaction);
-    ignore.handler = .{ .handler = linux.SIG.IGN };
     // A client that vanishes mid-write must not take the relay with it.
-    _ = linux.sigaction(.PIPE, &ignore, null);
+    proc.setHandler(.PIPE, linux.SIG.IGN);
     // Out of the foreground group, so Ctrl-C on the terminal never hits it.
     sys.setpgid(0, 0);
     runs.keepOnly(&.{ channel, master, first });

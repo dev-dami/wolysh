@@ -75,7 +75,7 @@ fn spawnDaemon(ctx: Context) void {
         _ = sys.setsid();
         const grandchild = linux.fork();
         if (grandchild == 0) {
-            proc.resetSignals();
+            proc.defaultSignals();
             runs.keepOnly(&.{});
             state.nullStdio();
             _ = os.execSelf(argv, ctx.envp);
