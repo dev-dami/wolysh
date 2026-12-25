@@ -7,7 +7,7 @@
 <p align="center">
   <b>A developer-first shell, written in Zig.</b><br>
   Its own readable scripting language, Bash compatibility, and project tools built in.<br>
-  Now on macOS as well as Linux.
+  One small binary for macOS and Linux.
 </p>
 
 <p align="center">
@@ -24,6 +24,7 @@
   <a href="#how-fast">Benchmarks</a> ·
   <a href="docs/language.md">Language guide</a> ·
   <a href="docs/agent-workflows.md">Agent workflows</a> ·
+  <a href="#whats-next">What's next</a> ·
   <a href="CHANGELOG.md">Changelog</a>
 </p>
 
@@ -31,12 +32,27 @@
 
 ## Install
 
-macOS 13 or later (Apple silicon or Intel), or Linux x86_64. One binary, no
-dependencies. Paste this in a terminal (from fish, start `bash` first); it picks
-the build for your machine:
+macOS 13 or later (Apple silicon or Intel), or Linux x86_64:
 
 ```sh
-v=v0.9.0
+curl -fsSL https://raw.githubusercontent.com/dev-dami/wolysh/master/install.sh | sh
+```
+
+[The script](install.sh) checks the download and puts one binary in
+`~/.local/bin`. It changes nothing else.
+
+With `~/.local/bin` on your `PATH`, start it with `wsh` and get new releases with
+`wsh update`.
+
+<details>
+<summary>Install by hand</summary>
+
+Paste this in Bash or zsh. On a Mac, don't use a browser instead: the builds are
+not notarised by Apple, and macOS refuses to open one a browser downloaded.
+
+```sh
+v=$(curl -fsSLo /dev/null -w '%{url_effective}' https://github.com/dev-dami/wolysh/releases/latest)
+v=${v##*/}
 f=wolysh-$v-$(uname -sm | sed 's/Darwin /macos-/; s/Linux /linux-/')
 u=https://github.com/dev-dami/wolysh/releases/download/$v
 curl -fL -O "$u/$f.tar.gz" -O "$u/$f.tar.gz.sha256" &&
@@ -47,11 +63,7 @@ curl -fL -O "$u/$f.tar.gz" -O "$u/$f.tar.gz.sha256" &&
   ~/.local/bin/wsh
 ```
 
-With `~/.local/bin` on your `PATH`, start it with `wsh` and get new releases with
-`wsh update`.
-
-On a Mac, use the terminal rather than a browser: the builds are not notarised by
-Apple, and macOS refuses to open one a browser downloaded.
+</details>
 
 <details>
 <summary>Build from source</summary>
@@ -94,6 +106,12 @@ Bash and zsh reach your first command sooner on Linux: 2.4 and 3.1 ms, against
 See [every job and result](benchmarks/README.md), or run
 [the script](benchmarks/compare.py) yourself.
 
+## You see the mistake before Enter
+
+A command that doesn't exist is red. A pattern shows how many files it matches.
+
+![gerp is red and a pattern ending in .zg says no match; corrected to .zig it says 3 files, and grep turns green](assets/gifs/preview.gif)
+
 ## It finishes your command
 
 Grey text is a guess from your history, this project and what you just ran.
@@ -113,6 +131,13 @@ file, a command's options, and paths from their first letters.
 It only prints the hint. It never runs it.
 
 ![Four failures and their hints: gti suggests git, cd scirpts suggests scripts, a script without its executable bit gets the chmod command, and a taken port names the process holding it](assets/gifs/recover.gif)
+
+## You get the line back
+
+<kbd>Alt</kbd>+<kbd>R</kbd> brings back the line you just cancelled.
+<kbd>Ctrl</kbd>+<kbd>R</kbd> finds one from your history, ready to edit.
+
+![A cancelled git commit line returns with Alt+R and runs; then Ctrl+R finds git log --oneline --graph from "gra", and it shows the new commit](assets/gifs/rescue.gif)
 
 ## Short to type, clear to read
 
@@ -159,6 +184,50 @@ Same script, both shells, same bytes. [What still differs](docs/language.md#know
 **Keep a shell between calls**, with its directory and variables.
 
 ![A named session remembers cd src and a variable from one wsh session exec call to the next](assets/gifs/session.gif)
+
+## Keys worth knowing
+
+| Press | To |
+| --- | --- |
+| <kbd>→</kbd> | take the whole suggestion |
+| <kbd>Alt</kbd>+<kbd>F</kbd> | take its next word |
+| <kbd>Tab</kbd> | complete, or open the menu |
+| <kbd>Ctrl</kbd>+<kbd>R</kbd> | search your history |
+| <kbd>Alt</kbd>+<kbd>R</kbd> | bring back the line you cancelled |
+| <kbd>Alt</kbd>+<kbd>Enter</kbd> | add a line without running it |
+| <kbd>Ctrl</kbd>+<kbd>_</kbd> | undo |
+
+[All of them](docs/language.md#keys), and vi mode with `set -o vi`.
+
+## What's next
+
+| Release | What it brings |
+| --- | --- |
+| **0.10** | Grey text for build steps, `cargo` commands and git branches you have never typed. Today only <kbd>Tab</kbd> offers them |
+| **0.11** | Suggestions that say why, history you can search by folder, status or date, and a free port when yours is taken |
+| **0.12** | One list for all background work, with restarts, readiness checks and events |
+| **0.13** | Limits on what a command may do, and one versioned result format for agents |
+| **1.0** | Formats and extension points that stay stable |
+
+These are plans and may change. [What wolysh does today](docs/architecture/capabilities.md)
+lists what works and what's missing, and [the plan](docs/architecture/refactor-plan.md#releases)
+has the detail.
+
+## Inside
+
+Zig and its standard library, nothing else. The source is in layers, and a file
+may only use its own layer or a lower one. A test enforces that.
+
+| Layer | What it does |
+| --- | --- |
+| [`app`](src/app) | settings and updates |
+| [`interactive`](src/interactive) | line editor, menus, prompt, hints |
+| [`builtins`](src/builtins) | `cd`, `printf`, `out` and the rest |
+| [`context`](src/context), [`runtime`](src/runtime) | your project; background runs and sessions |
+| [`exec`](src/exec) | pipelines, redirections, functions, `parallel` |
+| [`shell`](src/shell) | variables, expansion, history |
+| [`lang`](src/lang), [`query`](src/query) | lexer and parser; the engine behind `out` |
+| [`base`](src/base) | system calls, files, processes |
 
 ## More
 
