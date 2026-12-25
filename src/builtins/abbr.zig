@@ -6,14 +6,11 @@
 //! nothing expands outside the interactive editor, as in fish.
 
 const std = @import("std");
+const common = @import("common.zig");
 const Ctx = @import("../exec/builtin.zig").Ctx;
 const quote = @import("../base/quote.zig");
 
 const Mode = enum { add, erase, list, query };
-
-fn lessThan(_: void, a: []const u8, b: []const u8) bool {
-    return std.mem.lessThan(u8, a, b);
-}
 
 pub fn run(ctx: Ctx) u8 {
     var mode: ?Mode = null;
@@ -110,7 +107,7 @@ fn list(ctx: Ctx) u8 {
     var names: std.ArrayList([]const u8) = .empty;
     var it = ctx.sh.abbrs.keyIterator();
     while (it.next()) |key| names.append(arena, key.*) catch return 1;
-    std.mem.sort([]const u8, names.items, {}, lessThan);
+    common.sortNames(names.items);
     var out: std.ArrayList(u8) = .empty;
     for (names.items) |name| {
         // `--` so a name such as `-g` replays as a name, not an option.

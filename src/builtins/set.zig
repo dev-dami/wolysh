@@ -1,6 +1,7 @@
 //! `set`: shell options, the positional parameters and the variable listing.
 
 const std = @import("std");
+const common = @import("common.zig");
 const Ctx = @import("../exec/builtin.zig").Ctx;
 const shellmod = @import("../shell/shell.zig");
 const quote = @import("../base/quote.zig");
@@ -109,10 +110,6 @@ fn listOptions(ctx: Ctx, table: bool) void {
     ctx.out(out.items);
 }
 
-fn lessThan(_: void, a: []const u8, b: []const u8) bool {
-    return std.mem.order(u8, a, b) == .lt;
-}
-
 /// Bare `set`: every shell and environment variable as `NAME=value`, sorted
 /// and quoted so the output can be read back.
 fn listVariables(ctx: Ctx) u8 {
@@ -124,7 +121,7 @@ fn listVariables(ctx: Ctx) u8 {
     while (env_it.next()) |entry| {
         if (!sh.hasVar(entry.key_ptr.*)) names.append(sh.gpa, entry.key_ptr.*) catch return outOfMemory(ctx);
     }
-    std.mem.sort([]const u8, names.items, {}, lessThan);
+    common.sortNames(names.items);
 
     var out: std.ArrayList(u8) = .empty;
     defer out.deinit(sh.gpa);

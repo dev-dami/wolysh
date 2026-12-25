@@ -4,6 +4,7 @@
 const std = @import("std");
 const os = @import("../base/os.zig");
 const linux = os.linux;
+const common = @import("common.zig");
 const Ctx = @import("../exec/builtin.zig").Ctx;
 const shellmod = @import("../shell/shell.zig");
 const proc = @import("../base/proc.zig");
@@ -62,11 +63,7 @@ pub fn run(ctx: Ctx) u8 {
             switch (letter) {
                 'l' => list = true,
                 'p' => print = true,
-                else => {
-                    ctx.errFmt("wsh: trap: -{c}: invalid option\n", .{letter});
-                    ctx.err(usage);
-                    return 2;
-                },
+                else => return common.badOption(ctx, "trap", letter, usage),
             }
         }
     }

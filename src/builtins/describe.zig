@@ -9,6 +9,7 @@ const exports = @import("exports.zig");
 const autoload = @import("../shell/autoload.zig");
 const reserved = @import("../lang/keywords.zig");
 
+const common = @import("common.zig");
 const Ctx = builtins.Ctx;
 const Allocator = std.mem.Allocator;
 const isKeyword = reserved.isKeyword;
@@ -121,9 +122,7 @@ pub fn typeBuiltin(ctx: Ctx) u8 {
         switch (parser.next()) {
             .end => break,
             .invalid, .missing => |c| {
-                ctx.errFmt("wsh: type: -{c}: invalid option\n", .{c});
-                ctx.err("wsh: type: usage: type [-afptP] name [name ...]\n");
-                return 2;
+                return common.badOption(ctx, "type", c, "wsh: type: usage: type [-afptP] name [name ...]\n");
             },
             .option => |c| switch (c) {
                 'a' => how.all = true,
@@ -176,9 +175,7 @@ pub fn commandBuiltin(ctx: Ctx) u8 {
         switch (parser.next()) {
             .end => break,
             .invalid, .missing => |c| {
-                ctx.errFmt("wsh: command: -{c}: invalid option\n", .{c});
-                ctx.err("wsh: command: usage: command [-pVv] command [arg ...]\n");
-                return 2;
+                return common.badOption(ctx, "command", c, "wsh: command: usage: command [-pVv] command [arg ...]\n");
             },
             .option => |c| switch (c) {
                 'p' => use_standard_path = true,
@@ -241,9 +238,7 @@ pub fn hashBuiltin(ctx: Ctx) u8 {
         switch (parser.next()) {
             .end => break,
             .invalid => |c| {
-                ctx.errFmt("wsh: hash: -{c}: invalid option\n", .{c});
-                ctx.err(hash_usage);
-                return 2;
+                return common.badOption(ctx, "hash", c, hash_usage);
             },
             .missing => |c| {
                 ctx.errFmt("wsh: hash: -{c}: option requires an argument\n", .{c});

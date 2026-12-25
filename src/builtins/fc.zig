@@ -5,6 +5,7 @@
 
 const std = @import("std");
 const linux = @import("../base/os.zig").linux;
+const common = @import("common.zig");
 const Ctx = @import("../exec/builtin.zig").Ctx;
 const options = @import("options.zig");
 const sys = @import("../base/sys.zig");
@@ -57,9 +58,7 @@ pub fn run(ctx: Ctx) u8 {
         switch (parser.next()) {
             .end => break,
             .invalid => |c| {
-                ctx.errFmt("wsh: fc: -{c}: invalid option\n", .{c});
-                ctx.err(usage);
-                return 2;
+                return common.badOption(ctx, "fc", c, usage);
             },
             .missing => |c| {
                 ctx.errFmt("wsh: fc: -{c}: option requires an argument\n", .{c});

@@ -1,6 +1,7 @@
 //! `jobs` and `disown`.
 
 const std = @import("std");
+const common = @import("common.zig");
 const Ctx = @import("../exec/builtin.zig").Ctx;
 const options = @import("options.zig");
 const jobs = @import("../shell/jobs.zig");
@@ -51,9 +52,7 @@ pub fn jobsBuiltin(ctx: Ctx) u8 {
         switch (parser.next()) {
             .end => break,
             .invalid, .missing => |c| {
-                ctx.errFmt("wsh: jobs: -{c}: invalid option\n", .{c});
-                ctx.err("wsh: jobs: usage: jobs [-lnprs] [jobspec ...]\n");
-                return 2;
+                return common.badOption(ctx, "jobs", c, "wsh: jobs: usage: jobs [-lnprs] [jobspec ...]\n");
             },
             .option => |c| switch (c) {
                 'l' => format = .long,
@@ -130,9 +129,7 @@ pub fn disownBuiltin(ctx: Ctx) u8 {
         switch (parser.next()) {
             .end => break,
             .invalid, .missing => |c| {
-                ctx.errFmt("wsh: disown: -{c}: invalid option\n", .{c});
-                ctx.err("wsh: disown: usage: disown [-h] [-ar] [jobspec ... | pid ...]\n");
-                return 2;
+                return common.badOption(ctx, "disown", c, "wsh: disown: usage: disown [-h] [-ar] [jobspec ... | pid ...]\n");
             },
             .option => |c| switch (c) {
                 'a' => every = true,
