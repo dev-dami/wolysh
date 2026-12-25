@@ -169,95 +169,113 @@ const Printer = struct {
                 i += 1;
                 continue;
             }
-
-            var spec = Spec{};
-            while (i < text.len) : (i += 1) {
-                switch (text[i]) {
-                    '-' => spec.left = true,
-                    '+' => spec.plus = true,
-                    ' ' => spec.space = true,
-                    '#' => spec.alt = true,
-                    '0' => spec.zero = true,
-                    else => break,
-                }
+            const spec = self.parseSpec(text, &i);
+            switch (try self.convert(spec, text, &i)) {
+                .done => {},
+                else => |outcome| return outcome,
             }
+        }
+        return .done;
+    }
+
+    /// The flags, width and precision after a `%`; `*` takes them from the
+    /// arguments. Length modifiers (`l`, `h`, ...) are skipped.
+    fn parseSpec(self: *Printer, text: []const u8, at: *usize) Spec {
+        var i = at.*;
+        defer at.* = i;
+        var spec = Spec{};
+        while (i < text.len) : (i += 1) {
+            switch (text[i]) {
+                '-' => spec.left = true,
+                '+' => spec.plus = true,
+                ' ' => spec.space = true,
+                '#' => spec.alt = true,
+                '0' => spec.zero = true,
+                else => break,
+            }
+        }
+        if (i < text.len and text[i] == '*') {
+            i += 1;
+            const width = self.signedArg();
+            if (width < 0) spec.left = true;
+            spec.width = @intCast(@min(@abs(width), std.math.maxInt(u32)));
+        } else {
+            spec.width = readCount(text, &i);
+        }
+        if (i < text.len and text[i] == '.') {
+            i += 1;
             if (i < text.len and text[i] == '*') {
                 i += 1;
-                const width = self.signedArg();
-                if (width < 0) spec.left = true;
-                spec.width = @intCast(@min(@abs(width), std.math.maxInt(u32)));
+                const precision = self.signedArg();
+                spec.precision = if (precision < 0) null else @intCast(@min(precision, std.math.maxInt(u32)));
             } else {
-                spec.width = readCount(text, &i);
+                spec.precision = readCount(text, &i);
             }
-            if (i < text.len and text[i] == '.') {
-                i += 1;
-                if (i < text.len and text[i] == '*') {
-                    i += 1;
-                    const precision = self.signedArg();
-                    spec.precision = if (precision < 0) null else @intCast(@min(precision, std.math.maxInt(u32)));
-                } else {
-                    spec.precision = readCount(text, &i);
-                }
-            }
-            while (i < text.len and std.mem.indexOfScalar(u8, "hlLjzt", text[i]) != null) i += 1;
-            if (i >= text.len) {
-                self.ctx.err("wsh: printf: `%': missing format character\n");
-                return .fail;
-            }
+        }
+        while (i < text.len and std.mem.indexOfScalar(u8, "hlLjzt", text[i]) != null) i += 1;
+        return spec;
+    }
 
-            const conversion = text[i];
-            i += 1;
-            switch (conversion) {
-                'd', 'i' => {
-                    const n = self.signedArg();
-                    const negative = n < 0;
-                    try self.integer(spec, @abs(n), negative, 10, false, true);
-                },
-                'o' => try self.integer(spec, self.unsignedArg(), false, 8, false, false),
-                'u' => try self.integer(spec, self.unsignedArg(), false, 10, false, false),
-                'x' => try self.integer(spec, self.unsignedArg(), false, 16, false, false),
-                'X' => try self.integer(spec, self.unsignedArg(), false, 16, true, false),
-                'c' => {
-                    const arg = self.takeArg() orelse "";
-                    const byte: []const u8 = if (arg.len == 0) "\x00" else arg[0..1];
-                    try self.pad(spec, "", byte, false);
-                },
-                's' => {
-                    const arg = self.takeArg() orelse "";
-                    try self.pad(spec, "", truncate(arg, spec.precision), false);
-                },
-                'b' => {
-                    var expanded: std.ArrayList(u8) = .empty;
-                    const stop = try expandEscapes(self.arena, &expanded, self.takeArg() orelse "", self.ctx);
-                    try self.pad(spec, "", truncate(expanded.items, spec.precision), false);
-                    if (stop) return .stop;
-                },
-                'q' => {
-                    var quoted: std.ArrayList(u8) = .empty;
-                    try quote(self.arena, &quoted, self.takeArg() orelse "");
-                    try self.pad(spec, "", truncate(quoted.items, spec.precision), false);
-                },
-                'e', 'E', 'f', 'F', 'g', 'G', 'a', 'A' => try self.float(spec, conversion, self.floatArg()),
-                '(' => {
-                    const close = std.mem.indexOfScalarPos(u8, text, i, ')') orelse {
-                        self.ctx.err("wsh: printf: `(': missing closing parenthesis\n");
-                        return .fail;
-                    };
-                    if (close + 1 >= text.len or text[close + 1] != 'T') {
-                        self.ctx.err("wsh: printf: `(': time conversions are written %(format)T\n");
-                        return .fail;
-                    }
-                    const time_format = text[i..close];
-                    i = close + 2;
-                    var stamp: ?[]const u8 = null;
-                    try self.time(spec, time_format, &stamp);
-                    if (stamp == null) return .fail;
-                },
-                else => {
-                    self.ctx.errFmt("wsh: printf: `{c}': invalid format character\n", .{conversion});
+    /// The conversion character at `at` and what it prints.
+    fn convert(self: *Printer, spec: Spec, text: []const u8, at: *usize) Allocator.Error!Outcome {
+        var i = at.*;
+        defer at.* = i;
+        if (i >= text.len) {
+            self.ctx.err("wsh: printf: `%': missing format character\n");
+            return .fail;
+        }
+        const conversion = text[i];
+        i += 1;
+        switch (conversion) {
+            'd', 'i' => {
+                const n = self.signedArg();
+                const negative = n < 0;
+                try self.integer(spec, @abs(n), negative, 10, false, true);
+            },
+            'o' => try self.integer(spec, self.unsignedArg(), false, 8, false, false),
+            'u' => try self.integer(spec, self.unsignedArg(), false, 10, false, false),
+            'x' => try self.integer(spec, self.unsignedArg(), false, 16, false, false),
+            'X' => try self.integer(spec, self.unsignedArg(), false, 16, true, false),
+            'c' => {
+                const arg = self.takeArg() orelse "";
+                const byte: []const u8 = if (arg.len == 0) "\x00" else arg[0..1];
+                try self.pad(spec, "", byte, false);
+            },
+            's' => {
+                const arg = self.takeArg() orelse "";
+                try self.pad(spec, "", truncate(arg, spec.precision), false);
+            },
+            'b' => {
+                var expanded: std.ArrayList(u8) = .empty;
+                const stop = try expandEscapes(self.arena, &expanded, self.takeArg() orelse "", self.ctx);
+                try self.pad(spec, "", truncate(expanded.items, spec.precision), false);
+                if (stop) return .stop;
+            },
+            'q' => {
+                var quoted: std.ArrayList(u8) = .empty;
+                try quote(self.arena, &quoted, self.takeArg() orelse "");
+                try self.pad(spec, "", truncate(quoted.items, spec.precision), false);
+            },
+            'e', 'E', 'f', 'F', 'g', 'G', 'a', 'A' => try self.float(spec, conversion, self.floatArg()),
+            '(' => {
+                const close = std.mem.indexOfScalarPos(u8, text, i, ')') orelse {
+                    self.ctx.err("wsh: printf: `(': missing closing parenthesis\n");
                     return .fail;
-                },
-            }
+                };
+                if (close + 1 >= text.len or text[close + 1] != 'T') {
+                    self.ctx.err("wsh: printf: `(': time conversions are written %(format)T\n");
+                    return .fail;
+                }
+                const time_format = text[i..close];
+                i = close + 2;
+                var stamp: ?[]const u8 = null;
+                try self.time(spec, time_format, &stamp);
+                if (stamp == null) return .fail;
+            },
+            else => {
+                self.ctx.errFmt("wsh: printf: `{c}': invalid format character\n", .{conversion});
+                return .fail;
+            },
         }
         return .done;
     }

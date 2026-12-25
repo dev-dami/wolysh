@@ -7,6 +7,7 @@ const jobs = @import("../shell/jobs.zig");
 const builtins = @import("../exec/builtin.zig");
 const testShell = @import("../testing.zig").shell;
 
+const common = @import("common.zig");
 const Ctx = builtins.Ctx;
 const testing = std.testing;
 
@@ -146,148 +147,156 @@ fn waitJob(ctx: Ctx, job: *jobs.Job) u8 {
     return status;
 }
 
+/// What `wait` options left: `-n`, the `-p` variable and where the ids start.
+const WaitArgs = struct {
+    next: bool = false,
+    pid_var: ?[]const u8 = null,
+    first: usize = 1,
+};
+
+/// `-n` returns the next job to finish; `-p VAR` stores the pid it waited
+/// for; `-f` waits for termination, which is what plain `wait` does here.
+/// Null once an error has been reported (the status is in `status`).
+fn parseWaitArgs(ctx: Ctx, status: *u8) ?WaitArgs {
+    var parsed: WaitArgs = .{};
+    while (parsed.first < ctx.argv.len) {
+        const arg = ctx.argv[parsed.first];
+        if (std.mem.eql(u8, arg, "--")) {
+            parsed.first += 1;
+            break;
+        }
+        if (arg.len < 2 or arg[0] != '-') break;
+        parsed.first += 1;
+        for (arg[1..], 0..) |flag, at| switch (flag) {
+            'n' => parsed.next = true,
+            'f' => {},
+            'p' => {
+                if (at + 2 < arg.len) {
+                    parsed.pid_var = arg[at + 2 ..];
+                } else if (parsed.first < ctx.argv.len) {
+                    parsed.pid_var = ctx.argv[parsed.first];
+                    parsed.first += 1;
+                } else {
+                    ctx.err("wsh: wait: -p: option requires an argument\n");
+                    status.* = 2;
+                    return null;
+                }
+                break;
+            },
+            else => {
+                status.* = common.badOption(ctx, "wait", flag, "wait: usage: wait [-fn] [-p var] [id ...]\n");
+                return null;
+            },
+        };
+    }
+    if (parsed.pid_var) |name| {
+        if (!validName(name)) {
+            ctx.errFmt("wsh: wait: `{s}': not a valid identifier\n", .{name});
+            status.* = 2;
+            return null;
+        }
+        _ = ctx.sh.unsetVar(name);
+    }
+    return parsed;
+}
+
+/// `wait -n [id ...]`: the status of the next of those jobs (any job without
+/// ids) to finish, 127 when none is left.
+fn waitNext(ctx: Ctx, specs: []const []const u8, pid_var: ?[]const u8) u8 {
+    var selected: std.ArrayList(u32) = .empty;
+    const arena = ctx.sh.scratch();
+    for (specs) |spec| {
+        const job = if (isDigits(spec)) blk: {
+            const number = std.fmt.parseInt(i32, spec, 10) catch break :blk null;
+            if (number <= 0) break :blk null;
+            break :blk jobForPid(ctx, number) orelse ctx.sh.jobs.findById(@intCast(number));
+        } else resolveJob(ctx, spec);
+        if (job == null) {
+            ctx.errFmt("wsh: wait: {s}: no such job\n", .{spec});
+            return 127;
+        }
+        selected.append(arena, job.?.id) catch return 1;
+    }
+    while (true) {
+        ctx.sh.reapJobs();
+        var running = false;
+        for (ctx.sh.jobs.jobs.items) |*job| {
+            if (selected.items.len != 0 and std.mem.indexOfScalar(u32, selected.items, job.id) == null) continue;
+            if (job.state == .running) running = true;
+            // A job already reported (by `wait %N` earlier on a script's
+            // line) is skipped, as Bash skips notified jobs.
+            if (job.state != .done or job.notified) continue;
+            const status = job.status;
+            if (pid_var) |name| ctx.sh.setVar(name, .{ .int = job.last_pid }) catch {};
+            const job_index = ctx.sh.jobs.indexOf(job).?;
+            ctx.sh.jobs.removeAt(ctx.sh.gpa, job_index);
+            return status;
+        }
+        if (!running) return 127;
+        if (!ctx.sh.waitJobEvent()) return if (ctx.sh.interrupted) 130 else 127;
+    }
+}
+
+/// A bare `wait` discards the statuses of every finished job, as Bash does
+/// (POSIX allows it): `wait $pid` afterwards reports 127. A non-interactive
+/// shell keeps the `$!` job, unless it had already been reported, so
+/// `wait $!` still works.
+fn waitAll(ctx: Ctx) u8 {
+    for (ctx.sh.jobs.jobs.items) |*job| {
+        const reported = job.notified;
+        _ = finishJob(ctx, job);
+        if (job.state != .done) continue;
+        // A job a signal killed has had its notice and goes, as in Bash.
+        job.notified = ctx.sh.interactive or reported or job.signal != null or job.last_pid != ctx.sh.last_bg_pid;
+    }
+    ctx.sh.jobs.sweepNow(ctx.sh.gpa);
+    ctx.sh.jobs.forgetFinished();
+    return 0;
+}
+
+/// `wait NUMBER`: a bare number is always a pid (a job's or a raw child's),
+/// never a job id: that takes `%N`, as in Bash.
+fn waitNumber(ctx: Ctx, spec: []const u8, pid_var: ?[]const u8) u8 {
+    const number = std.fmt.parseInt(i32, spec, 10) catch {
+        ctx.errFmt("wsh: wait: {s}: no such job\n", .{spec});
+        return 127;
+    };
+    if (number <= 0) {
+        ctx.errFmt("wsh: wait: {s}: not a child of this shell\n", .{spec});
+        return 127;
+    }
+    if (pid_var) |name| ctx.sh.setVar(name, .{ .int = number }) catch {};
+    if (jobForPid(ctx, number)) |job| return waitJob(ctx, job);
+    // Bash does not wait for a disowned job's process: 0 at once.
+    if (std.mem.indexOfScalar(i32, ctx.sh.jobs.disowned.items, number) != null) return 0;
+    if (ctx.sh.jobs.finishedStatus(number)) |remembered| return remembered;
+    if (proc.waitPid(number, 0)) |st| return st.exitCode();
+    ctx.errFmt("wsh: wait: pid {d} is not a child of this shell\n", .{number});
+    return 127;
+}
+
 pub fn builtinWait(ctx: Ctx) u8 {
     ctx.sh.reapJobs();
     // A finished job stays until something forks or a `wait` reports it, as
     // in Bash: `wait -n %1; wait %2` still finds job 2's status. The forks
     // that drop jobs (`reapForCommandString`) cover `sleep 1; wait %1`.
-
-    // `-n` returns the next job to finish; `-p VAR` stores the pid it waited
-    // for; `-f` waits for termination, which is what plain `wait` does here.
-    var next = false;
-    var pid_var: ?[]const u8 = null;
-    var index: usize = 1;
-    while (index < ctx.argv.len) {
-        const arg = ctx.argv[index];
-        if (std.mem.eql(u8, arg, "--")) {
-            index += 1;
-            break;
-        }
-        if (arg.len < 2 or arg[0] != '-') break;
-        index += 1;
-        for (arg[1..], 0..) |flag, at| switch (flag) {
-            'n' => next = true,
-            'f' => {},
-            'p' => {
-                if (at + 2 < arg.len) {
-                    pid_var = arg[at + 2 ..];
-                } else if (index < ctx.argv.len) {
-                    pid_var = ctx.argv[index];
-                    index += 1;
-                } else {
-                    ctx.err("wsh: wait: -p: option requires an argument\n");
-                    return 2;
-                }
-                break;
-            },
-            else => {
-                ctx.errFmt("wsh: wait: -{c}: invalid option\nwait: usage: wait [-fn] [-p var] [id ...]\n", .{flag});
-                return 2;
-            },
-        };
-    }
-    if (pid_var) |name| {
-        if (!validName(name)) {
-            ctx.errFmt("wsh: wait: `{s}': not a valid identifier\n", .{name});
-            return 2;
-        }
-        _ = ctx.sh.unsetVar(name);
-    }
-
-    if (next) {
-        var selected: std.ArrayList(u32) = .empty;
-        const arena = ctx.sh.scratch();
-        for (ctx.argv[index..]) |spec| {
-            const job = if (isDigits(spec)) blk: {
-                const number = std.fmt.parseInt(i32, spec, 10) catch break :blk null;
-                if (number <= 0) break :blk null;
-                break :blk jobForPid(ctx, number) orelse ctx.sh.jobs.findById(@intCast(number));
-            } else resolveJob(ctx, spec);
-            if (job == null) {
-                ctx.errFmt("wsh: wait: {s}: no such job\n", .{spec});
-                return 127;
-            }
-            selected.append(arena, job.?.id) catch return 1;
-        }
-        while (true) {
-            ctx.sh.reapJobs();
-            var running = false;
-            for (ctx.sh.jobs.jobs.items) |*job| {
-                if (selected.items.len != 0 and std.mem.indexOfScalar(u32, selected.items, job.id) == null) continue;
-                if (job.state == .running) running = true;
-                // A job already reported (by `wait %N` earlier on a script's
-                // line) is skipped, as Bash skips notified jobs.
-                if (job.state != .done or job.notified) continue;
-                const status = job.status;
-                if (pid_var) |name| ctx.sh.setVar(name, .{ .int = job.last_pid }) catch {};
-                const job_index = ctx.sh.jobs.indexOf(job).?;
-                ctx.sh.jobs.removeAt(ctx.sh.gpa, job_index);
-                return status;
-            }
-            if (!running) return 127;
-            if (!ctx.sh.waitJobEvent()) return if (ctx.sh.interrupted) 130 else 127;
-        }
-    }
-
-    if (index >= ctx.argv.len) {
-        // A bare `wait` discards the statuses of every finished job, as Bash
-        // does (POSIX allows it): `wait $pid` afterwards reports 127. A
-        // non-interactive shell keeps the `$!` job, unless it had already
-        // been reported, so `wait $!` still works.
-        for (ctx.sh.jobs.jobs.items) |*job| {
-            const reported = job.notified;
-            _ = finishJob(ctx, job);
-            if (job.state != .done) continue;
-            // A job a signal killed has had its notice and goes, as in Bash.
-            job.notified = ctx.sh.interactive or reported or job.signal != null or job.last_pid != ctx.sh.last_bg_pid;
-        }
-        ctx.sh.jobs.sweepNow(ctx.sh.gpa);
-        ctx.sh.jobs.forgetFinished();
-        return 0;
-    }
-
     var status: u8 = 0;
-    while (index < ctx.argv.len) : (index += 1) {
-        const spec = ctx.argv[index];
+    const args = parseWaitArgs(ctx, &status) orelse return status;
+    const specs = ctx.argv[args.first..];
+    if (args.next) return waitNext(ctx, specs, args.pid_var);
+    if (specs.len == 0) return waitAll(ctx);
 
-        // A bare number is always a pid (a job's or a raw child's), never a
-        // job id: that takes `%N`, as in Bash.
+    for (specs) |spec| {
         if (isDigits(spec)) {
-            const number = std.fmt.parseInt(i32, spec, 10) catch {
-                ctx.errFmt("wsh: wait: {s}: no such job\n", .{spec});
-                status = 127;
-                continue;
-            };
-            if (number <= 0) {
-                ctx.errFmt("wsh: wait: {s}: not a child of this shell\n", .{spec});
-                status = 127;
-                continue;
-            }
-            if (pid_var) |name| ctx.sh.setVar(name, .{ .int = number }) catch {};
-            if (jobForPid(ctx, number)) |job| {
-                status = waitJob(ctx, job);
-                continue;
-            }
-            if (std.mem.indexOfScalar(i32, ctx.sh.jobs.disowned.items, number) != null) {
-                // Bash does not wait for a disowned job's process: 0 at once.
-                status = 0;
-            } else if (ctx.sh.jobs.finishedStatus(number)) |remembered| {
-                status = remembered;
-            } else if (proc.waitPid(number, 0)) |st| {
-                status = st.exitCode();
-            } else {
-                ctx.errFmt("wsh: wait: pid {d} is not a child of this shell\n", .{number});
-                status = 127;
-            }
+            status = waitNumber(ctx, spec, args.pid_var);
             continue;
         }
-
         const job = resolveJob(ctx, spec) orelse {
             ctx.errFmt("wsh: wait: {s}: no such job\n", .{spec});
             status = 127;
             continue;
         };
-        if (pid_var) |name| ctx.sh.setVar(name, .{ .int = job.last_pid }) catch {};
+        if (args.pid_var) |name| ctx.sh.setVar(name, .{ .int = job.last_pid }) catch {};
         status = waitJob(ctx, job);
     }
     // A script keeps the jobs it waited for until the line ends (`runList`

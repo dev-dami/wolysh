@@ -6,6 +6,7 @@ const options = @import("options.zig");
 const reserved = @import("../lang/keywords.zig");
 const out = @import("out.zig");
 
+const common = @import("common.zig");
 const Ctx = builtins.Ctx;
 
 const overview =
@@ -126,14 +127,30 @@ fn forEachTopic(context: anytype, comptime visit: fn (@TypeOf(context), Topic) v
     for (executor_summaries) |entry| visit(context, .{ .name = entry[0], .summary = entry[1] });
 }
 
-/// `*` and `?` wildcards, enough for `help 'r*'`.
+/// `*` and `?` wildcards, enough for `help 'r*'`. A `*` that fails to match
+/// is retried one name byte further on, with no recursion, so a long pattern
+/// cannot overflow the stack.
 fn wildcard(pattern: []const u8, name: []const u8) bool {
-    if (pattern.len == 0) return name.len == 0;
-    return switch (pattern[0]) {
-        '*' => wildcard(pattern[1..], name) or (name.len != 0 and wildcard(pattern, name[1..])),
-        '?' => name.len != 0 and wildcard(pattern[1..], name[1..]),
-        else => name.len != 0 and name[0] == pattern[0] and wildcard(pattern[1..], name[1..]),
-    };
+    var p: usize = 0;
+    var n: usize = 0;
+    var star: ?usize = null;
+    var resume_at: usize = 0;
+    while (n < name.len) {
+        if (p < pattern.len and pattern[p] == '*') {
+            star = p;
+            resume_at = n;
+            p += 1;
+        } else if (p < pattern.len and (pattern[p] == '?' or pattern[p] == name[n])) {
+            p += 1;
+            n += 1;
+        } else if (star) |at| {
+            p = at + 1;
+            resume_at += 1;
+            n = resume_at;
+        } else return false;
+    }
+    while (p < pattern.len and pattern[p] == '*') p += 1;
+    return p == pattern.len;
 }
 
 const Style = enum { full, short, description };
@@ -174,9 +191,7 @@ pub fn run(ctx: Ctx) u8 {
         switch (parser.next()) {
             .end => break,
             .invalid, .missing => |c| {
-                ctx.errFmt("wsh: help: -{c}: invalid option\n", .{c});
-                ctx.err("wsh: help: usage: help [-ds] [pattern ...]\n");
-                return 2;
+                return common.badOption(ctx, "help", c, "wsh: help: usage: help [-ds] [pattern ...]\n");
             },
             .option => |c| switch (c) {
                 'd' => style = .description,
@@ -220,4 +235,6 @@ test "wildcards match help topics" {
     try std.testing.expect(wildcard("r*", "readarray"));
     try std.testing.expect(wildcard("?d", "cd"));
     try std.testing.expect(!wildcard("r*", "printf"));
+    try std.testing.expect(wildcard("*a*r*y", "readarray"));
+    try std.testing.expect(!wildcard("*" ** 200000 ++ "z", "readarray"));
 }
