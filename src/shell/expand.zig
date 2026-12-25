@@ -32,6 +32,7 @@ const decodeAnsiC = scan.decodeAnsiC;
 const findClosingDouble = scan.findClosingDouble;
 const findMatching = scan.findMatching;
 const findClosingBacktick = scan.findClosingBacktick;
+const runEnd = scan.runEnd;
 const max_brace_depth = brace.max_brace_depth;
 const max_brace_values = brace.max_brace_values;
 const BraceGroup = brace.BraceGroup;
@@ -90,7 +91,7 @@ pub fn expandWord(
 pub fn expandLiteral(sh: *shell.Shell, arena: std.mem.Allocator, word: []const u8) Error![]const u8 {
     var ex = Expander{ .sh = sh, .arena = arena, .mode = .literal };
     try ex.scan(word);
-    return arena.dupe(u8, ex.buf.items);
+    return ex.buf.items;
 }
 
 /// Expands a word to one glob pattern for `glob.matchSegment`: quoted parts
@@ -98,7 +99,7 @@ pub fn expandLiteral(sh: *shell.Shell, arena: std.mem.Allocator, word: []const u
 pub fn expandPattern(sh: *shell.Shell, arena: std.mem.Allocator, word: []const u8) Error![]const u8 {
     var ex = Expander{ .sh = sh, .arena = arena, .mode = .pattern };
     try ex.scan(word);
-    return arena.dupe(u8, ex.buf.items);
+    return ex.buf.items;
 }
 
 /// Expands the right side of `=~` to one extended regular expression in which
@@ -106,7 +107,7 @@ pub fn expandPattern(sh: *shell.Shell, arena: std.mem.Allocator, word: []const u
 pub fn expandRegex(sh: *shell.Shell, arena: std.mem.Allocator, word: []const u8) Error![]const u8 {
     var ex = Expander{ .sh = sh, .arena = arena, .mode = .regex };
     try ex.scan(word);
-    return arena.dupe(u8, ex.buf.items);
+    return ex.buf.items;
 }
 
 /// Expands the value of a `NAME=value` assignment to one value. Like
@@ -115,13 +116,13 @@ pub fn expandRegex(sh: *shell.Shell, arena: std.mem.Allocator, word: []const u8)
 pub fn expandAssignment(sh: *shell.Shell, arena: std.mem.Allocator, word: []const u8) Error![]const u8 {
     var ex = Expander{ .sh = sh, .arena = arena, .mode = .literal, .assignment = true };
     try ex.scan(word);
-    return arena.dupe(u8, ex.buf.items);
+    return ex.buf.items;
 }
 
 pub fn expandHereDoc(sh: *shell.Shell, arena: std.mem.Allocator, body: []const u8) Error![]const u8 {
     var ex = Expander{ .sh = sh, .arena = arena, .mode = .literal };
-    try ex.scanHereDoc(body);
-    return arena.dupe(u8, ex.buf.items);
+    try ex.scanQuoted(body, "$`\\");
+    return ex.buf.items;
 }
 
 /// Expands a whole command's words into a flat argument list.
@@ -368,10 +369,12 @@ pub const Expander = struct {
                     // operand, where it separates fields.
                     if (isSpaceByte(c) and self.mode == .command_word) {
                         try self.flush();
-                    } else {
-                        try self.appendRaw(word[i .. i + 1]);
+                        i += 1;
+                        continue;
                     }
-                    i += 1;
+                    const end = runEnd(word, i + 1, "~<>\\'\"$` \t\n\r");
+                    try self.appendRaw(word[i..end]);
+                    i = end;
                 },
             }
         }
@@ -405,53 +408,25 @@ pub const Expander = struct {
     }
 
     pub fn scanDouble(self: *Expander, content: []const u8) Error!void {
-        var i: usize = 0;
-        while (i < content.len) {
-            const c = content[i];
-            if (c == '\\' and i + 1 < content.len) {
-                switch (content[i + 1]) {
-                    '$', '"', '\\', '`' => {
-                        try self.appendQuoted(content[i + 1 .. i + 2]);
-                        i += 2;
-                    },
-                    '\n' => i += 2,
-                    else => {
-                        try self.appendQuoted("\\");
-                        i += 1;
-                    },
-                }
-                continue;
-            }
-            if (c == '$') {
-                try self.scanDollar(content, &i, true);
-                continue;
-            }
-            if (c == '`') {
-                const end = findClosingBacktick(content, i + 1);
-                try self.substitute(content[i + 1 .. end], true);
-                i = if (end < content.len) end + 1 else content.len;
-                continue;
-            }
-            try self.appendQuoted(content[i .. i + 1]);
-            i += 1;
-        }
+        return self.scanQuoted(content, "$\"\\`");
     }
 
-    fn scanHereDoc(self: *Expander, content: []const u8) Error!void {
+    /// Text in which only `$`, backticks and a backslash are special; the
+    /// backslash escapes the bytes of `escapable` and is literal before others.
+    fn scanQuoted(self: *Expander, content: []const u8, escapable: []const u8) Error!void {
         var i: usize = 0;
         while (i < content.len) {
             const c = content[i];
             if (c == '\\' and i + 1 < content.len) {
-                switch (content[i + 1]) {
-                    '$', '`', '\\' => {
-                        try self.appendQuoted(content[i + 1 .. i + 2]);
-                        i += 2;
-                    },
-                    '\n' => i += 2,
-                    else => {
-                        try self.appendQuoted("\\");
-                        i += 1;
-                    },
+                const next = content[i + 1];
+                if (std.mem.indexOfScalar(u8, escapable, next) != null) {
+                    try self.appendQuoted(content[i + 1 .. i + 2]);
+                    i += 2;
+                } else if (next == '\n') {
+                    i += 2;
+                } else {
+                    try self.appendQuoted("\\");
+                    i += 1;
                 }
                 continue;
             }
@@ -465,8 +440,9 @@ pub const Expander = struct {
                 i = if (end < content.len) end + 1 else content.len;
                 continue;
             }
-            try self.appendQuoted(content[i .. i + 1]);
-            i += 1;
+            const end = runEnd(content, i + 1, "\\$`");
+            try self.appendQuoted(content[i..end]);
+            i = end;
         }
     }
 
@@ -1348,6 +1324,27 @@ test "arrays expand by element" {
 
     sh.current_line = 12;
     try testing.expectEqualStrings("12", try expandLiteral(&sh, arena, "$LINENO"));
+}
+
+test "literal runs keep escapes, separators and patterns apart" {
+    var sh = try testShell();
+    defer sh.deinit();
+    var state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+
+    try sh.setVar("v", .{ .string = "a\\b" });
+    try sh.setVar("p", .{ .string = "sr@(c)" });
+    try expectFields(&sh, arena, "$v", &.{"a\\b"});
+    try expectFields(&sh, arena, "ab\"c d\"e\\*f", &.{"abc de*f"});
+    try expectFields(&sh, arena, "${u:-ab cd}ef", &.{ "ab", "cdef" });
+    try expectFields(&sh, arena, "sr[c]", &.{"src"});
+    try expectFields(&sh, arena, "sr?", &.{"src"});
+    try expectFields(&sh, arena, "$p", &.{"src"});
+    try expectFields(&sh, arena, "\"$p\"", &.{"sr@(c)"});
+    try testing.expectEqualStrings("a\\\"$b", try expandHereDoc(&sh, arena, "a\\\"\\$b"));
+    try testing.expectEqualStrings("a\"$b", try expandLiteral(&sh, arena, "\"a\\\"\\$b\""));
+    try testing.expectEqualStrings("\\a\\*b*", try expandPattern(&sh, arena, "\"a*\"b*"));
 }
 
 test {

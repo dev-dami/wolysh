@@ -53,14 +53,13 @@ pub fn appendQuoted(self: *Expander, bytes: []const u8) Error!void {
         }
         return;
     }
-    for (bytes) |b| {
-        switch (b) {
-            ' ', '\t', '\n', '\r', '*', '?', '[', ']', '\\', '(', ')', '|' => {
-                try self.buf.append(self.arena, '\\');
-                try self.buf.append(self.arena, b);
-            },
-            else => try self.buf.append(self.arena, b),
-        }
+    var i: usize = 0;
+    while (i < bytes.len) {
+        const end = scan.runEnd(bytes, i, " \t\n\r*?[]\\()|");
+        try self.buf.appendSlice(self.arena, bytes[i..end]);
+        if (end == bytes.len) return;
+        try self.buf.appendSlice(self.arena, &.{ '\\', bytes[end] });
+        i = end + 1;
     }
 }
 
@@ -145,6 +144,15 @@ pub fn flush(self: *Expander) Error!void {
     }
     self.active = false;
     const field = self.buf.items;
+    const out = self.out orelse unreachable;
+
+    // Nothing to glob and no escape to remove. An extglob group has a `(`.
+    if (scan.runEnd(field, 0, "\\*?[(") == field.len) {
+        try out.append(self.arena, try self.arena.dupe(u8, field));
+        self.buf.clearRetainingCapacity();
+        return;
+    }
+
     const options = self.sh.options;
 
     if (!options.noglob and glob.hasMetaOpts(field, options.extglob)) {
@@ -156,7 +164,6 @@ pub fn flush(self: *Expander) Error!void {
             .extglob = options.extglob,
         });
         if (found) {
-            const out = self.out orelse unreachable;
             for (matches.items) |m| try out.append(self.arena, m);
             self.buf.clearRetainingCapacity();
             return;
@@ -175,7 +182,6 @@ pub fn flush(self: *Expander) Error!void {
 
     const text = try glob.unescape(self.arena, field);
     self.buf.clearRetainingCapacity();
-    const out = self.out orelse unreachable;
     try out.append(self.arena, text);
 }
 
