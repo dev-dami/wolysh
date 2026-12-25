@@ -238,6 +238,25 @@ def background_start_test():
     rpipe, wpipe = os.pipe()
     gor, gow = os.pipe()
     pid, fd = pty.fork()
+    live = [pid]
+
+    def cleanup():
+        for victim in live:
+            try:
+                os.kill(victim, signal.SIGKILL)
+            except OSError:
+                pass
+        try:
+            os.waitpid(pid, 0)
+        except ChildProcessError:
+            pass
+        for end in (fd, rpipe, gow):
+            try:
+                os.close(end)
+            except OSError:
+                pass
+        home.cleanup()
+
     if pid == 0:
         child = os.fork()
         if child == 0:
@@ -257,10 +276,20 @@ def background_start_test():
         os.waitpid(child, 0)
         os._exit(0)
     os.close(wpipe)
+    # A shell that never stops (the old spin) must fail here, not hang.
     said = b""
-    while b"stopped" not in said:
-        said += os.read(rpipe, 32)
+    deadline = time.time() + TIMEOUT
+    while b"stopped" not in said and time.time() < deadline:
+        if select.select([rpipe], [], [], 0.2)[0]:
+            said += os.read(rpipe, 32)
+    if not said.split():
+        check("a background shell stops itself", False, "no pid reported")
+        return cleanup()
     shell = int(said.split()[0])
+    live.append(shell)
+    if b"stopped" not in said:
+        check("a background shell stops itself", False, "still running after %.0f s" % TIMEOUT)
+        return cleanup()
 
     def ticks():
         with open(f"/proc/{shell}/stat") as f:
@@ -298,19 +327,7 @@ def background_start_test():
             except OSError:
                 break
     check("it runs a command after being continued", b"back-3\r\n" in buf, repr(buf[-200:]))
-    for victim in (shell, pid):
-        try:
-            os.kill(victim, signal.SIGKILL)
-        except OSError:
-            pass
-    try:
-        os.waitpid(pid, 0)
-    except ChildProcessError:
-        pass
-    os.close(fd)
-    for end in (rpipe, gow):
-        os.close(end)
-    home.cleanup()
+    cleanup()
 
 
 def main():
