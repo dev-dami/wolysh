@@ -74,6 +74,8 @@ pub fn makeBin(self: *Parser, t: lexer.Token, lhs: *ast.Expr, rhs: *ast.Expr) Er
 }
 
 pub fn parseUnary(self: *Parser) Error!*ast.Expr {
+    try self.enter();
+    defer self.leave();
     const node = try self.arena.create(ast.Expr);
     switch (self.tok.tag) {
         .minus => {
@@ -141,8 +143,7 @@ pub fn parsePrimary(self: *Parser) Error!*ast.Expr {
                     }
                     break;
                 }
-                if (self.tok.tag != .rparen) return self.fail("expected ')' to close the argument list");
-                self.advance();
+                try self.expect(.rparen, "expected ')' to close the argument list");
                 node.* = .{ .call = .{
                     .callee = name,
                     .args = try args.toOwnedSlice(self.arena),
@@ -167,8 +168,7 @@ pub fn parsePrimary(self: *Parser) Error!*ast.Expr {
         .lparen => {
             self.advance();
             const inner = try self.parseExpr();
-            if (self.tok.tag != .rparen) return self.fail("expected ')'");
-            self.advance();
+            try self.expect(.rparen, "expected ')'");
             return self.parseIndexing(inner);
         },
         .lbracket => {
@@ -182,8 +182,7 @@ pub fn parsePrimary(self: *Parser) Error!*ast.Expr {
                 }
                 break;
             }
-            if (self.tok.tag != .rbracket) return self.fail("expected ']' to close the list");
-            self.advance();
+            try self.expect(.rbracket, "expected ']' to close the list");
             node.* = .{ .list = try items.toOwnedSlice(self.arena) };
             return self.parseIndexing(node);
         },
@@ -197,8 +196,7 @@ pub fn parseIndexing(self: *Parser, target: *ast.Expr) Error!*ast.Expr {
     while (self.tok.tag == .lbracket) {
         self.advance();
         const index = try self.parseExpr();
-        if (self.tok.tag != .rbracket) return self.fail("expected ']' to close the index");
-        self.advance();
+        try self.expect(.rbracket, "expected ']' to close the index");
         const node = try self.arena.create(ast.Expr);
         node.* = .{ .index = .{ .target = current, .index = index } };
         current = node;

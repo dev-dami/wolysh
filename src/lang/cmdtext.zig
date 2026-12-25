@@ -217,9 +217,7 @@ fn functionText(arena: std.mem.Allocator, out: *List, decl: ast.FnDecl, level: u
         // A native `fn` has no Bash form.
         return out.appendSlice(arena, decl.source);
     };
-    try out.appendSlice(arena, "function ");
-    try out.appendSlice(arena, decl.name);
-    try out.appendSlice(arena, " () \n");
+    try out.print(arena, "function {s} () \n", .{decl.name});
     try indent(arena, out, level);
     try out.appendSlice(arena, "{ \n");
     if (cmd.group) |body| {
@@ -264,6 +262,16 @@ fn keywordCount(arena: std.mem.Allocator, out: *List, word: []const u8, n: u32) 
     if (n > 1) try out.print(arena, " {d}", .{n});
 }
 
+/// What follows a loop's head: `sep` (a newline puts `do` on its own line),
+/// then `do`, the body and `done`.
+fn loopBody(arena: std.mem.Allocator, out: *List, stmts: []const ast.Stmt, level: usize, sep: []const u8) Error!void {
+    try out.appendSlice(arena, sep);
+    if (sep[sep.len - 1] == '\n') try indent(arena, out, level);
+    try out.appendSlice(arena, "do");
+    try bodyText(arena, out, stmts, level);
+    try out.appendSlice(arena, "done");
+}
+
 fn conditionText(arena: std.mem.Allocator, out: *List, cond: ast.Condition, level: usize) Error!void {
     if (cond.list) |stmts| try listText(arena, out, stmts, level);
 }
@@ -286,41 +294,20 @@ fn compoundText(arena: std.mem.Allocator, out: *List, compound: *const ast.Compo
             if (node.cond.list == null) return out.appendSlice(arena, compound.text);
             try out.appendSlice(arena, if (node.until) "until " else "while ");
             try conditionText(arena, out, node.cond, level);
-            try out.appendSlice(arena, "; do");
-            try bodyText(arena, out, node.body.stmts, level);
-            try out.appendSlice(arena, "done");
+            try loopBody(arena, out, node.body.stmts, level, "; ");
         },
         .for_, .select_ => |node| {
-            try out.appendSlice(arena, if (compound.kind == .for_) "for " else "select ");
-            try out.appendSlice(arena, node.name);
-            try out.appendSlice(arena, " in");
-            for (node.items) |word| {
-                try out.append(arena, ' ');
-                try out.appendSlice(arena, word);
-            }
-            try out.appendSlice(arena, ";\n");
-            try indent(arena, out, level);
-            try out.appendSlice(arena, "do");
-            try bodyText(arena, out, node.body.stmts, level);
-            try out.appendSlice(arena, "done");
+            try out.print(arena, "{s} {s} in", .{ if (compound.kind == .for_) "for" else "select", node.name });
+            for (node.items) |word| try out.print(arena, " {s}", .{word});
+            try loopBody(arena, out, node.body.stmts, level, ";\n");
         },
         .arith_for => |node| {
-            try out.appendSlice(arena, "for ((");
-            try out.appendSlice(arena, std.mem.trim(u8, node.init, " \t"));
-            try out.appendSlice(arena, "; ");
-            try out.appendSlice(arena, std.mem.trim(u8, node.cond, " \t"));
-            try out.appendSlice(arena, "; ");
-            try out.appendSlice(arena, std.mem.trim(u8, node.step, " \t"));
-            try out.appendSlice(arena, "))\n");
-            try indent(arena, out, level);
-            try out.appendSlice(arena, "do");
-            try bodyText(arena, out, node.body.stmts, level);
-            try out.appendSlice(arena, "done");
+            const t = " \t";
+            try out.print(arena, "for (({s}; {s}; {s}))", .{ std.mem.trim(u8, node.init, t), std.mem.trim(u8, node.cond, t), std.mem.trim(u8, node.step, t) });
+            try loopBody(arena, out, node.body.stmts, level, "\n");
         },
         .case_ => |node| {
-            try out.appendSlice(arena, "case ");
-            try out.appendSlice(arena, node.word);
-            try out.appendSlice(arena, " in \n");
+            try out.print(arena, "case {s} in \n", .{node.word});
             for (node.items) |item| {
                 try indent(arena, out, level + 4);
                 for (item.patterns, 0..) |pattern, i| {

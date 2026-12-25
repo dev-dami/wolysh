@@ -126,6 +126,8 @@ pub fn wrapCompound(self: *Parser, kind: ast.Compound.Kind, start: usize, line: 
 /// `if cond { } [else ...]` or `if list; then list; [elif ...] [else list;] fi`.
 /// The current token is `if` or `elif`.
 pub fn parseIfClause(self: *Parser) Error!ast.If {
+    try self.enter();
+    defer self.leave();
     self.advance(); // `if` / `elif`
     const cond = try self.parseCondition("then");
     if (cond.native) {

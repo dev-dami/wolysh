@@ -51,7 +51,7 @@ pub fn parsePipeline(self: *Parser) Error!ast.Pipeline {
     try cmds.append(self.arena, try self.parseCommand());
     while (self.tok.tag == .pipe or self.tok.tag == .pipe_amp) {
         self.advance();
-        while (self.tok.tag == .newline) self.advance();
+        self.skipNewlines();
         try cmds.append(self.arena, try self.parseCommand());
     }
     var background = false;
@@ -220,8 +220,7 @@ fn parseSubshell(self: *Parser, p: *Parts) Error!bool {
     self.advance();
     var stmts: std.ArrayList(ast.Stmt) = .empty;
     try self.parseStmtList(&stmts);
-    if (self.tok.tag != .rparen) return self.fail("expected ')' to close the subshell");
-    self.advance();
+    try self.expect(.rparen, "expected ')' to close the subshell");
     p.subshell = try stmts.toOwnedSlice(self.arena);
     return false;
 }
@@ -236,8 +235,7 @@ fn parseGroup(self: *Parser, p: *Parts) Error!bool {
     self.setMode(.word);
     var stmts: std.ArrayList(ast.Stmt) = .empty;
     try self.parseStmtList(&stmts);
-    if (self.tok.tag != .rbrace) return self.fail("expected '}' to close the command group");
-    self.advance();
+    try self.expect(.rbrace, "expected '}' to close the command group");
     p.group = try stmts.toOwnedSlice(self.arena);
     p.last_word = null;
     return false;
@@ -278,8 +276,7 @@ fn parseRedirect(self: *Parser, p: *Parts) Error!bool {
             .fd = explicit orelse kind.fd(),
             .fd_var = fd_var,
         });
-        self.advance();
-        return false;
+        return endRedirect(self, p);
     }
     if (self.tok.tag != .word) {
         return self.fail(if (base == .in) "expected a file name after '<'" else "expected a file name after the redirect");
@@ -293,9 +290,7 @@ fn parseRedirect(self: *Parser, p: *Parts) Error!bool {
         else => base,
     } else base;
     try p.redirects.append(self.arena, .{ .kind = kind, .target = self.tok.text, .fd = explicit orelse -1, .fd_var = fd_var });
-    self.advance();
-    p.last_word = null;
-    return false;
+    return endRedirect(self, p);
 }
 
 /// `&>file` and `&>>file`.
@@ -311,18 +306,12 @@ fn parseBothRedirect(self: *Parser, p: *Parts) Error!bool {
     });
     // `&>file` is exactly `>file 2>&1`.
     try p.redirects.append(self.arena, .{ .kind = .err_dup, .target = "1", .implied = true });
-    self.advance();
-    p.last_word = null;
-    return false;
+    return endRedirect(self, p);
 }
 
 fn parseHereDoc(self: *Parser, p: *Parts) Error!bool {
     const strip = self.tok.tag == .here_doc_strip;
-    const taken = self.takeRedirectFd(p.last_word, &p.words);
-    if (p.afterBody() and p.last_word != null and taken == null) return self.fail("expected a redirect after the descriptor");
-    const spec = taken orelse RedirectFd{};
-    self.advance();
-    if (self.tok.tag != .word) return self.fail("expected a delimiter after '<<'");
+    const spec = try redirectOperand(self, p, "expected a delimiter after '<<'");
     const delimiter = parseHereDocDelimiter(self.arena, self.tok.text) catch return self.fail("invalid here-document delimiter");
     try p.redirects.append(self.arena, .{
         .kind = .here_doc,
@@ -332,18 +321,27 @@ fn parseHereDoc(self: *Parser, p: *Parts) Error!bool {
         .fd = spec.fd,
         .fd_var = spec.name,
     });
-    self.advance();
-    p.last_word = null;
-    return false;
+    return endRedirect(self, p);
 }
 
 fn parseHereString(self: *Parser, p: *Parts) Error!bool {
+    const spec = try redirectOperand(self, p, "expected a word after '<<<'");
+    try p.redirects.append(self.arena, .{ .kind = .here_string, .target = self.tok.text, .fd = spec.fd, .fd_var = spec.name });
+    return endRedirect(self, p);
+}
+
+/// The start of a here-document or here-string: takes the descriptor before
+/// the operator, moves past the operator and checks that a word follows.
+fn redirectOperand(self: *Parser, p: *Parts, missing: []const u8) Error!RedirectFd {
     const taken = self.takeRedirectFd(p.last_word, &p.words);
     if (p.afterBody() and p.last_word != null and taken == null) return self.fail("expected a redirect after the descriptor");
-    const spec = taken orelse RedirectFd{};
     self.advance();
-    if (self.tok.tag != .word) return self.fail("expected a word after '<<<'");
-    try p.redirects.append(self.arena, .{ .kind = .here_string, .target = self.tok.text, .fd = spec.fd, .fd_var = spec.name });
+    if (self.tok.tag != .word) return self.fail(missing);
+    return taken orelse .{};
+}
+
+/// Moves past a redirect's operand word; the command goes on.
+fn endRedirect(self: *Parser, p: *Parts) bool {
     self.advance();
     p.last_word = null;
     return false;
