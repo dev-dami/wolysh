@@ -173,24 +173,19 @@ pub fn mapfile(ctx: Ctx) u8 {
     const first = opts.origin orelse 0;
 
     var lines: std.ArrayList(value.Value) = .empty;
-    const status = readLines(ctx, arena, opts, first, &lines) catch return mapfileOutOfMemory(ctx);
+    const status = readLines(ctx, arena, opts, first, &lines) catch return common.outOfMemory(ctx);
     if (status == interrupt_status) return status;
 
     var result: std.ArrayList(value.Value) = .empty;
-    result.appendSlice(arena, existing[0..@min(first, existing.len)]) catch return mapfileOutOfMemory(ctx);
-    result.appendSlice(arena, lines.items) catch return mapfileOutOfMemory(ctx);
+    result.appendSlice(arena, existing[0..@min(first, existing.len)]) catch return common.outOfMemory(ctx);
+    result.appendSlice(arena, lines.items) catch return common.outOfMemory(ctx);
     const end = first + lines.items.len;
-    if (end < existing.len) result.appendSlice(arena, existing[end..]) catch return mapfileOutOfMemory(ctx);
+    if (end < existing.len) result.appendSlice(arena, existing[end..]) catch return common.outOfMemory(ctx);
     ctx.sh.assignVar(name, .{ .list = result.items }) catch {
         ctx.errFmt("wsh: {s}: {s}: cannot assign\n", .{ ctx.argv[0], name });
         return 1;
     };
     return status;
-}
-
-fn mapfileOutOfMemory(ctx: Ctx) u8 {
-    ctx.errFmt("wsh: {s}: out of memory\n", .{ctx.argv[0]});
-    return 1;
 }
 
 /// Evaluates `callback index line`, quoting the line so it arrives as one

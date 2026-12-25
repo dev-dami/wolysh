@@ -7,6 +7,7 @@
 
 const std = @import("std");
 const validName = @import("../base/names.zig").validName;
+const common = @import("common.zig");
 const Ctx = @import("../exec/builtin.zig").Ctx;
 const arrays = @import("../shell/arrays.zig");
 const strftime = @import("strftime.zig");
@@ -84,10 +85,7 @@ pub fn run(ctx: Ctx) u8 {
         .arena = arena_state.allocator(),
         .args = ctx.argv[index + 1 ..],
     };
-    var status = printer.format(ctx.argv[index]) catch {
-        ctx.err("wsh: printf: out of memory\n");
-        return 1;
-    };
+    var status = printer.format(ctx.argv[index]) catch return common.outOfMemory(ctx);
 
     if (target) |name| {
         arrays.assignText(ctx.sh, name, printer.out.items) catch |err| {

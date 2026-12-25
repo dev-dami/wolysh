@@ -177,19 +177,12 @@ pub fn read(ctx: Ctx) u8 {
         .delim = delim,
         .nchars = nchars,
         .exact = opts.exact,
-    }) catch {
-        input.finish();
-        ctx.err("wsh: read: out of memory\n");
-        return 1;
-    };
+    }) catch return input_mod.outOfMemory(ctx, &input);
     input.finish();
     if (status == interrupt_status) return status;
     if (status == 2) return 1;
 
-    const assigned = assignRecord(ctx, arena, &line, opts.names, opts.array, opts.exact) catch {
-        ctx.err("wsh: read: out of memory\n");
-        return 1;
-    };
+    const assigned = assignRecord(ctx, arena, &line, opts.names, opts.array, opts.exact) catch return common.outOfMemory(ctx);
     return if (assigned) status else 1;
 }
 

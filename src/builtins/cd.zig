@@ -6,6 +6,7 @@ const linux = @import("../base/os.zig").linux;
 const Ctx = @import("../exec/builtin.zig").Ctx;
 const proc = @import("../base/proc.zig");
 const shellmod = @import("../shell/shell.zig");
+const common = @import("common.zig");
 
 /// `cd [-L|-P] [dir]`. No operand means `$HOME` and `-` means `$OLDPWD`; a
 /// relative name not starting with `.` or `..` is looked up through
@@ -73,13 +74,13 @@ pub fn builtinCd(ctx: Ctx) u8 {
                     target
                 else
                     std.fmt.allocPrint(arena, "{s}/{s}", .{ std.mem.trimEnd(u8, entry, "/"), target }) catch return 1;
-                const err = ctx.sh.changeDir(candidate, physical) catch return outOfMemory(ctx);
+                const err = ctx.sh.changeDir(candidate, physical) catch return common.outOfMemory(ctx);
                 if (err == .SUCCESS) return finish(ctx, announce or entry.len != 0);
             }
         }
     }
 
-    const err = ctx.sh.changeDir(target, physical) catch return outOfMemory(ctx);
+    const err = ctx.sh.changeDir(target, physical) catch return common.outOfMemory(ctx);
     if (err != .SUCCESS) {
         ctx.err("wsh: cd: ");
         ctx.err(target);
@@ -97,11 +98,6 @@ fn finish(ctx: Ctx, announce: bool) u8 {
         ctx.out("\n");
     }
     return 0;
-}
-
-fn outOfMemory(ctx: Ctx) u8 {
-    ctx.err("wsh: cd: out of memory\n");
-    return 1;
 }
 
 /// POSIX: `CDPATH` applies unless the operand starts with `/`, `.` or `..`.

@@ -12,6 +12,12 @@ pub fn badOption(ctx: Ctx, name: []const u8, letter: u8, usage: []const u8) u8 {
     return 2;
 }
 
+/// The status a builtin returns after an allocation failed.
+pub fn outOfMemory(ctx: Ctx) u8 {
+    ctx.errFmt("wsh: {s}: out of memory\n", .{ctx.argv[0]});
+    return 1;
+}
+
 pub fn sortNames(names: [][]const u8) void {
     std.mem.sort([]const u8, names, {}, struct {
         fn lessThan(_: void, a: []const u8, b: []const u8) bool {

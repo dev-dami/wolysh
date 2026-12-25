@@ -114,10 +114,7 @@ fn update(ctx: Ctx, action: ?[]const u8, specs: []const []const u8) u8 {
         // and is not told so. SIGCHLD is the exception, as in Bash.
         if (!ctx.sh.interactive and id != @intFromEnum(linux.SIG.CHLD) and proc.ignoredOnEntry(id)) continue;
         if (action) |handler| {
-            ctx.sh.setTrap(id, handler) catch {
-                ctx.err("wsh: trap: out of memory\n");
-                return 1;
-            };
+            ctx.sh.setTrap(id, handler) catch return common.outOfMemory(ctx);
         } else {
             _ = ctx.sh.clearTrap(id);
         }
@@ -142,7 +139,7 @@ fn printTraps(ctx: Ctx, specs: []const []const u8) u8 {
     if (specs.len == 0) {
         var id: u32 = 0;
         while (id < Shell.trap_count) : (id += 1) {
-            appendTrap(ctx, &out, id) catch return outOfMemory(ctx);
+            appendTrap(ctx, &out, id) catch return common.outOfMemory(ctx);
         }
     } else {
         for (specs) |spec| {
@@ -151,7 +148,7 @@ fn printTraps(ctx: Ctx, specs: []const []const u8) u8 {
                 status = 1;
                 continue;
             };
-            appendTrap(ctx, &out, id) catch return outOfMemory(ctx);
+            appendTrap(ctx, &out, id) catch return common.outOfMemory(ctx);
         }
     }
     ctx.out(out.items);
@@ -186,11 +183,6 @@ fn listSignals(ctx: Ctx) void {
     }
     if (column != 0) out.append(ctx.sh.gpa, '\n') catch return;
     ctx.out(out.items);
-}
-
-fn outOfMemory(ctx: Ctx) u8 {
-    ctx.err("wsh: trap: out of memory\n");
-    return 1;
 }
 
 // --- tests ------------------------------------------------------------------

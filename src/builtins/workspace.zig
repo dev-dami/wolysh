@@ -4,6 +4,7 @@
 
 const std = @import("std");
 const Ctx = @import("../exec/builtin.zig").Ctx;
+const common = @import("common.zig");
 const workspace = @import("../context/workspace.zig");
 
 const usage =
@@ -34,18 +35,12 @@ pub fn run(ctx: Ctx) u8 {
     // `zig build -l` under `workspace_exec`), cached per `build.zig`. Asked
     // for by name, so a running listing is waited for longer than Tab does.
     _ = workspace.zigStepsWithin(ctx.sh, workspace.builtin_wait_ms) catch {};
-    const project = workspace.current(ctx.sh) catch {
-        ctx.err("wsh: workspace: out of memory\n");
-        return 1;
-    };
+    const project = workspace.current(ctx.sh) catch return common.outOfMemory(ctx);
     if (!project.found) {
         ctx.errFmt("wsh: workspace: no project markers above {s}\n", .{ctx.sh.cwd});
         return 1;
     }
-    const text = workspace.summary(arena, project.*) catch {
-        ctx.err("wsh: workspace: out of memory\n");
-        return 1;
-    };
+    const text = workspace.summary(arena, project.*) catch return common.outOfMemory(ctx);
     ctx.out(text);
     return 0;
 }
