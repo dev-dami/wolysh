@@ -508,17 +508,32 @@ fn walk(ctx: *Ctx, base: []const u8, segs: []const []const u8, si: usize) WalkEr
         return;
     }
 
-    for (try listDir(ctx, base)) |entry| {
+    // Match while reading, so only names that match are copied. The path is
+    // built here and the descriptor is closed before any recursion.
+    const matched = try listMatching(ctx, base, seg);
+    for (matched) |entry| {
         if (ctx.full()) return;
-        if (!hiddenAllowed(ctx, seg, entry.name)) continue;
-        if (!matchFrom(seg, 0, entry.name, 0, ctx.opts.matching())) continue;
-        const full = try joinPath(ctx.arena, base, entry.name);
         if (last) {
-            try emit(ctx, full, entry.kind);
-        } else if (try isDirFollow(ctx.arena, full, entry.kind)) {
-            try walk(ctx, full, segs, si + 1);
+            try emit(ctx, entry.name, entry.kind);
+        } else if (try isDirFollow(ctx.arena, entry.name, entry.kind)) {
+            try walk(ctx, entry.name, segs, si + 1);
         }
     }
+}
+
+/// The entries of `base` that `seg` matches, as full paths in directory order.
+fn listMatching(ctx: *Ctx, base: []const u8, seg: []const u8) WalkError![]Listed {
+    const dir_z = try ctx.arena.dupeZ(u8, if (base.len == 0) "." else base);
+    var dir = fs.openDir(dir_z) orelse return &.{};
+    defer dir.close();
+    const mopts = ctx.opts.matching();
+    var matched: std.ArrayList(Listed) = .empty;
+    while (dir.next()) |entry| {
+        if (!hiddenAllowed(ctx, seg, entry.name)) continue;
+        if (!matchFrom(seg, 0, entry.name, 0, mopts)) continue;
+        try matched.append(ctx.arena, .{ .name = try joinPath(ctx.arena, base, entry.name), .kind = entry.kind });
+    }
+    return matched.items;
 }
 
 /// `**`: zero or more directories. As the last segment it lists everything
@@ -621,12 +636,28 @@ pub fn globWith(arena: std.mem.Allocator, pattern: []const u8, out: *std.ArrayLi
     try walk(&ctx, if (absolute) "/" else "", segs.items, 0);
 
     if (out.items.len == start_index) return false;
-    std.mem.sort([]const u8, out.items[start_index..], {}, struct {
-        fn lt(_: void, a: []const u8, b: []const u8) bool {
-            return std.mem.lessThan(u8, a, b);
+    sortMatches(out.items[start_index..]);
+    return true;
+}
+
+/// Byte order, as Bash sorts in the C locale. Equal keys are the same bytes,
+/// so an unstable sort cannot reorder anything visible, and the prefix every
+/// match shares need not be compared again.
+fn sortMatches(items: [][]const u8) void {
+    if (items.len < 2) return;
+    var shared = items[0].len;
+    for (items[1..]) |item| {
+        const n = @min(shared, item.len);
+        var i: usize = 0;
+        while (i < n and item[i] == items[0][i]) i += 1;
+        shared = i;
+        if (shared == 0) break;
+    }
+    std.mem.sortUnstable([]const u8, items, shared, struct {
+        fn lt(skip: usize, a: []const u8, b: []const u8) bool {
+            return std.mem.lessThan(u8, a[skip..], b[skip..]);
         }
     }.lt);
-    return true;
 }
 
 test "segment matching" {
@@ -815,4 +846,16 @@ test "glob against the source directory" {
     }
     try std.testing.expect(try globWith(arena, "src/lang/LEXER.ZI?", &out, .{ .nocase = true }));
     try std.testing.expectEqualStrings("src/lang/lexer.zig", out.items[0]);
+}
+
+test "sorting skips the shared prefix and keeps byte order" {
+    var items = [_][]const u8{ "dir/b", "dir/a.txt", "dir/a", "dir/", "dir/B", "dir/\xff" };
+    sortMatches(&items);
+    const want = [_][]const u8{ "dir/", "dir/B", "dir/a", "dir/a.txt", "dir/b", "dir/\xff" };
+    for (want, items) |w, g| try std.testing.expectEqualStrings(w, g);
+    var one = [_][]const u8{"x"};
+    sortMatches(&one);
+    var same = [_][]const u8{ "ab", "ab" };
+    sortMatches(&same);
+    try std.testing.expectEqualStrings("ab", same[1]);
 }
