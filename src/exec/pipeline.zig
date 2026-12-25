@@ -502,7 +502,6 @@ fn runSingle(
 
     const call_argv = argv.toOwnedSlice(arena) catch return 1;
     const name = call_argv[0];
-    const text = pipelineText(arena, &.{cmd}, outcome.header) catch name;
     strict.traceCommand(sh, call_argv);
     // `name &` runs in a forked child, which sources the file itself (see
     // makeStage), so the file cannot change this shell.
@@ -552,6 +551,7 @@ fn runSingle(
     };
     // The child holds its own copy; Bash never allocates `{name}` in the shell.
     release_named = true;
+    const text = pipelineText(arena, &.{cmd}, outcome.header) catch name;
     if (background) return startBackground(sh, arena, &.{stage}, text, runtime.expression_error);
     return runForeground(sh, arena, &.{stage}, text, runtime.expression_error);
 }
