@@ -19,6 +19,7 @@ const node = @import("node.zig");
 const cmdtext = @import("../lang/cmdtext.zig");
 const coproc_mod = @import("pipeline/coproc.zig");
 const background_mod = @import("pipeline/background.zig");
+const inprocess = @import("pipeline/inprocess.zig");
 
 const pipelineText = cmdtext.pipelineText;
 const Shell = shellmod.Shell;
@@ -398,20 +399,6 @@ pub fn makeStage(
     return try launchStage(sh, arena, argv, redirects);
 }
 
-/// True when `cat`'s arguments name no file: only options, or nothing. A lone
-/// `-` asks for standard input explicitly, so it counts as something to read.
-fn catHasNothingToRead(args: []const []const u8) bool {
-    var options_ended = false;
-    for (args) |arg| {
-        if (!options_ended and std.mem.eql(u8, arg, "--")) {
-            options_ended = true;
-            continue;
-        }
-        if (options_ended or arg.len == 0 or arg[0] != '-' or arg.len == 1) return false;
-    }
-    return true;
-}
-
 fn runSingle(
     sh: *Shell,
     arena: std.mem.Allocator,
@@ -474,10 +461,10 @@ fn runSingle(
 
     if ((cmd.group != null or cmd.compound != null) and !background) {
         outcome.grouped = if (cmd.compound) |compound| !compound.kind.isTest() else true;
-        return runGroup(sh, arena, cmd, prepared, runtime);
+        return inprocess.runGroup(sh, arena, cmd, prepared, runtime);
     }
     if (cmd.subshell) |statements| {
-        if (!background and cmd.redirects.len == 0 and mayReuseSubshell(sh)) return reuseSubshell(sh, statements, runtime);
+        if (!background and cmd.redirects.len == 0 and inprocess.mayReuseSubshell(sh)) return inprocess.reuseSubshell(sh, statements, runtime);
     }
 
     const body = if (bare) null else stageBody(arena, cmd) catch |err| return runtime.expression_error(sh, err);
@@ -490,8 +477,8 @@ fn runSingle(
         strict.traceCommand(sh, argv.items);
         // `name &` runs in a forked child, which sources an autoloaded file
         // itself (see makeStage), so the file cannot change this shell.
-        if (!background) if (runWithoutFork(sh, arena, argv.items, prepared, runtime)) |status| return status;
-        if (isIdleCat(sh, argv.items, prepared.fds.in)) {
+        if (!background) if (inprocess.runWithoutFork(sh, arena, argv.items, prepared, runtime)) |status| return status;
+        if (inprocess.isIdleCat(sh, argv.items, prepared.fds.in)) {
             sys.writeStr(prepared.fds.err, "wsh: cat: nothing to cat (name a file, or pipe something in)\n");
             sh.last_status = 1;
             return 1;
@@ -504,98 +491,6 @@ fn runSingle(
     const text = pipelineText(arena, &.{cmd}, outcome.header) catch "pipeline";
     if (background) return startBackground(sh, arena, &stages, text, runtime.expression_error);
     return runForeground(sh, arena, &stages, text, runtime.expression_error);
-}
-
-/// The shell with a command's redirections in place of its own descriptors,
-/// for a command that runs in this process.
-const Redirected = struct {
-    sh: *Shell,
-    high: redirect.Saved,
-    own: redirect.Fds,
-
-    fn enter(sh: *Shell, arena: std.mem.Allocator, prepared: redirect.Prepared) Error!Redirected {
-        const high = try prepared.enter(arena);
-        const own: redirect.Fds = .{ .in = sh.default_in, .out = sh.default_out, .err = sh.default_err };
-        sh.default_in = prepared.fds.in;
-        sh.default_out = prepared.fds.out;
-        sh.default_err = prepared.fds.err;
-        return .{ .sh = sh, .high = high, .own = own };
-    }
-
-    fn leave(self: Redirected) void {
-        self.sh.default_in = self.own.in;
-        self.sh.default_out = self.own.out;
-        self.sh.default_err = self.own.err;
-        self.high.restore();
-    }
-};
-
-/// Runs a `{ ...; }` group or compound command in this shell.
-fn runGroup(sh: *Shell, arena: std.mem.Allocator, cmd: ast.Command, prepared: redirect.Prepared, runtime: Runtime) u8 {
-    const redirected = Redirected.enter(sh, arena, prepared) catch |err| return runtime.expression_error(sh, err);
-    defer redirected.leave();
-    // A compound command's input redirection (`{ cat & wait; } <file`)
-    // stays with its asynchronous commands, as Bash's `stdin_redir`.
-    const stdin_was_redirected = sh.stdin_redirected;
-    sh.stdin_redirected = sh.stdinRedirected(prepared.redirects);
-    defer sh.stdin_redirected = stdin_was_redirected;
-    if (cmd.compound) |compound| return runtime.run_compound(sh, compound);
-    return runtime.run_statements(sh, cmd.group.?);
-}
-
-/// The last command of a subshell is a subshell too: Bash runs it in the same
-/// process, so one process is killed and the notice shows the whole text,
-/// `( ( cmd ) )`. Only when the inner subshell needs no boundary of its own:
-/// an EXIT, ERR, DEBUG or RETURN trap the enclosing subshell set would be
-/// replaced by the inner one's, where Bash runs both.
-fn mayReuseSubshell(sh: *Shell) bool {
-    return sh.exec_candidate and sh.subshell_process and !sh.hasScopedTraps();
-}
-
-fn reuseSubshell(sh: *Shell, statements: []const ast.Stmt, runtime: Runtime) u8 {
-    sh.subshell_exec = true;
-    // As a forked subshell starts: the logical depth goes up and the parent's
-    // jobs are gone (`( sleep 1 & ( jobs ) )`).
-    strict.enterSubshell(sh);
-    sh.jobs.forgetAll();
-    sh.coproc_list.clearRetainingCapacity();
-    return runtime.run_statements(sh, statements);
-}
-
-/// Runs a function or builtin in this shell, autoloading the function first
-/// when need be. Null when `argv` names a program, which needs a process.
-fn runWithoutFork(
-    sh: *Shell,
-    arena: std.mem.Allocator,
-    argv: []const []const u8,
-    prepared: redirect.Prepared,
-    runtime: Runtime,
-) ?u8 {
-    const name = argv[0];
-    var target = command.resolve(sh, name);
-    if (target == null) if (command.autoloadPath(sh, name)) |path| {
-        // Inside the command's own redirections, so `f >out` sends what the
-        // file prints while loading to `out`, as it would the body's output.
-        // They are left again before the command itself runs below.
-        const redirected = Redirected.enter(sh, arena, prepared) catch |err| return runtime.expression_error(sh, err);
-        command.autoloadFunction(sh, name, path, runtime.command.run_source);
-        redirected.leave();
-        if (sh.should_exit) return sh.exit_code;
-        target = command.resolve(sh, name);
-    };
-    if (target) |found| {
-        const redirected = Redirected.enter(sh, arena, prepared) catch |err| return runtime.expression_error(sh, err);
-        defer redirected.leave();
-        return command.runTarget(sh, found, argv, runtime.command);
-    }
-    return null;
-}
-
-/// Whether `argv` is a bare `cat` at the prompt, which would just sit waiting
-/// for typed input.
-fn isIdleCat(sh: *Shell, argv: []const []const u8, input: i32) bool {
-    return sh.interactive and std.mem.eql(u8, argv[0], "cat") and command.resolve(sh, "cat") == null and
-        catHasNothingToRead(argv[1..]) and sys.isTty(input);
 }
 
 pub fn launchStage(
