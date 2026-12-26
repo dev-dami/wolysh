@@ -468,7 +468,7 @@ fn listSessions(self: *Daemon, conn: i32, arena: std.mem.Allocator) void {
         fn lessThan(a: wire.SessionInfo, b: wire.SessionInfo) bool {
             return std.mem.lessThan(u8, a.name, b.name);
         }
-    }.lessThan) catch return;
+    }.lessThan);
     reply(conn, arena, .{ .ok = true, .sessions = infos.items });
 }
 

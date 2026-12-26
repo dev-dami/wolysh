@@ -28,8 +28,17 @@ pub noinline fn strings(items: [][]const u8) void {
     }.less);
 }
 
-/// Sorts anything else, keeping the order of equal items.
-pub fn stable(comptime T: type, gpa: Allocator, items: []T, comptime lessThan: fn (T, T) bool) Allocator.Error!void {
+/// Sorts anything else, keeping the order of equal items. `gpa` holds a copy
+/// while it sorts; without the memory for one it sorts in place, slowly.
+pub fn stable(comptime T: type, gpa: Allocator, items: []T, comptime lessThan: fn (T, T) bool) void {
+    sortCopy(T, gpa, items, lessThan) catch std.sort.insertion(T, items, {}, struct {
+        fn less(_: void, a: T, b: T) bool {
+            return lessThan(a, b);
+        }
+    }.less);
+}
+
+fn sortCopy(comptime T: type, gpa: Allocator, items: []T, comptime lessThan: fn (T, T) bool) Allocator.Error!void {
     const from = try gpa.dupe(T, items);
     defer gpa.free(from);
     const order = try gpa.alloc(*const anyopaque, items.len);
@@ -81,17 +90,22 @@ test "sorting skips the shared prefix and keeps byte order" {
     try testing.expectEqualStrings("ab", same[1]);
 }
 
-test "stable keeps the order of equal items" {
+test "stable keeps the order of equal items, also without memory" {
     const Item = struct { key: u8, at: u16 };
-    // Well past pdq's insertion sort, which would be stable by itself.
-    var items: [500]Item = undefined;
-    for (&items, 0..) |*item, i| item.* = .{ .key = @intCast(i * 7 % 5), .at = @intCast(i) };
-    try stable(Item, testing.allocator, &items, struct {
-        fn less(a: Item, b: Item) bool {
-            return a.key < b.key;
+    // 0 and 1 allocations: neither copy, then only the first, can be made.
+    for ([_]usize{ 0, 1, 2 }) |allowed| {
+        var failing: testing.FailingAllocator = .init(testing.allocator, .{ .fail_index = allowed });
+        // Well past pdq's insertion sort, which would be stable by itself.
+        var items: [500]Item = undefined;
+        for (&items, 0..) |*item, i| item.* = .{ .key = @intCast(i * 7 % 5), .at = @intCast(i) };
+        stable(Item, failing.allocator(), &items, struct {
+            fn less(a: Item, b: Item) bool {
+                return a.key < b.key;
+            }
+        }.less);
+        try testing.expectEqual(allowed < 2, failing.has_induced_failure);
+        for (items[0 .. items.len - 1], items[1..]) |a, b| {
+            try testing.expect(a.key < b.key or (a.key == b.key and a.at < b.at));
         }
-    }.less);
-    for (items[0 .. items.len - 1], items[1..]) |a, b| {
-        try testing.expect(a.key < b.key or (a.key == b.key and a.at < b.at));
     }
 }

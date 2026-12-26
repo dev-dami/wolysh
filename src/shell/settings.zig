@@ -285,7 +285,7 @@ pub fn renderSettings(arena: Allocator, values: Values, unknown: []const Unknown
         try entries.append(arena, .{ .name = s.name(), .line = try formatLine(arena, s, text) });
     }
     for (unknown) |u| try entries.append(arena, .{ .name = u.name, .line = u.line });
-    try sort.stable(Entry, arena, entries.items, Entry.less);
+    sort.stable(Entry, arena, entries.items, Entry.less);
     var out: std.ArrayList(u8) = .empty;
     try out.appendSlice(arena, settings_header);
     for (entries.items) |e| {

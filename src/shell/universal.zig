@@ -121,7 +121,7 @@ pub fn parse(arena: Allocator, data: []const u8) Allocator.Error![]Entry {
 
 /// The file's text for `entries`, sorted by name.
 pub fn serialize(arena: Allocator, entries: []Entry) Allocator.Error![]const u8 {
-    try sort.stable(Entry, arena, entries, lessThan);
+    sort.stable(Entry, arena, entries, lessThan);
     var out: std.ArrayList(u8) = .empty;
     try out.appendSlice(arena, "# wsh universal variables: FLAG<TAB>NAME<TAB>VALUE. Edit with `universal`.\n");
     for (entries) |e| {

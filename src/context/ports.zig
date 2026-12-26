@@ -258,7 +258,7 @@ pub fn mergeListeners(arena: std.mem.Allocator, all: []const Listener) ![]Listen
         if (seen) continue;
         try out.append(arena, listener);
     }
-    try sort.stable(Listener, arena, out.items, lessThanPort);
+    sort.stable(Listener, arena, out.items, lessThanPort);
     return out.items;
 }
 

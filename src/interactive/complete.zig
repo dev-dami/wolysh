@@ -272,7 +272,7 @@ fn rankFuzzy(arena: Allocator, result: *Result, ctx: Context) !void {
             .score = (try matcher.match(shown, pattern, false, null)) orelse std.math.minInt(i32),
         };
     }
-    try sort.stable(Scored, arena, scored, struct {
+    sort.stable(Scored, arena, scored, struct {
         fn lt(a: Scored, b: Scored) bool {
             if (a.score != b.score) return a.score > b.score;
             return std.mem.lessThan(u8, a.item, b.item);

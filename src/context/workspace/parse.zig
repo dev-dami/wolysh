@@ -38,7 +38,7 @@ pub fn parsePackageJson(arena: Allocator, text: []const u8) Allocator.Error!Pack
         };
         try out.append(arena, .{ .name = entry.key_ptr.*, .description = command });
     }
-    try sortNamed(arena, out.items);
+    sortNamed(arena, out.items);
     package.scripts = out.items;
     return package;
 }
@@ -341,8 +341,8 @@ pub fn parseMakeTargets(arena: Allocator, text: []const u8, out: *std.ArrayList(
     }
 }
 
-pub fn sortNamed(gpa: Allocator, items: []Named) Allocator.Error!void {
-    try sort.stable(Named, gpa, items, struct {
+pub fn sortNamed(gpa: Allocator, items: []Named) void {
+    sort.stable(Named, gpa, items, struct {
         fn lessThan(a: Named, b: Named) bool {
             return std.mem.lessThan(u8, a.name, b.name);
         }

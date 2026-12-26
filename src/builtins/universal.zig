@@ -126,7 +126,7 @@ fn list(ctx: Ctx) u8 {
         fn less(a: store.Entry, b: store.Entry) bool {
             return std.mem.lessThan(u8, a.name, b.name);
         }
-    }.less) catch return 1;
+    }.less);
     var out: std.ArrayList(u8) = .empty;
     for (entries) |e| {
         out.appendSlice(arena, if (e.exported) "universal -x " else "universal ") catch return 1;

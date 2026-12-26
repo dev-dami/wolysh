@@ -156,7 +156,7 @@ pub fn loadAll(arena: std.mem.Allocator, runs: [:0]const u8) []Run {
             if (a.meta.started_ms != b.meta.started_ms) return a.meta.started_ms < b.meta.started_ms;
             return std.mem.lessThan(u8, a.meta.name, b.meta.name);
         }
-    }.lessThan) catch {};
+    }.lessThan);
     return list.items;
 }
 
