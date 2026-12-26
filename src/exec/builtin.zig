@@ -9,6 +9,7 @@
 
 const std = @import("std");
 const linux = @import("../base/os.zig").linux;
+const message = @import("../base/message.zig");
 const sys = @import("../base/sys.zig");
 const Shell = @import("../shell/shell.zig").Shell;
 
@@ -36,13 +37,13 @@ pub const Ctx = struct {
 
     pub fn errFmt(self: Ctx, comptime fmt: []const u8, args: anytype) void {
         var buf: [512]u8 = undefined;
-        const text = std.fmt.bufPrint(&buf, fmt, args) catch return;
+        const text = message.bufPrint(&buf, fmt, args) catch return;
         self.err(text);
     }
 
     pub fn outFmt(self: Ctx, comptime fmt: []const u8, args: anytype) void {
         var buf: [1024]u8 = undefined;
-        const text = std.fmt.bufPrint(&buf, fmt, args) catch return;
+        const text = message.bufPrint(&buf, fmt, args) catch return;
         self.out(text);
     }
 };

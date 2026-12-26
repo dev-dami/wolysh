@@ -9,6 +9,7 @@ const options = @import("options.zig");
 const workspace = @import("../context/workspace.zig");
 const store = @import("../shell/universal.zig");
 const fs = @import("../base/fs.zig");
+const sort = @import("../base/sort.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -121,8 +122,8 @@ fn list(ctx: Ctx) u8 {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const entries = store.readEntries(ctx.sh, arena) catch return 1;
-    std.mem.sort(store.Entry, entries, {}, struct {
-        fn less(_: void, a: store.Entry, b: store.Entry) bool {
+    sort.stable(store.Entry, arena, entries, struct {
+        fn less(a: store.Entry, b: store.Entry) bool {
             return std.mem.lessThan(u8, a.name, b.name);
         }
     }.less);

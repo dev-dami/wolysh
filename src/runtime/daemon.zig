@@ -22,6 +22,7 @@ const state = @import("state.zig");
 const wire = @import("wire.zig");
 const runs = @import("runs.zig");
 const sessions = @import("sessions.zig");
+const sort = @import("../base/sort.zig");
 
 const Context = state.Context;
 
@@ -463,8 +464,8 @@ fn listSessions(self: *Daemon, conn: i32, arena: std.mem.Allocator) void {
             .busy = session.busy != 0,
         }) catch return;
     }
-    std.mem.sort(wire.SessionInfo, infos.items, {}, struct {
-        fn lessThan(_: void, a: wire.SessionInfo, b: wire.SessionInfo) bool {
+    sort.stable(wire.SessionInfo, arena, infos.items, struct {
+        fn lessThan(a: wire.SessionInfo, b: wire.SessionInfo) bool {
             return std.mem.lessThan(u8, a.name, b.name);
         }
     }.lessThan);

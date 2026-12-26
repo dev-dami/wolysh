@@ -10,6 +10,7 @@ const std = @import("std");
 const os = @import("../base/os.zig");
 const linux = os.linux;
 const fs = @import("../base/fs.zig");
+const sort = @import("../base/sort.zig");
 
 /// A socket in LISTEN state: the local port and the socket inode that
 /// `/proc/PID/fd` names in its links.
@@ -211,7 +212,7 @@ pub fn withOwners(arena: std.mem.Allocator, list: []const Socket) ![]Listener {
     return out;
 }
 
-fn lessThanPort(_: void, a: Listener, b: Listener) bool {
+fn lessThanPort(a: Listener, b: Listener) bool {
     return a.port < b.port;
 }
 
@@ -257,7 +258,7 @@ pub fn mergeListeners(arena: std.mem.Allocator, all: []const Listener) ![]Listen
         if (seen) continue;
         try out.append(arena, listener);
     }
-    std.mem.sort(Listener, out.items, {}, lessThanPort);
+    sort.stable(Listener, arena, out.items, lessThanPort);
     return out.items;
 }
 

@@ -273,7 +273,7 @@ fn tryExec(e: *const Exec, borrowed: bool) u8 {
 /// of the shell's (a pipe end it kept would hold off a reader's EOF for as
 /// long as the run lasts).
 pub fn closeAllBut(keep: []i32) void {
-    std.mem.sort(i32, keep, {}, std.sort.asc(i32));
+    std.sort.insertion(i32, keep, {}, std.sort.asc(i32));
     var next: i32 = 0;
     for (keep) |fd| {
         if (fd > next) closeRange(next, fd - 1);

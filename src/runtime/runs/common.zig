@@ -7,6 +7,7 @@ const clock = @import("../../base/clock.zig");
 const atomic_file = @import("../../base/atomic_file.zig");
 const state = @import("../state.zig");
 const wire = @import("../wire.zig");
+const sort = @import("../../base/sort.zig");
 
 const linux = os.linux;
 const Context = state.Context;
@@ -150,8 +151,8 @@ pub fn loadAll(arena: std.mem.Allocator, runs: [:0]const u8) []Run {
         const run = load(arena, runs, name) orelse continue;
         list.append(arena, run) catch break;
     }
-    std.mem.sort(Run, list.items, {}, struct {
-        fn lessThan(_: void, a: Run, b: Run) bool {
+    sort.stable(Run, arena, list.items, struct {
+        fn lessThan(a: Run, b: Run) bool {
             if (a.meta.started_ms != b.meta.started_ms) return a.meta.started_ms < b.meta.started_ms;
             return std.mem.lessThan(u8, a.meta.name, b.meta.name);
         }
