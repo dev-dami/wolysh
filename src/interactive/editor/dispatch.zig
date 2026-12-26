@@ -31,7 +31,7 @@ fn defersLive(key: Key) bool {
     };
 }
 
-fn flushLive(self: *Editor) void {
+pub fn flushLive(self: *Editor) void {
     const changed = self.live_changed;
     self.live_due = false;
     self.live_changed = false;
@@ -70,7 +70,9 @@ pub fn handleKey(self: *Editor, key: Key) Outcome {
     self.recordUndo(before_cursor);
     self.live_due = true;
     self.live_changed = self.live_changed or !std.mem.eql(u8, self.before.items, self.buf.items);
-    if (!(defersLive(key) and term.inputWaiting(self.in_fd))) flushLive(self);
+    // An accepted line is drawn once more without a list, so the build waits
+    // for the unfinished-line path (Editor.finishLine) that needs it.
+    if (outcome != .accept and !(defersLive(key) and term.inputWaiting(self.in_fd))) flushLive(self);
     // Any other move or an edit ends the run of vertical moves.
     if (self.this_command == .vertical) {
         self.goal_at = self.cursor;
@@ -689,4 +691,29 @@ test "typing ahead builds the live list once, after the last key" {
     _ = linux.write(fds[1], "a", 1);
     typeText(&ed, "_");
     try testing.expectEqual(@as(usize, 1), ed.candidate_builds);
+}
+
+test "Enter on a bare command name builds no live list" {
+    var sh = try testShell();
+    defer sh.deinit();
+    try fixture.lowTierFixture(&sh);
+    sh.config.autocomplete = .auto;
+    var fds: [2]i32 = undefined;
+    if (linux.errno(linux.pipe2(&fds, .{})) != .SUCCESS) return error.SkipZigTest;
+    defer {
+        _ = linux.close(fds[0]);
+        _ = linux.close(fds[1]);
+    }
+    var ed = Editor.init(&sh, fds[0], -1);
+    defer ed.deinit();
+
+    _ = linux.write(fds[1], "a", 1);
+    typeText(&ed, "exi");
+    var sink: [1]u8 = undefined;
+    _ = linux.read(fds[0], &sink, 1);
+    ed.setLine("exit");
+    ed.live_due = true;
+    ed.live_changed = true;
+    try testing.expectEqual(Outcome.accept, ed.handleKey(.{ .byte = '\r' }));
+    try testing.expectEqual(@as(usize, 0), ed.candidate_builds);
 }
