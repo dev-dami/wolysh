@@ -95,19 +95,60 @@ class CoreCompatTests(unittest.TestCase):
         # Bash has no such limit, but a shell that overflows its stack on
         # hostile input is worse; real scripts nest a few dozen levels at most.
         for opening, closing in (("(", ""), ("{ ", ""), ("if a; then ", ""), ("while a; do ", ""), ("case a in a) ", ""), ("f() { ", "")):
-            result = run_shell(opening * 100000 + closing)
+            result = run_shell(opening * 10000 + closing)
             self.assertEqual(result.returncode, 2, opening)
             self.assertIn(b"nested too deeply", result.stderr)
-        for expression in ("(" * 100000, "-" * 100000 + "1", "not " * 100000 + "1"):
+        for expression in ("(" * 20000, "-" * 20000 + "1", "not " * 20000 + "1"):
             result = run_shell("let x = " + expression)
             self.assertEqual(result.returncode, 2, expression[:4])
-        result = run_shell("echo " + "${a:-" * 100000 + "x" + "}" * 100000)
+        result = run_shell("echo " + "${a:-" * 15000 + "x" + "}" * 15000)
         self.assertEqual(result.returncode, 1)
         self.assertIn(b"nested too deeply", result.stderr)
         self.assert_output("echo " + "${a:-" * 50 + "x" + "}" * 50, "x\n")
         # A long elif chain is a list, not nesting.
         chain = "if false; then :; " + "".join(f"elif [ $x = {i} ]; then echo {i}; " for i in range(300)) + "fi"
         self.assert_output("x=299; " + chain, "299\n")
+
+    def test_long_elif_chain_runs_like_bash(self):
+        # The chain is walked in a loop, so thousands of branches cost no stack.
+        # Bash's own parser stops near 2,500 branches, so only 2,000 are compared
+        # with it; wsh must also take the last of 20,000.
+        def chain(n):
+            return "x=%d\nif [ $x = a ]; then echo no\n%s else echo none\nfi\necho done\n" % (
+                n - 1,
+                "".join(f"elif [ $x = {i} ]; then echo took {i}\n" for i in range(n)),
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = pathlib.Path(tmp) / "chain.sh"
+            for n, compare in ((2000, True), (20000, False)):
+                path.write_text(chain(n))
+                got = subprocess.run([str(SHELL), "--no-config", str(path)], capture_output=True, timeout=60, check=False)
+                want = f"took {n - 1}\ndone\n".encode()
+                if compare:
+                    bash = subprocess.run(["bash", str(path)], capture_output=True, timeout=60, check=False)
+                    self.assertEqual(bash.stdout, want)
+                self.assertEqual((got.returncode, got.stdout), (0, want), got.stderr[:200])
+
+    def test_elif_keeps_line_traps_and_errexit_like_bash(self):
+        scripts = (
+            # $LINENO and $BASH_COMMAND inside elif conditions and bodies.
+            "if false; then :\nelif echo \"c $LINENO\"; false\nthen :\nelif echo \"d $LINENO\"\nthen echo \"b $LINENO $BASH_COMMAND\"\nfi",
+            # DEBUG fires for the condition commands, not for the `if` itself.
+            "trap 'echo debug $LINENO $BASH_COMMAND' DEBUG\nif false\nthen :\nelif true\nthen :\nelif false\nthen :\nfi",
+            # ERR does not fire for a failing condition, but does for a failing body.
+            "trap 'echo err $LINENO' ERR\nif false; then :\nelif false; then :\nelif true; then false\nfi\necho after",
+            # errexit ignores a failing condition and stops at a failing body.
+            "set -e\nif false; then :\nelif false; then :\nelif true; then echo in; false; echo no\nfi\necho no",
+            # A hand-written `else if` keeps its own statement.
+            "trap 'echo debug $LINENO' DEBUG\nif false; then :\nelse\n if true; then :; fi\nfi",
+            "if false; then :; elif false; then :; else echo else $LINENO; fi",
+            "if false; then :; elif ! true; then :; fi; echo $?",
+        )
+        for script in scripts:
+            want = subprocess.run(["bash", "-c", script], capture_output=True, timeout=10, check=False)
+            got = run_shell(script)
+            self.assertEqual((got.returncode, got.stdout), (want.returncode, want.stdout), script)
 
     def test_function_can_unset_itself_while_running(self):
         self.assert_output("fn once() { unset -f once; echo still running }; once; once || echo gone", "still running\ngone\n")

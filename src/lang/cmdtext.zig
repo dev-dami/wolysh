@@ -276,19 +276,46 @@ fn conditionText(arena: std.mem.Allocator, out: *List, cond: ast.Condition, leve
     if (cond.list) |stmts| try listText(arena, out, stmts, level);
 }
 
+const max_elif_indent = 32;
+
 fn compoundText(arena: std.mem.Allocator, out: *List, compound: *const ast.Compound, level: usize) Error!void {
     switch (compound.kind) {
-        .if_ => |node| {
-            if (node.cond.list == null) return out.appendSlice(arena, compound.text);
-            try out.appendSlice(arena, "if ");
-            try conditionText(arena, out, node.cond, level);
-            try out.appendSlice(arena, "; then");
-            try bodyText(arena, out, node.then.stmts, level);
-            if (node.else_) |else_block| {
+        .if_ => |first| {
+            if (first.cond.list == null) return out.appendSlice(arena, compound.text);
+            // An `elif` chain is printed as Bash does, each one nested in the
+            // `else` of the one before, but in a loop so a long chain costs no stack.
+            // The indent stops growing at `max_elif_indent` levels, as a chain of
+            // thousands would otherwise print megabytes of spaces.
+            var node = first;
+            var depth: usize = 0;
+            while (true) {
+                const at = level + 4 * @min(depth, max_elif_indent);
+                try out.appendSlice(arena, "if ");
+                try conditionText(arena, out, node.cond, at);
+                try out.appendSlice(arena, "; then");
+                try bodyText(arena, out, node.then.stmts, at);
+                const else_block = node.else_ orelse break;
                 try out.appendSlice(arena, "else");
-                try bodyText(arena, out, else_block.stmts, level);
+                if (node.else_is_elif) {
+                    const nested = else_block.stmts[0].pipeline.commands[0].compound.?.kind.if_;
+                    if (nested.cond.list != null) {
+                        try out.append(arena, '\n');
+                        try indent(arena, out, at + 4);
+                        node = nested;
+                        depth += 1;
+                        continue;
+                    }
+                }
+                try bodyText(arena, out, else_block.stmts, at);
+                break;
             }
-            try out.appendSlice(arena, "fi");
+            while (true) {
+                try out.appendSlice(arena, "fi");
+                if (depth == 0) break;
+                depth -= 1;
+                try out.appendSlice(arena, ";\n");
+                try indent(arena, out, level + 4 * @min(depth, max_elif_indent));
+            }
         },
         .while_ => |node| {
             if (node.cond.list == null) return out.appendSlice(arena, compound.text);
@@ -497,6 +524,26 @@ test "compound commands spread over lines" {
     try expectText("while true; do if true; then sleep 1; fi; done", "while true; do\n    if true; then\n        sleep 1;\n    fi;\ndone");
     try expectText("case x in x|y) sleep 1;; z) :;; esac", "case x in \n    x | y)\n        sleep 1\n    ;;\n    z)\n        :\n    ;;\nesac");
     try expectText("{ for i in a; do sleep 1; done; }", "{ for i in a;\ndo\n    sleep 1;\ndone; }");
+}
+
+test "an elif chain prints like the else-if it stands for, and a long one costs no stack" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    try expectText(
+        "if a; then b; elif c; then d; elif e; then g; else h; fi",
+        "if a; then\n    b;\nelse\n    if c; then\n        d;\n    else\n        if e; then\n            g;\n        else\n            h;\n        fi;\n    fi;\nfi",
+    );
+    try expectText(
+        "if a; then b; else if c; then d; else if e; then g; else h; fi; fi; fi",
+        "if a; then\n    b;\nelse\n    if c; then\n        d;\n    else\n        if e; then\n            g;\n        else\n            h;\n        fi;\n    fi;\nfi",
+    );
+    var src: std.ArrayList(u8) = .empty;
+    try src.appendSlice(a, "if a; then b; ");
+    for (0..20000) |_| try src.appendSlice(a, "elif a; then b; ");
+    try src.appendSlice(a, "fi");
+    const text = try firstText(a, src.items);
+    try std.testing.expect(text.len > 20000);
 }
 
 fn expectChainText(src: []const u8, want: []const u8) !void {

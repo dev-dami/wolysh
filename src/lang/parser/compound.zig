@@ -157,7 +157,9 @@ pub fn parseIfClause(self: *Parser) Error!ast.If {
         break;
     }
     while (chain.pop()) |c| {
-        tail = .{ .cond = c.cond, .then = c.then, .else_ = try self.wrapCompound(.{ .if_ = tail }, c.start, c.line) };
+        // Copied first: `tail` is also the result, which Zig fills field by field.
+        const inner = tail;
+        tail = .{ .cond = c.cond, .then = c.then, .else_ = try self.wrapCompound(.{ .if_ = inner }, c.start, c.line), .else_is_elif = true };
     }
     return tail;
 }
