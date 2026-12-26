@@ -228,26 +228,7 @@ pub fn capture(
     defer if (job_control) options.sh.?.takeTerminal();
 
     var output: std.ArrayList(u8) = .empty;
-    var timed_out = false;
-    const deadline: ?u64 = if (options.timeout_ms) |ms| monotonicMs() + ms else null;
-    var buf: [8192]u8 = undefined;
-    while (true) {
-        var wait_ms: i32 = -1;
-        if (deadline) |end| {
-            const now = monotonicMs();
-            if (now >= end) {
-                timed_out = true;
-                break;
-            }
-            wait_ms = @intCast(@min(end - now, std.math.maxInt(i32)));
-        }
-        var poll_fds = [_]posix.pollfd{.{ .fd = fds[0], .events = posix.POLL.IN, .revents = 0 }};
-        const ready = posix.poll(&poll_fds, wait_ms) catch break;
-        if (ready == 0) continue;
-        const n = sys.readSome(fds[0], &buf) orelse break;
-        if (n == 0) break;
-        try output.appendSlice(arena, buf[0..n]);
-    }
+    const timed_out = try readUntilEof(arena, fds[0], options.timeout_ms, &output);
     // The whole group: a hung grandchild would keep the shell's output open.
     if (timed_out) proc.signalGroup(pid, .KILL);
     const status = proc.waitPid(pid, 0);
@@ -256,6 +237,27 @@ pub fn capture(
         .status = if (status) |st| st.exitCode() else 1,
         .timed_out = timed_out,
     };
+}
+
+/// Reads `fd` into `output` until end of file or until `timeout_ms` passes.
+/// Returns true when it timed out.
+fn readUntilEof(arena: std.mem.Allocator, fd: i32, timeout_ms: ?u64, output: *std.ArrayList(u8)) !bool {
+    const deadline: ?u64 = if (timeout_ms) |ms| monotonicMs() + ms else null;
+    var buf: [8192]u8 = undefined;
+    while (true) {
+        var wait_ms: i32 = -1;
+        if (deadline) |end| {
+            const now = monotonicMs();
+            if (now >= end) return true;
+            wait_ms = @intCast(@min(end - now, std.math.maxInt(i32)));
+        }
+        var poll_fds = [_]posix.pollfd{.{ .fd = fd, .events = posix.POLL.IN, .revents = 0 }};
+        const ready = posix.poll(&poll_fds, wait_ms) catch return false;
+        if (ready == 0) continue;
+        const n = sys.readSome(fd, &buf) orelse return false;
+        if (n == 0) return false;
+        try output.appendSlice(arena, buf[0..n]);
+    }
 }
 
 fn monotonicMs() u64 {
