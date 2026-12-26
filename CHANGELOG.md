@@ -25,6 +25,10 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ### Fixed
 
+- `universal NAME=value` no longer fails with "the store is locked by another
+  shell" when many shells save at once and one is passed over for more than 8
+  seconds. It keeps waiting while the store is still being rewritten, up to 60
+  seconds, and still gives up after 8 seconds if the lock holder does nothing.
 - A port held by Node 24 is reported as `node`, not `MainThread`, in `ports` and
   in the hint after a command fails on a busy port.
 - Input nested more than 400 levels deep (`(`, `{`, `if`, `case`, `let (`, `[[ (`)
