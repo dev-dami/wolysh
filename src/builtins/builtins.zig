@@ -110,8 +110,6 @@ fn builtinLet(ctx: Ctx) u8 {
     return if (last != 0) 0 else 1;
 }
 
-// --- environment and variables ---------------------------------------------
-
 // --- lookup helpers --------------------------------------------------------
 
 fn builtinWhich(ctx: Ctx) u8 {

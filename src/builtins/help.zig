@@ -190,9 +190,7 @@ pub fn run(ctx: Ctx) u8 {
     while (true) {
         switch (parser.next()) {
             .end => break,
-            .invalid, .missing => |c| {
-                return common.badOption(ctx, "help", c, "wsh: help: usage: help [-ds] [pattern ...]\n");
-            },
+            .invalid, .missing => |c| return common.badOption(ctx, "help", c, "wsh: help: usage: help [-ds] [pattern ...]\n"),
             .option => |c| switch (c) {
                 'd' => style = .description,
                 's' => style = .short,

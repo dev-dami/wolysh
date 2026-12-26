@@ -35,9 +35,7 @@ pub fn run(ctx: Ctx) u8 {
     while (true) {
         switch (parser.next()) {
             .end => break,
-            .invalid, .missing => |c| {
-                return common.badOption(ctx, "enable", c, usage);
-            },
+            .invalid, .missing => |c| return common.badOption(ctx, "enable", c, usage),
             .option => |c| switch (c) {
                 'a' => all = true,
                 'n' => disable = true,

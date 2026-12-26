@@ -19,9 +19,7 @@ pub fn run(ctx: Ctx) u8 {
     while (true) {
         switch (parser.next()) {
             .end => break,
-            .invalid, .missing => |c| {
-                return common.badOption(ctx, "funcsave", c, usage);
-            },
+            .invalid, .missing => |c| return common.badOption(ctx, "funcsave", c, usage),
             .option => target = parser.optarg,
         }
     }

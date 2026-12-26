@@ -60,11 +60,7 @@ pub fn run(ctx: Ctx) u8 {
             .invalid => |c| {
                 return common.badOption(ctx, "fc", c, usage);
             },
-            .missing => |c| {
-                ctx.errFmt("wsh: fc: -{c}: option requires an argument\n", .{c});
-                ctx.err(usage);
-                return 2;
-            },
+            .missing => |c| return common.missingArg(ctx, "fc", c, usage),
             .option => |c| switch (c) {
                 'e' => editor = parser.optarg,
                 'l' => list = true,

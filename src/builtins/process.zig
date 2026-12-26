@@ -157,9 +157,7 @@ pub fn ulimit(ctx: Ctx) u8 {
     while (true) {
         switch (parser.next()) {
             .end => break,
-            .invalid, .missing => |c| {
-                return common.badOption(ctx, "ulimit", c, ulimit_usage);
-            },
+            .invalid, .missing => |c| return common.badOption(ctx, "ulimit", c, ulimit_usage),
             .option => |c| switch (c) {
                 'H' => hard = true,
                 'S' => soft = true,
@@ -317,9 +315,7 @@ pub fn umask(ctx: Ctx) u8 {
     while (true) {
         switch (parser.next()) {
             .end => break,
-            .invalid, .missing => |c| {
-                return common.badOption(ctx, "umask", c, "wsh: umask: usage: umask [-p] [-S] [mode]\n");
-            },
+            .invalid, .missing => |c| return common.badOption(ctx, "umask", c, "wsh: umask: usage: umask [-p] [-S] [mode]\n"),
             .option => |c| switch (c) {
                 'S' => symbolic = true,
                 'p' => reusable = true,
@@ -370,9 +366,7 @@ pub fn suspendBuiltin(ctx: Ctx) u8 {
     while (true) {
         switch (parser.next()) {
             .end => break,
-            .invalid, .missing => |c| {
-                return common.badOption(ctx, "suspend", c, "wsh: suspend: usage: suspend [-f]\n");
-            },
+            .invalid, .missing => |c| return common.badOption(ctx, "suspend", c, "wsh: suspend: usage: suspend [-f]\n"),
             .option => force = true,
         }
     }

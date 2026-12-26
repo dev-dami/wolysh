@@ -55,11 +55,7 @@ fn parseArgs(ctx: Ctx, opts: *Options) ?u8 {
         switch (parser.next()) {
             .end => break,
             .invalid => |c| return common.badOption(ctx, ctx.argv[0], c, mapfile_usage),
-            .missing => |c| {
-                ctx.errFmt("wsh: {s}: -{c}: option requires an argument\n", .{ ctx.argv[0], c });
-                ctx.err(mapfile_usage);
-                return 2;
-            },
+            .missing => |c| return common.missingArg(ctx, ctx.argv[0], c, mapfile_usage),
             .option => |c| switch (c) {
                 'd' => opts.delim = if (parser.optarg.len == 0) 0 else parser.optarg[0],
                 'n' => opts.limit = parseCount(ctx, parser.optarg, "invalid line count") orelse return 1,

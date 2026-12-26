@@ -51,9 +51,7 @@ pub fn jobsBuiltin(ctx: Ctx) u8 {
     while (true) {
         switch (parser.next()) {
             .end => break,
-            .invalid, .missing => |c| {
-                return common.badOption(ctx, "jobs", c, "wsh: jobs: usage: jobs [-lnprs] [jobspec ...]\n");
-            },
+            .invalid, .missing => |c| return common.badOption(ctx, "jobs", c, "wsh: jobs: usage: jobs [-lnprs] [jobspec ...]\n"),
             .option => |c| switch (c) {
                 'l' => format = .long,
                 'p' => format = .pids,
@@ -128,9 +126,7 @@ pub fn disownBuiltin(ctx: Ctx) u8 {
     while (true) {
         switch (parser.next()) {
             .end => break,
-            .invalid, .missing => |c| {
-                return common.badOption(ctx, "disown", c, "wsh: disown: usage: disown [-h] [-ar] [jobspec ... | pid ...]\n");
-            },
+            .invalid, .missing => |c| return common.badOption(ctx, "disown", c, "wsh: disown: usage: disown [-h] [-ar] [jobspec ... | pid ...]\n"),
             .option => |c| switch (c) {
                 'a' => every = true,
                 'h' => keep = true,

@@ -84,11 +84,7 @@ fn parseArgs(ctx: Ctx, opts: *Options) ?u8 {
         switch (parser.next()) {
             .end => break,
             .invalid => |c| return common.badOption(ctx, "read", c, read_usage),
-            .missing => |c| {
-                ctx.errFmt("wsh: read: -{c}: option requires an argument\n", .{c});
-                ctx.err(read_usage);
-                return 2;
-            },
+            .missing => |c| return common.missingArg(ctx, "read", c, read_usage),
             .option => |c| switch (c) {
                 'r' => opts.raw = true,
                 's' => opts.silent = true,

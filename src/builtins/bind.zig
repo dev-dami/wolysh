@@ -24,11 +24,7 @@ pub fn run(ctx: Ctx) u8 {
             .invalid => |c| {
                 return common.badOption(ctx, "bind", c, usage);
             },
-            .missing => |c| {
-                ctx.errFmt("wsh: bind: -{c}: option requires an argument\n", .{c});
-                ctx.err(usage);
-                return 2;
-            },
+            .missing => |c| return common.missingArg(ctx, "bind", c, usage),
             .option => |c| {
                 switch (c) {
                     'l' => for (bindings.functionNames()) |name| {

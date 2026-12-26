@@ -121,9 +121,7 @@ pub fn typeBuiltin(ctx: Ctx) u8 {
     while (true) {
         switch (parser.next()) {
             .end => break,
-            .invalid, .missing => |c| {
-                return common.badOption(ctx, "type", c, "wsh: type: usage: type [-afptP] name [name ...]\n");
-            },
+            .invalid, .missing => |c| return common.badOption(ctx, "type", c, "wsh: type: usage: type [-afptP] name [name ...]\n"),
             .option => |c| switch (c) {
                 'a' => how.all = true,
                 'f' => how.functions = false,
@@ -174,9 +172,7 @@ pub fn commandBuiltin(ctx: Ctx) u8 {
     while (true) {
         switch (parser.next()) {
             .end => break,
-            .invalid, .missing => |c| {
-                return common.badOption(ctx, "command", c, "wsh: command: usage: command [-pVv] command [arg ...]\n");
-            },
+            .invalid, .missing => |c| return common.badOption(ctx, "command", c, "wsh: command: usage: command [-pVv] command [arg ...]\n"),
             .option => |c| switch (c) {
                 'p' => use_standard_path = true,
                 'v' => terse = true,
@@ -240,11 +236,7 @@ pub fn hashBuiltin(ctx: Ctx) u8 {
             .invalid => |c| {
                 return common.badOption(ctx, "hash", c, hash_usage);
             },
-            .missing => |c| {
-                ctx.errFmt("wsh: hash: -{c}: option requires an argument\n", .{c});
-                ctx.err(hash_usage);
-                return 2;
-            },
+            .missing => |c| return common.missingArg(ctx, "hash", c, hash_usage),
             .option => |c| switch (c) {
                 'd' => forget = true,
                 'l' => {},
