@@ -4,6 +4,7 @@ const std = @import("std");
 const linux = @import("../../base/os.zig").linux;
 const validName = @import("../../base/names.zig").validName;
 const Ctx = @import("../../exec/builtin.zig").Ctx;
+const common = @import("../common.zig");
 const options = @import("../options.zig");
 const printf = @import("../printf.zig");
 const shellmod = @import("../../shell/shell.zig");
@@ -20,7 +21,6 @@ const interrupt_status = input_mod.interrupt_status;
 const Input = input_mod.Input;
 const parseFd = input_mod.parseFd;
 const readErrorText = input_mod.readErrorText;
-const outOfMemory = input_mod.outOfMemory;
 
 // --- mapfile -----------------------------------------------------------------
 
@@ -33,45 +33,43 @@ fn parseCount(ctx: Ctx, text: []const u8, what: []const u8) ?usize {
     };
 }
 
-pub fn mapfile(ctx: Ctx) u8 {
-    var delim: u8 = '\n';
-    var limit: usize = 0;
-    var origin: ?usize = null;
-    var skip: usize = 0;
-    var trim = false;
-    var fd = ctx.stdin;
-    var shown: i32 = 0;
-    var callback: ?[]const u8 = null;
-    var quantum: usize = 5000;
+const Options = struct {
+    delim: u8 = '\n',
+    limit: usize = 0,
+    origin: ?usize = null,
+    skip: usize = 0,
+    trim: bool = false,
+    fd: i32 = 0,
+    shown: i32 = 0,
+    callback: ?[]const u8 = null,
+    quantum: usize = 5000,
+    name: []const u8 = "MAPFILE",
+};
 
+/// Fills `opts` from the command line; the status to exit with once an error
+/// has been reported.
+fn parseArgs(ctx: Ctx, opts: *Options) ?u8 {
+    opts.fd = ctx.stdin;
     var parser = options.Parser.init(ctx.argv, "d:n:O:s:tu:C:c:");
     while (true) {
         switch (parser.next()) {
             .end => break,
-            .invalid => |c| {
-                ctx.errFmt("wsh: {s}: -{c}: invalid option\n", .{ ctx.argv[0], c });
-                ctx.err(mapfile_usage);
-                return 2;
-            },
-            .missing => |c| {
-                ctx.errFmt("wsh: {s}: -{c}: option requires an argument\n", .{ ctx.argv[0], c });
-                ctx.err(mapfile_usage);
-                return 2;
-            },
+            .invalid => |c| return common.badOption(ctx, ctx.argv[0], c, mapfile_usage),
+            .missing => |c| return common.missingArg(ctx, ctx.argv[0], c, mapfile_usage),
             .option => |c| switch (c) {
-                'd' => delim = if (parser.optarg.len == 0) 0 else parser.optarg[0],
-                'n' => limit = parseCount(ctx, parser.optarg, "invalid line count") orelse return 1,
-                'O' => origin = parseCount(ctx, parser.optarg, "invalid array origin") orelse return 1,
-                's' => skip = parseCount(ctx, parser.optarg, "invalid line count") orelse return 1,
-                't' => trim = true,
+                'd' => opts.delim = if (parser.optarg.len == 0) 0 else parser.optarg[0],
+                'n' => opts.limit = parseCount(ctx, parser.optarg, "invalid line count") orelse return 1,
+                'O' => opts.origin = parseCount(ctx, parser.optarg, "invalid array origin") orelse return 1,
+                's' => opts.skip = parseCount(ctx, parser.optarg, "invalid line count") orelse return 1,
+                't' => opts.trim = true,
                 'u' => {
-                    fd = parseFd(ctx, ctx.argv[0], parser.optarg) orelse return 1;
-                    shown = fd;
+                    opts.fd = parseFd(ctx, ctx.argv[0], parser.optarg) orelse return 1;
+                    opts.shown = opts.fd;
                 },
-                'C' => callback = parser.optarg,
+                'C' => opts.callback = parser.optarg,
                 'c' => {
-                    quantum = parseCount(ctx, parser.optarg, "invalid callback quantum") orelse return 1;
-                    if (quantum == 0) {
+                    opts.quantum = parseCount(ctx, parser.optarg, "invalid callback quantum") orelse return 1;
+                    if (opts.quantum == 0) {
                         ctx.errFmt("wsh: {s}: {s}: invalid callback quantum\n", .{ ctx.argv[0], parser.optarg });
                         return 1;
                     }
@@ -85,22 +83,77 @@ pub fn mapfile(ctx: Ctx) u8 {
         ctx.errFmt("wsh: {s}: too many arguments\n", .{ctx.argv[0]});
         return 2;
     }
-    const name = if (operands.len == 1) operands[0] else "MAPFILE";
-    if (!validName(name)) {
-        ctx.errFmt("wsh: {s}: `{s}': not a valid identifier\n", .{ ctx.argv[0], name });
+    if (operands.len == 1) opts.name = operands[0];
+    if (!validName(opts.name)) {
+        ctx.errFmt("wsh: {s}: `{s}': not a valid identifier\n", .{ ctx.argv[0], opts.name });
         return 1;
     }
-    if (ctx.sh.isReadonly(name)) {
-        ctx.errFmt("wsh: {s}: {s}: readonly variable\n", .{ ctx.argv[0], name });
+    if (ctx.sh.isReadonly(opts.name)) {
+        ctx.errFmt("wsh: {s}: {s}: readonly variable\n", .{ ctx.argv[0], opts.name });
         return 1;
     }
+    return null;
+}
+
+/// Reads the records into `lines`; the status is `interrupt_status` after an
+/// interrupt and 1 after a read error, in which case the lines read so far
+/// still count.
+fn readLines(ctx: Ctx, arena: Allocator, opts: Options, first: usize, lines: *std.ArrayList(value.Value)) Allocator.Error!u8 {
+    var input = Input.init(ctx.sh, opts.fd);
+    defer input.finish();
+    input.shown = opts.shown;
+    // Without a line limit everything is consumed, so a pipe can be drained
+    // in chunks.
+    input.greedy = opts.limit == 0;
+    var seen: usize = 0;
+    while (opts.limit == 0 or lines.items.len < opts.limit) {
+        var record: std.ArrayList(u8) = .empty;
+        var ended = false;
+        while (true) {
+            switch (input.next()) {
+                .byte => |c| {
+                    if (c == opts.delim) {
+                        ended = true;
+                        if (!opts.trim) try record.append(arena, c);
+                        break;
+                    }
+                    try record.append(arena, c);
+                },
+                .eof => break,
+                .timeout => unreachable,
+                .interrupted => return interrupt_status,
+                .failed => |e| {
+                    ctx.errFmt("wsh: {s}: read error: {d}: {s}\n", .{ ctx.argv[0], input.shown, readErrorText(e) });
+                    return 1;
+                },
+            }
+        }
+        if (!ended and record.items.len == 0) break;
+        seen += 1;
+        if (seen > opts.skip) {
+            if (opts.callback) |command| {
+                if (lines.items.len % opts.quantum == opts.quantum - 1) {
+                    try runCallback(ctx, arena, command, first + lines.items.len, record.items);
+                }
+            }
+            try lines.append(arena, .{ .string = record.items });
+        }
+        if (!ended) break;
+    }
+    return 0;
+}
+
+pub fn mapfile(ctx: Ctx) u8 {
+    var opts: Options = .{};
+    if (parseArgs(ctx, &opts)) |status| return status;
+    const name = opts.name;
 
     var arena_state = std.heap.ArenaAllocator.init(ctx.sh.gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
     var existing: []const value.Value = &.{};
-    if (origin) |start| {
+    if (opts.origin) |start| {
         if (ctx.sh.getVar(name)) |current| {
             existing = switch (current) {
                 .list => |items| items,
@@ -113,63 +166,17 @@ pub fn mapfile(ctx: Ctx) u8 {
             return 1;
         }
     }
-    const first = origin orelse 0;
+    const first = opts.origin orelse 0;
 
-    var input = Input.init(ctx.sh, fd);
-    input.shown = shown;
-    // Without a line limit everything is consumed, so a pipe can be drained
-    // in chunks.
-    input.greedy = limit == 0;
     var lines: std.ArrayList(value.Value) = .empty;
-    var status: u8 = 0;
-    var seen: usize = 0;
-    read_loop: while (limit == 0 or lines.items.len < limit) {
-        var record: std.ArrayList(u8) = .empty;
-        var ended = false;
-        while (true) {
-            switch (input.next()) {
-                .byte => |c| {
-                    if (c == delim) {
-                        ended = true;
-                        if (!trim) record.append(arena, c) catch return outOfMemory(ctx, &input);
-                        break;
-                    }
-                    record.append(arena, c) catch return outOfMemory(ctx, &input);
-                },
-                .eof => break,
-                .timeout => unreachable,
-                .interrupted => {
-                    status = interrupt_status;
-                    break :read_loop;
-                },
-                .failed => |e| {
-                    ctx.errFmt("wsh: {s}: read error: {d}: {s}\n", .{ ctx.argv[0], input.shown, readErrorText(e) });
-                    status = 1;
-                    break :read_loop;
-                },
-            }
-        }
-        if (!ended and record.items.len == 0) break;
-        seen += 1;
-        if (seen > skip) {
-            const index = first + lines.items.len;
-            if (callback) |command| {
-                if (lines.items.len % quantum == quantum - 1) {
-                    runCallback(ctx, arena, command, index, record.items) catch return outOfMemory(ctx, &input);
-                }
-            }
-            lines.append(arena, .{ .string = record.items }) catch return outOfMemory(ctx, &input);
-        }
-        if (!ended) break;
-    }
-    input.finish();
+    const status = readLines(ctx, arena, opts, first, &lines) catch return common.outOfMemory(ctx);
     if (status == interrupt_status) return status;
 
     var result: std.ArrayList(value.Value) = .empty;
-    result.appendSlice(arena, existing[0..@min(first, existing.len)]) catch return outOfMemory(ctx, &input);
-    result.appendSlice(arena, lines.items) catch return outOfMemory(ctx, &input);
+    result.appendSlice(arena, existing[0..@min(first, existing.len)]) catch return common.outOfMemory(ctx);
+    result.appendSlice(arena, lines.items) catch return common.outOfMemory(ctx);
     const end = first + lines.items.len;
-    if (end < existing.len) result.appendSlice(arena, existing[end..]) catch return outOfMemory(ctx, &input);
+    if (end < existing.len) result.appendSlice(arena, existing[end..]) catch return common.outOfMemory(ctx);
     ctx.sh.assignVar(name, .{ .list = result.items }) catch {
         ctx.errFmt("wsh: {s}: {s}: cannot assign\n", .{ ctx.argv[0], name });
         return 1;

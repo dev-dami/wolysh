@@ -509,17 +509,48 @@ fn walk(ctx: *Ctx, base: []const u8, segs: []const []const u8, si: usize) WalkEr
         return;
     }
 
-    for (try listDir(ctx, base)) |entry| {
+    // Match while reading, so only names that match are copied. The path is
+    // built here and the descriptor is closed before any recursion.
+    const matched = try listMatching(ctx, base, seg);
+    for (matched) |entry| {
         if (ctx.full()) return;
-        if (!hiddenAllowed(ctx, seg, entry.name)) continue;
-        if (!matchFrom(seg, 0, entry.name, 0, ctx.opts.matching())) continue;
-        const full = try joinPath(ctx.arena, base, entry.name);
         if (last) {
-            try emit(ctx, full, entry.kind);
-        } else if (try isDirFollow(ctx.arena, full, entry.kind)) {
-            try walk(ctx, full, segs, si + 1);
+            try emit(ctx, entry.name, entry.kind);
+        } else if (try isDirFollow(ctx.arena, entry.name, entry.kind)) {
+            try walk(ctx, entry.name, segs, si + 1);
         }
     }
+}
+
+/// The literal in a `*literal` segment such as `*.txt`, which then matches
+/// exactly the names ending in it. Not used with `nocaseglob` or a budget,
+/// whose step count the general matcher keeps.
+fn starTail(seg: []const u8, opts: Options) ?[]const u8 {
+    if (opts.nocase or opts.budget != null or seg.len < 2 or seg[0] != '*') return null;
+    const tail = seg[1..];
+    // `*(` opens an extended pattern.
+    if (tail[0] == '(') return null;
+    if (hasMetaOpts(tail, true) or std.mem.indexOfAny(u8, tail, "\\[") != null) return null;
+    if (!std.unicode.utf8ValidateSlice(tail)) return null;
+    return tail;
+}
+
+/// The entries of `base` that `seg` matches, as full paths in directory order.
+fn listMatching(ctx: *Ctx, base: []const u8, seg: []const u8) WalkError![]Listed {
+    const dir_z = try ctx.arena.dupeZ(u8, if (base.len == 0) "." else base);
+    var dir = fs.openDir(dir_z) orelse return &.{};
+    defer dir.close();
+    const mopts = ctx.opts.matching();
+    const tail = starTail(seg, ctx.opts);
+    var matched: std.ArrayList(Listed) = .empty;
+    while (dir.next()) |entry| {
+        if (!hiddenAllowed(ctx, seg, entry.name)) continue;
+        if (tail) |t| {
+            if (!std.mem.endsWith(u8, entry.name, t)) continue;
+        } else if (!matchFrom(seg, 0, entry.name, 0, mopts)) continue;
+        try matched.append(ctx.arena, .{ .name = try joinPath(ctx.arena, base, entry.name), .kind = entry.kind });
+    }
+    return matched.items;
 }
 
 /// `**`: zero or more directories. As the last segment it lists everything
@@ -770,6 +801,22 @@ test "many stars match in bounded work" {
     try std.testing.expect(!matchSegmentWith(pat, aaa, .{ .work = &budget }));
     try std.testing.expect(budget.truncated);
     try std.testing.expect(budget.steps > 50);
+}
+
+test "star-literal segments agree with the general matcher" {
+    const names = [_][]const u8{ "a.txt", ".txt", "txt", "a.txt.bak", "é.txt", "x\xff.txt", "(a)", "a(a)", "b[", "a[ab", "" };
+    const segs = [_][]const u8{ "*.txt", "*txt", "*(a)", "*[", "*[ab", "*\\.txt", "*é.txt", "*a)", "*.t?t", "*" };
+    for (segs) |seg| {
+        const opts: Options = .{};
+        for (names) |name| {
+            const want = matchFrom(seg, 0, name, 0, opts.matching());
+            const got = if (starTail(seg, opts)) |t| std.mem.endsWith(u8, name, t) else want;
+            try std.testing.expectEqual(want, got);
+        }
+    }
+    try std.testing.expect(starTail("*.txt", .{}) != null);
+    try std.testing.expect(starTail("*.txt", .{ .nocase = true }) == null);
+    try std.testing.expect(starTail("*(a)", .{}) == null);
 }
 
 test "metacharacter detection" {

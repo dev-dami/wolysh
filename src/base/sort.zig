@@ -9,11 +9,21 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 
 /// Sorts strings in byte order. Equal strings are the same bytes, so nobody
-/// can tell that the sort is not stable.
+/// can tell that the sort is not stable, and the prefix they all share (the
+/// directory of a glob's matches) need not be compared again.
 pub noinline fn strings(items: [][]const u8) void {
-    std.sort.pdq([]const u8, items, {}, struct {
-        fn less(_: void, a: []const u8, b: []const u8) bool {
-            return std.mem.lessThan(u8, a, b);
+    if (items.len < 2) return;
+    var shared = items[0].len;
+    for (items[1..]) |item| {
+        const n = @min(shared, item.len);
+        var i: usize = 0;
+        while (i < n and item[i] == items[0][i]) i += 1;
+        shared = i;
+        if (shared == 0) break;
+    }
+    std.sort.pdq([]const u8, items, shared, struct {
+        fn less(skip: usize, a: []const u8, b: []const u8) bool {
+            return std.mem.lessThan(u8, a[skip..], b[skip..]);
         }
     }.less);
 }
@@ -57,6 +67,18 @@ test "strings sort in byte order" {
     strings(&items);
     const want = [_][]const u8{ "", "B", "a", "a1", "a10", "b", "b", "\xc3\xa9" };
     for (want, items) |w, got| try testing.expectEqualStrings(w, got);
+}
+
+test "sorting skips the shared prefix and keeps byte order" {
+    var items = [_][]const u8{ "dir/b", "dir/a.txt", "dir/a", "dir/", "dir/B", "dir/\xff" };
+    strings(&items);
+    const want = [_][]const u8{ "dir/", "dir/B", "dir/a", "dir/a.txt", "dir/b", "dir/\xff" };
+    for (want, items) |w, g| try testing.expectEqualStrings(w, g);
+    var one = [_][]const u8{"x"};
+    strings(&one);
+    var same = [_][]const u8{ "ab", "ab" };
+    strings(&same);
+    try testing.expectEqualStrings("ab", same[1]);
 }
 
 test "stable keeps the order of equal items" {

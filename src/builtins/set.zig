@@ -1,6 +1,7 @@
 //! `set`: shell options, the positional parameters and the variable listing.
 
 const std = @import("std");
+const common = @import("common.zig");
 const Ctx = @import("../exec/builtin.zig").Ctx;
 const shellmod = @import("../shell/shell.zig");
 const quote = @import("../base/quote.zig");
@@ -86,10 +87,7 @@ pub fn run(ctx: Ctx) u8 {
 }
 
 fn replacePositional(ctx: Ctx, args: []const []const u8) u8 {
-    ctx.sh.setPositional(args) catch {
-        ctx.err("wsh: set: out of memory\n");
-        return 1;
-    };
+    ctx.sh.setPositional(args) catch return common.outOfMemory(ctx);
     return 0;
 }
 
@@ -116,17 +114,17 @@ fn listVariables(ctx: Ctx) u8 {
     const sh = ctx.sh;
     var names: std.ArrayList([]const u8) = .empty;
     defer names.deinit(sh.gpa);
-    sh.varNames(&names) catch return outOfMemory(ctx);
+    sh.varNames(&names) catch return common.outOfMemory(ctx);
     var env_it = sh.env.iterator();
     while (env_it.next()) |entry| {
-        if (!sh.hasVar(entry.key_ptr.*)) names.append(sh.gpa, entry.key_ptr.*) catch return outOfMemory(ctx);
+        if (!sh.hasVar(entry.key_ptr.*)) names.append(sh.gpa, entry.key_ptr.*) catch return common.outOfMemory(ctx);
     }
     sort.strings(names.items);
 
     var out: std.ArrayList(u8) = .empty;
     defer out.deinit(sh.gpa);
     for (names.items) |name| {
-        appendVariable(sh, &out, name) catch return outOfMemory(ctx);
+        appendVariable(sh, &out, name) catch return common.outOfMemory(ctx);
     }
     ctx.out(out.items);
     return 0;
@@ -161,11 +159,6 @@ fn appendVariable(sh: *Shell, out: *std.ArrayList(u8), name: []const u8) !void {
         if (text.len != 0) try quote.appendWord(out, gpa, text);
     }
     try out.append(gpa, '\n');
-}
-
-fn outOfMemory(ctx: Ctx) u8 {
-    ctx.err("wsh: set: out of memory\n");
-    return 1;
 }
 
 // --- tests ------------------------------------------------------------------

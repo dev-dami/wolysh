@@ -6,6 +6,7 @@
 
 const std = @import("std");
 const Ctx = @import("../exec/builtin.zig").Ctx;
+const common = @import("common.zig");
 const completion = @import("../context/completion/generate.zig");
 const testShell = @import("../testing.zig").shell;
 const linux = @import("../base/os.zig").linux;
@@ -163,10 +164,7 @@ pub fn runComplete(ctx: Ctx) u8 {
         return 2;
     }
     for (parsed.names) |name| {
-        define(ctx.sh.gpa, name, parsed.spec) catch {
-            ctx.err("wsh: complete: out of memory\n");
-            return 1;
-        };
+        define(ctx.sh.gpa, name, parsed.spec) catch return common.outOfMemory(ctx);
     }
     return 0;
 }
@@ -264,10 +262,7 @@ pub fn runCompgen(ctx: Ctx) u8 {
     const arena = arena_state.allocator();
 
     var candidates: std.ArrayList([]const u8) = .empty;
-    completion.generate(ctx.sh, arena, parsed.spec, .{ .word = word }, &candidates) catch {
-        ctx.err("wsh: compgen: out of memory\n");
-        return 1;
-    };
+    completion.generate(ctx.sh, arena, parsed.spec, .{ .word = word }, &candidates) catch return common.outOfMemory(ctx);
     if (candidates.items.len == 0) return 1;
     for (candidates.items) |candidate| {
         ctx.out(candidate);
