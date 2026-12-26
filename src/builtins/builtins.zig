@@ -151,17 +151,16 @@ fn builtinWhich(ctx: Ctx) u8 {
 }
 
 fn builtinBuiltin(ctx: Ctx) u8 {
-    if (ctx.argv.len < 2) {
-        ctx.err("wsh: builtin: expected a builtin name\n");
-        return 1;
-    }
-    const b = builtins.lookup(ctx.argv[1]) orelse {
-        ctx.errFmt("wsh: builtin: {s}: not a shell builtin\n", .{ctx.argv[1]});
+    var words = ctx.argv[1..];
+    if (words.len != 0 and std.mem.eql(u8, words[0], "--")) words = words[1..];
+    if (words.len == 0) return 0;
+    const b = builtins.lookup(words[0]) orelse {
+        ctx.errFmt("wsh: builtin: {s}: not a shell builtin\n", .{words[0]});
         return 1;
     };
     const inner = Ctx{
         .sh = ctx.sh,
-        .argv = ctx.argv[1..],
+        .argv = words,
         .stdin = ctx.stdin,
         .stdout = ctx.stdout,
         .stderr = ctx.stderr,

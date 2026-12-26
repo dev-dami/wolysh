@@ -10,23 +10,15 @@ const value_mod = @import("../base/value.zig");
 const strict = @import("../shell/strict.zig");
 
 const Shell = shellmod.Shell;
+const Prefix = @import("../shell/shell/shadow.zig").Prefix;
 
 pub const Error = expand_mod.Error || std.Io.Writer.Error || error{ ExecutionFailed, ReadonlyVariable };
 
-const Saved = struct {
-    name: []const u8,
-    /// The environment value the assignment shadowed, or null when there was
-    /// none.
-    value: ?[]const u8,
-    assigned: []const u8,
-    /// A shell variable of the same name, shadowed for the command so
-    /// builtins such as `IFS=: read` see the assignment.
-    variable: ?value_mod.Value,
-};
-
 pub const State = struct {
     sh: *Shell,
-    saved: []const Saved,
+    saved: []const Prefix.Entry,
+    /// What `declare -g` finds the assignments by, while they are in place.
+    prefix: ?*Prefix = null,
 
     pub fn apply(self: State) !void {
         for (self.saved) |entry| {
@@ -47,6 +39,7 @@ pub const State = struct {
     /// Puts the shadowed environment back. Call after the command has been
     /// launched, so children still inherit the temporary values.
     pub fn restore(self: State) void {
+        if (self.prefix) |prefix| self.sh.prefixes = prefix.outer;
         if (self.saved.len != 0) self.restoreEach();
     }
 
@@ -80,7 +73,7 @@ pub fn enter(sh: *Shell, arena: std.mem.Allocator, assigns: []const ast.PrefixAs
 
 /// Not inlined: a command without assignments must not carry this frame.
 noinline fn enterEach(sh: *Shell, arena: std.mem.Allocator, assigns: []const ast.PrefixAssign) Error!State {
-    var saved: std.ArrayList(Saved) = .empty;
+    var saved: std.ArrayList(Prefix.Entry) = .empty;
     // A failure part-way through must not leave half the assignments applied.
     errdefer (State{ .sh = sh, .saved = saved.items }).restoreEach();
     for (assigns) |assignment| {
@@ -104,7 +97,10 @@ noinline fn enterEach(sh: *Shell, arena: std.mem.Allocator, assigns: []const ast
         try sh.setEnv(assignment.name, assigned);
         if (variable != null) try sh.setVar(assignment.name, .{ .string = assigned });
     }
-    return .{ .sh = sh, .saved = saved.items };
+    const prefix = try arena.create(Prefix);
+    prefix.* = .{ .arena = arena, .saved = saved.items, .outer = sh.prefixes, .scopes = sh.scopes.items.len };
+    sh.prefixes = prefix;
+    return .{ .sh = sh, .saved = saved.items, .prefix = prefix };
 }
 
 /// `NAME=value` with no command word: the assignment outlives the line. It

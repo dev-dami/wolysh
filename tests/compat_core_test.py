@@ -70,6 +70,67 @@ class CoreCompatTests(unittest.TestCase):
             "WSH_CORE_INHERITED=changed; /bin/sh -c 'echo $WSH_CORE_INHERITED'", "changed\n", env=env
         )
 
+    def test_declare_g_sets_the_global_under_a_local_or_a_prefix_assignment(self):
+        # Bash 5.2 output.
+        for command, expected in [
+            ('x=0; x=1 eval "declare -g x=3"; echo "[$x]"', '[3]\n'),
+            ('x=1 eval "declare -g x=3"; echo "[$x]"', '[3]\n'),
+            ('f(){ local x=1; declare -g x=3; }; f; echo "[$x]"', '[3]\n'),
+            ('f(){ local x=1; declare -g x=3; echo $x; }; x=0; f; echo "[$x]"', '1\n[3]\n'),
+            ('f(){ g; echo f $x; }; g(){ local x=1; declare -g x=3; }; x=0; f; echo "[$x]"', 'f 3\n[3]\n'),
+            ('f(){ g; }; g(){ declare -g x=3; }; x=1 y=2 f; echo "[$x][$y]"', '[3][]\n'),
+            ('f(){ declare -ga x=(a b); }; x=1 f; echo "[${x[*]}]"', '[a b]\n'),
+            ('f(){ declare -gi x=3+4; }; x=1 f; echo "[$x]"', '[7]\n'),
+            ('f(){ local x=1; g; echo $x; }; g(){ local x=2; declare -g x=3; echo $x; }; x=0; f; echo "[$x]"', '2\n1\n[3]\n'),
+            ('f(){ local x=1; x=2 g; echo $x; }; g(){ declare -g x=3; echo $x; }; x=0; x=9 f; echo "[$x]"', '2\n1\n[3]\n'),
+            ('f(){ local -i x=1; declare -g x=3+4; x=2+2; echo $x; }; f; echo "[$x]"; x=1+1; echo $x', '4\n[3+4]\n1+1\n'),
+            ('f(){ local x=1; declare -gi x=3+4; x=2+2; echo $x; }; f; echo "[$x]"; x=1+1; echo $x', '2+2\n[7]\n2\n'),
+            ('f(){ local x=1; declare -gA x=([a]=1 [b]=2); echo $x; }; f; echo "${x[a]}${x[b]}"', '1\n12\n'),
+            ('f(){ local x=1; declare -g x; echo $x; }; x=7; f; echo "[$x]"', '1\n[7]\n'),
+            ('f(){ local x=1; declare -g x+=b; }; x=a; f; echo "[$x]"', '[ab]\n'),
+            ('f(){ local IFS=:; declare -g IFS=,; }; f; a="1,2"; echo $a', '1 2\n'),
+            ('f(){ declare -g y=5; }; f; echo $y', '5\n'),
+            ('f(){ local a=(1 2); declare -g a=(3 4 5); echo ${a[@]}; }; f; echo ${a[@]}', '1 2\n3 4 5\n'),
+        ]:
+            with self.subTest(command=command):
+                self.assert_output(command, expected)
+
+    def test_command_and_builtin_run_the_words_that_run_shell_code(self):
+        # Bash 5.2 output.
+        for command, expected in [
+            ('x=1 command eval \'echo $x\'; echo "[$x]"', '1\n[]\n'),
+            ('command eval "echo hi"', 'hi\n'),
+            ('command . /dev/null; echo $?', '0\n'),
+            ('f(){ command return 3; echo no; }; f; echo $?', '3\n'),
+            ('f(){ builtin return 3; echo no; }; f; echo $?', '3\n'),
+            ('for i in 1 2; do command break; done; echo $i', '1\n'),
+            ('for i in 1 2 3; do for j in 1 2; do builtin break 2; done; done; echo $i$j', '11\n'),
+            ('for i in 1 2; do builtin continue; echo no; done; echo $i', '2\n'),
+            ('r=return; f(){ $r 4; echo no; }; f; echo $?', '4\n'),
+            ('eval(){ echo mine; }; builtin eval "echo hi"; command eval "echo hey"; eval x', 'hi\nhey\nmine\n'),
+            ('b=builtin; $b eval "echo hi"', 'hi\n'),
+            ('builtin command eval "echo hi"', 'hi\n'),
+            ('command builtin source /dev/null; echo $?', '0\n'),
+            ('builtin -- echo hi', 'hi\n'),
+            ('builtin; echo $?', '0\n'),
+            ('command; echo $?', '0\n'),
+            ('command -p eval "echo p"', 'p\n'),
+            ('command -- eval "echo p"', 'p\n'),
+            ("builtin eval 'x=5'; echo $x", '5\n'),
+            ('echo a | command eval \'read v; echo "got $v"\'', 'got a\n'),
+            ("command eval 'echo out' >/dev/null; echo done", 'done\n'),
+            ('set -e; command eval false; echo no', ''),
+            ('set -e; command eval false || echo caught', 'caught\n'),
+            ('command(){ echo f "$@"; }; command eval 1', 'f eval 1\n'),
+            ('command -p command -p echo hi', 'hi\n'),
+            ('command exit 5', ''),
+            ("v=$(command eval 'echo sub'); echo $v", 'sub\n'),
+        ]:
+            with self.subTest(command=command):
+                done = subprocess.run([str(SHELL), "--no-config", "-c", command], capture_output=True, text=True,
+                                      stdin=subprocess.DEVNULL, timeout=10)
+                self.assertEqual(done.stdout, expected, done.stderr)
+
     def test_a_variable_set_in_a_call_with_a_prefix_assignment_goes_with_it(self):
         # Bash 5.2 output. A prefix assignment makes a variable of the call's
         # own: what the call assigns to it is gone once the call returns.
