@@ -175,11 +175,7 @@ fn takeControllingTerminal(sh: *Shell, tty_fd: i32) void {
     }
     sh.shell_pgid = sys.getpgid(0) orelse sh.pid;
 
-    while (true) {
-        const foreground = sys.tcgetpgrp(tty_fd) orelse break;
-        if (foreground == sh.shell_pgid) break;
-        proc.signalGroup(sh.shell_pgid, .TTOU);
-    }
+    proc.waitForForeground(tty_fd, sh.shell_pgid);
 
     sh.tty_fd = tty_fd;
     sh.job_control = true;

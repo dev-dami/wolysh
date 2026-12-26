@@ -27,6 +27,7 @@ pub const unignoreTrappedChld = signals.unignoreTrappedChld;
 pub const signalProcess = signals.signalProcess;
 pub const sendSignal = signals.sendSignal;
 pub const signalGroup = signals.signalGroup;
+pub const waitForForeground = signals.waitForForeground;
 pub const probeProcess = signals.probeProcess;
 pub const locate = lookup.locate;
 pub const errorText = lookup.errorText;

@@ -247,10 +247,16 @@ fn sameFile(a: [:0]const u8, b: [:0]const u8) bool {
 /// The HEAD file of the repository rooted at `dir`, following the `gitdir:`
 /// pointer a worktree or submodule keeps in a `.git` file.
 fn readGitHead(arena: std.mem.Allocator, dir: []const u8) !?[]const u8 {
-    const head_path = try std.fmt.allocPrintSentinel(arena, "{s}/.git/HEAD", .{dir}, 0);
-    if (try fs.readFileAlloc(arena, head_path, 4096)) |data| return data;
-
+    // One look at `.git` settles it: most directories on the way up have none.
     const dot_git = try std.fmt.allocPrintSentinel(arena, "{s}/.git", .{dir}, 0);
+    switch (fs.kind(dot_git) orelse return null) {
+        .dir => {
+            const head_path = try std.fmt.allocPrintSentinel(arena, "{s}/HEAD", .{dot_git}, 0);
+            return fs.readFileAlloc(arena, head_path, 4096);
+        },
+        .file => {},
+        else => return null,
+    }
     const pointer = (try fs.readFileAlloc(arena, dot_git, 4096)) orelse return null;
     const line = std.mem.trim(u8, pointer, " \t\r\n");
     const marker = "gitdir: ";

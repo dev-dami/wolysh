@@ -270,7 +270,9 @@ class EditorTests(unittest.TestCase):
         s.send(b"\x15")
         s.buf = b""
         s.send(b"git checkout fea\t")
-        self.assertTrue(s.read_until(b"git checkout feature-xyz ", plain=True), s.plain()[-300:])
+        # ^U and the new line arrive together, so the editor draws the line
+        # once, as a change from the old one: read the screen, not the bytes.
+        self.assertTrue(s.read_until(b"git checkout feature-xyz ", screen=True), s.screen_text()[-300:])
 
     @unittest.skipIf(sys.platform == "darwin", "the BSD ls has no --help")
     def test_long_options_from_help(self):

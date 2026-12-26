@@ -3,6 +3,7 @@
 const std = @import("std");
 const os = @import("../os.zig");
 const sys = @import("../sys.zig");
+const clock = @import("../clock.zig");
 
 const linux = os.linux;
 
@@ -376,6 +377,29 @@ fn reachesShell(target: i32) bool {
 
 pub fn signalGroup(pgid: i32, sig: linux.SIG) void {
     _ = linux.kill(-pgid, sig);
+}
+
+/// Waits until `pgid` owns the terminal, as Bash's `initialize_job_control`
+/// does: a shell started in the background stops its own group with SIGTTOU
+/// and tries again when it is continued. The shell ignores SIGTTOU, so the
+/// default is put back for the one signal, or it would be a no-op and the
+/// loop a busy spin. A stop signal never reaches an orphaned group, where
+/// the kernel drops it; a send that returns at once, repeatedly, means that,
+/// so the shell gives up and goes on without the terminal.
+pub fn waitForForeground(tty_fd: i32, pgid: i32) void {
+    var unstopped: u8 = 0;
+    while (true) {
+        const foreground = sys.tcgetpgrp(tty_fd) orelse return;
+        if (foreground == pgid) return;
+        setHandler(.TTOU, linux.SIG.DFL);
+        const sent = clock.monotonicMs();
+        signalGroup(pgid, .TTOU);
+        setHandler(.TTOU, linux.SIG.IGN);
+        if (clock.monotonicMs() - sent >= 5) continue;
+        unstopped += 1;
+        if (unstopped >= 50) return;
+        clock.sleepMs(10);
+    }
 }
 
 /// Signal 0 (`kill -0`): reports whether the process exists and is ours to

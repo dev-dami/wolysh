@@ -29,6 +29,8 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
   in the hint after a command fails on a busy port.
 - A signal that was ignored when the shell started stays ignored in the programs
   it runs, as in Bash, so `nohup wsh script` protects them from a hangup too.
+- An interactive `wsh` started in the background now stops itself and waits to
+  be brought to the foreground, as Bash does, instead of using a whole CPU.
 
 ## [0.9.0] - 2026-12-22
 

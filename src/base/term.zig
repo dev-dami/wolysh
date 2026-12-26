@@ -115,6 +115,12 @@ pub fn wakePending() bool {
     return linux.poll(&fds, 1, 0) == 1;
 }
 
+/// True when `fd` already has input to read, so a read would not wait.
+pub fn inputWaiting(fd: i32) bool {
+    var fds = [_]linux.pollfd{.{ .fd = fd, .events = linux.POLL.IN, .revents = 0 }};
+    return linux.poll(&fds, 1, 0) == 1 and fds[0].revents & linux.POLL.IN != 0;
+}
+
 /// Reads one byte, reporting EINTR instead of retrying it. SIGHUP, SIGWINCH
 /// and SIGCHLD stay blocked until `ppoll` unblocks them atomically, so one
 /// that arrived while the prompt was drawn interrupts the wait instead of
