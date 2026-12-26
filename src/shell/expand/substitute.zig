@@ -25,6 +25,12 @@ pub fn substitute(self: *Expander, src: []const u8, quoted: bool) Error!void {
     if (trimmed.len == 0) return;
     if (inputRedirectOnly(trimmed)) |target| return self.substituteFile(target, quoted);
     const runner = self.sh.subst_runner orelse return;
+    if (self.sh.expansion_depth >= shell.max_expansion_depth) {
+        self.report("$()", "nested too deeply");
+        return Error.BadSubstitution;
+    }
+    self.sh.expansion_depth += 1;
+    defer self.sh.expansion_depth -= 1;
     // The body runs as written: trimming it would turn a final
     // `\`-newline continuation into a literal backslash.
     const result = runner(self.sh, src, self.arena) catch return Error.SubstitutionFailed;

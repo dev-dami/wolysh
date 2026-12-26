@@ -19,6 +19,12 @@ pub const Error = error{
 /// dropped. Empty input is 0. On failure `errorMessage` says why.
 pub fn evaluate(sh: *shell.Shell, arena: std.mem.Allocator, src: []const u8) Error!i64 {
     message_len = 0;
+    if (sh.expansion_depth >= shell.max_expansion_depth) {
+        setMessage("{s}: expression nested too deeply", .{std.mem.trim(u8, src[0..@min(src.len, 40)], " \t\r\n")});
+        return error.InvalidArithmetic;
+    }
+    sh.expansion_depth += 1;
+    defer sh.expansion_depth -= 1;
     const text = try expandText(sh, arena, src);
     return evaluateExpanded(sh, arena, text);
 }

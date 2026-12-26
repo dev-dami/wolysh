@@ -126,8 +126,6 @@ pub fn wrapCompound(self: *Parser, kind: ast.Compound.Kind, start: usize, line: 
 /// `if cond { } [else ...]` or `if list; then list; [elif ...] [else list;] fi`.
 /// The current token is `if` or `elif`.
 pub fn parseIfClause(self: *Parser) Error!ast.If {
-    try self.enter();
-    defer self.leave();
     // An `elif` chain is read in a loop and linked back to front, so a long
     // chain costs no parser recursion and does not count as nesting.
     const Elif = struct { cond: ast.Condition, then: *ast.Block, start: usize, line: u32 };
@@ -179,6 +177,9 @@ pub fn parseNativeElse(self: *Parser) Error!?*ast.Block {
     if (isKeyword(self.tok, "if")) {
         const start = self.tok.start;
         const line = lineOf(self.tok);
+        // This link does not pass through `parseStmt`, so it counts itself.
+        try self.enter();
+        defer self.leave();
         const nested = try self.parseIfClause();
         return try self.wrapCompound(.{ .if_ = nested }, start, line);
     }

@@ -69,8 +69,8 @@ pub const Parser = struct {
     /// Set while reading a native `if`/`while`/`until` condition, where a
     /// standalone `{` after a command opens the body instead of a group.
     cond_brace: bool = false,
-    /// Open groups and parentheses, against `max_depth`: hostile input fails
-    /// with a syntax error before it can overflow the stack.
+    /// Open statements, expressions and `else if` links, against `max_depth`:
+    /// hostile input fails with a syntax error before it can overflow the stack.
     depth: u32 = 0,
 
     pub fn init(arena: std.mem.Allocator, src: []const u8) Parser {
@@ -230,8 +230,6 @@ pub const Parser = struct {
     }
 
     pub fn parseStmtList(self: *Parser, out: *std.ArrayList(ast.Stmt)) Error!void {
-        try self.enter();
-        defer self.leave();
         // A nested list never ends at a native condition's `{`.
         const saved_cond_brace = self.cond_brace;
         self.cond_brace = false;
@@ -280,6 +278,11 @@ pub const Parser = struct {
     }
 
     pub fn parseStmt(self: *Parser) Error!ast.Stmt {
+        // Every nested construct (group, subshell, any clause, a function
+        // body, a condition) reads its statements through here, so this is
+        // the one place that counts a level of nesting.
+        try self.enter();
+        defer self.leave();
         if (self.tok.tag == .invalid) return self.fail("unexpected character");
         for (keywords) |kw| {
             if (isKeyword(self.tok, kw)) {
@@ -1113,4 +1116,78 @@ test "a long elif chain is not nesting" {
     const src = try std.mem.concat(a, u8, &.{ "if a; then b; ", try repeated(a, "", "elif a; then b; ", 5000), "else c; fi" });
     var p = Parser.init(a, src);
     _ = try p.parseProgram();
+}
+
+const Shape = struct { open: []const u8, close: []const u8 };
+
+// One entry per construct that nests: each must count one level per level.
+const shapes = [_]Shape{
+    .{ .open = "if :; then ", .close = "; fi" },
+    .{ .open = "if :; then ", .close = "; else :; fi" },
+    .{ .open = "while ", .close = "; do :; done" },
+    .{ .open = "until ", .close = "; do :; done" },
+    .{ .open = "while :; do ", .close = "; done" },
+    .{ .open = "for i in 1; do ", .close = "; done" },
+    .{ .open = "select i in 1; do ", .close = "; done" },
+    .{ .open = "case a in a) ", .close = "; esac" },
+    .{ .open = "f() { ", .close = "; }" },
+    .{ .open = "function f { ", .close = "; }" },
+    .{ .open = "fn f() { ", .close = " }" },
+    .{ .open = "if x { ", .close = " }" },
+    .{ .open = "if x { :; } else if y { ", .close = " }" },
+    .{ .open = "while x { ", .close = " }" },
+    .{ .open = "{ ", .close = "; }" },
+    .{ .open = "( ", .close = " )" },
+};
+
+test "every nesting construct counts one level per level" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    for (shapes) |shape| {
+        // The innermost command is the 400th statement of the nest at most.
+        for ([_]usize{ 100, 190 }) |n| {
+            const src = try std.mem.concat(a, u8, &.{ try repeated(a, "", shape.open, n), ":", try repeated(a, "", shape.close, n) });
+            var p = Parser.init(a, src);
+            _ = p.parseProgram() catch |err| {
+                std.debug.print("rejected at {d}: {s} ({s})\n", .{ n, shape.open, p.err_msg });
+                return err;
+            };
+        }
+        const deep = try std.mem.concat(a, u8, &.{ try repeated(a, "", shape.open, 100_000), ":", try repeated(a, "", shape.close, 100_000) });
+        var p = Parser.init(a, deep);
+        try std.testing.expectError(error.SyntaxError, p.parseProgram());
+    }
+}
+
+test "a nest of 399 ifs parses and 400 does not" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    for ([_]usize{ 399, 400 }) |n| {
+        const src = try std.mem.concat(a, u8, &.{ try repeated(a, "", "if :; then ", n), ":", try repeated(a, "", "; fi", n) });
+        var p = Parser.init(a, src);
+        if (n == 399) _ = try p.parseProgram() else try std.testing.expectError(error.SyntaxError, p.parseProgram());
+    }
+}
+
+test "long flat chains parse without nesting" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const n = 100_000;
+    const chains = [_]struct { prefix: []const u8, unit: []const u8 }{
+        .{ .prefix = "let x = 1", .unit = "+1" },
+        .{ .prefix = "let x = a", .unit = "[0]" },
+        .{ .prefix = "let x = 1", .unit = " && 1" },
+        .{ .prefix = ":", .unit = " && :" },
+        .{ .prefix = ":", .unit = " | :" },
+        .{ .prefix = ":", .unit = "; :" },
+        .{ .prefix = "[[ a", .unit = " && b" },
+    };
+    for (chains) |chain| {
+        const src = try std.mem.concat(a, u8, &.{ try repeated(a, chain.prefix, chain.unit, n), if (chain.prefix[0] == '[') " ]]" else "" });
+        var p = Parser.init(a, src);
+        _ = try p.parseProgram();
+    }
 }
