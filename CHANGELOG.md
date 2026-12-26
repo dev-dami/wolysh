@@ -22,6 +22,13 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
   a cancelled or older line back.
 - The source is organised in layers, one folder each, and the largest files are
   split. Nothing changes in how the shell behaves.
+- Scripts do less work: a function is parsed once and not on every call, plain
+  words and `$name` skip the general expansion passes, and globs, arithmetic and
+  `${x##*.}` have shorter paths.
+- `$(echo ...)`, `$(printf ...)` and other bodies that only print run inside the
+  shell. Programs start without copying the shell first (`posix_spawn` on macOS).
+- The release build compiles with less work and gives a smaller binary: sorting
+  and message formatting are compiled once and not once for each use.
 - A command typed ahead of the first prompt, or pasted with several lines,
   runs sooner: pressing Enter no longer builds the completion list for a line
   that is about to run, and the shell starts with less set-up work.
@@ -36,7 +43,8 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
   in the hint after a command fails on a busy port.
 - Input nested more than 400 levels deep (`(`, `{`, `if`, `case`, `let (`, `[[ (`)
   is a syntax error with status 2, and a `${a:-${a:-...` chain that deep is an
-  expansion error, instead of a crash of the shell. A long `elif` chain is not nesting, and runs in a loop, so thousands of branches work.
+  expansion error, instead of a crash of the shell. A long `elif` chain is not
+  nesting, and runs in a loop, so thousands of branches work.
 - A signal that was ignored when the shell started stays ignored in the programs
   it runs, as in Bash, so `nohup wsh script` protects them from a hangup too.
 - An interactive `wsh` started in the background now stops itself and waits to
