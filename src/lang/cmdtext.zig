@@ -217,9 +217,7 @@ fn functionText(arena: std.mem.Allocator, out: *List, decl: ast.FnDecl, level: u
         // A native `fn` has no Bash form.
         return out.appendSlice(arena, decl.source);
     };
-    try out.appendSlice(arena, "function ");
-    try out.appendSlice(arena, decl.name);
-    try out.appendSlice(arena, " () \n");
+    try out.print(arena, "function {s} () \n", .{decl.name});
     try indent(arena, out, level);
     try out.appendSlice(arena, "{ \n");
     if (cmd.group) |body| {
@@ -264,63 +262,79 @@ fn keywordCount(arena: std.mem.Allocator, out: *List, word: []const u8, n: u32) 
     if (n > 1) try out.print(arena, " {d}", .{n});
 }
 
+/// What follows a loop's head: `sep` (a newline puts `do` on its own line),
+/// then `do`, the body and `done`.
+fn loopBody(arena: std.mem.Allocator, out: *List, stmts: []const ast.Stmt, level: usize, sep: []const u8) Error!void {
+    try out.appendSlice(arena, sep);
+    if (sep[sep.len - 1] == '\n') try indent(arena, out, level);
+    try out.appendSlice(arena, "do");
+    try bodyText(arena, out, stmts, level);
+    try out.appendSlice(arena, "done");
+}
+
 fn conditionText(arena: std.mem.Allocator, out: *List, cond: ast.Condition, level: usize) Error!void {
     if (cond.list) |stmts| try listText(arena, out, stmts, level);
 }
 
+const max_elif_indent: usize = 32;
+
 fn compoundText(arena: std.mem.Allocator, out: *List, compound: *const ast.Compound, level: usize) Error!void {
     switch (compound.kind) {
-        .if_ => |node| {
-            if (node.cond.list == null) return out.appendSlice(arena, compound.text);
-            try out.appendSlice(arena, "if ");
-            try conditionText(arena, out, node.cond, level);
-            try out.appendSlice(arena, "; then");
-            try bodyText(arena, out, node.then.stmts, level);
-            if (node.else_) |else_block| {
+        .if_ => |first| {
+            if (first.cond.list == null) return out.appendSlice(arena, compound.text);
+            // An `elif` chain is printed as Bash does, each one nested in the
+            // `else` of the one before, but in a loop so a long chain costs no stack.
+            // The indent stops growing at `max_elif_indent` levels, as a chain of
+            // thousands would otherwise print megabytes of spaces.
+            var node = first;
+            var depth: usize = 0;
+            while (true) {
+                const at = level + 4 * @as(usize, @min(depth, max_elif_indent));
+                try out.appendSlice(arena, "if ");
+                try conditionText(arena, out, node.cond, at);
+                try out.appendSlice(arena, "; then");
+                try bodyText(arena, out, node.then.stmts, at);
+                const else_block = node.else_ orelse break;
                 try out.appendSlice(arena, "else");
-                try bodyText(arena, out, else_block.stmts, level);
+                if (node.else_is_elif) {
+                    const nested = else_block.stmts[0].pipeline.commands[0].compound.?.kind.if_;
+                    if (nested.cond.list != null) {
+                        try out.append(arena, '\n');
+                        try indent(arena, out, at + 4);
+                        node = nested;
+                        depth += 1;
+                        continue;
+                    }
+                }
+                try bodyText(arena, out, else_block.stmts, at);
+                break;
             }
-            try out.appendSlice(arena, "fi");
+            while (true) {
+                try out.appendSlice(arena, "fi");
+                if (depth == 0) break;
+                depth -= 1;
+                try out.appendSlice(arena, ";\n");
+                try indent(arena, out, level + 4 * @as(usize, @min(depth, max_elif_indent)));
+            }
         },
         .while_ => |node| {
             if (node.cond.list == null) return out.appendSlice(arena, compound.text);
             try out.appendSlice(arena, if (node.until) "until " else "while ");
             try conditionText(arena, out, node.cond, level);
-            try out.appendSlice(arena, "; do");
-            try bodyText(arena, out, node.body.stmts, level);
-            try out.appendSlice(arena, "done");
+            try loopBody(arena, out, node.body.stmts, level, "; ");
         },
         .for_, .select_ => |node| {
-            try out.appendSlice(arena, if (compound.kind == .for_) "for " else "select ");
-            try out.appendSlice(arena, node.name);
-            try out.appendSlice(arena, " in");
-            for (node.items) |word| {
-                try out.append(arena, ' ');
-                try out.appendSlice(arena, word);
-            }
-            try out.appendSlice(arena, ";\n");
-            try indent(arena, out, level);
-            try out.appendSlice(arena, "do");
-            try bodyText(arena, out, node.body.stmts, level);
-            try out.appendSlice(arena, "done");
+            try out.print(arena, "{s} {s} in", .{ if (compound.kind == .for_) "for" else "select", node.name });
+            for (node.items) |word| try out.print(arena, " {s}", .{word});
+            try loopBody(arena, out, node.body.stmts, level, ";\n");
         },
         .arith_for => |node| {
-            try out.appendSlice(arena, "for ((");
-            try out.appendSlice(arena, std.mem.trim(u8, node.init, " \t"));
-            try out.appendSlice(arena, "; ");
-            try out.appendSlice(arena, std.mem.trim(u8, node.cond, " \t"));
-            try out.appendSlice(arena, "; ");
-            try out.appendSlice(arena, std.mem.trim(u8, node.step, " \t"));
-            try out.appendSlice(arena, "))\n");
-            try indent(arena, out, level);
-            try out.appendSlice(arena, "do");
-            try bodyText(arena, out, node.body.stmts, level);
-            try out.appendSlice(arena, "done");
+            const t = " \t";
+            try out.print(arena, "for (({s}; {s}; {s}))", .{ std.mem.trim(u8, node.init, t), std.mem.trim(u8, node.cond, t), std.mem.trim(u8, node.step, t) });
+            try loopBody(arena, out, node.body.stmts, level, "\n");
         },
         .case_ => |node| {
-            try out.appendSlice(arena, "case ");
-            try out.appendSlice(arena, node.word);
-            try out.appendSlice(arena, " in \n");
+            try out.print(arena, "case {s} in \n", .{node.word});
             for (node.items) |item| {
                 try indent(arena, out, level + 4);
                 for (item.patterns, 0..) |pattern, i| {
@@ -510,6 +524,26 @@ test "compound commands spread over lines" {
     try expectText("while true; do if true; then sleep 1; fi; done", "while true; do\n    if true; then\n        sleep 1;\n    fi;\ndone");
     try expectText("case x in x|y) sleep 1;; z) :;; esac", "case x in \n    x | y)\n        sleep 1\n    ;;\n    z)\n        :\n    ;;\nesac");
     try expectText("{ for i in a; do sleep 1; done; }", "{ for i in a;\ndo\n    sleep 1;\ndone; }");
+}
+
+test "an elif chain prints like the else-if it stands for, and a long one costs no stack" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    try expectText(
+        "if a; then b; elif c; then d; elif e; then g; else h; fi",
+        "if a; then\n    b;\nelse\n    if c; then\n        d;\n    else\n        if e; then\n            g;\n        else\n            h;\n        fi;\n    fi;\nfi",
+    );
+    try expectText(
+        "if a; then b; else if c; then d; else if e; then g; else h; fi; fi; fi",
+        "if a; then\n    b;\nelse\n    if c; then\n        d;\n    else\n        if e; then\n            g;\n        else\n            h;\n        fi;\n    fi;\nfi",
+    );
+    var src: std.ArrayList(u8) = .empty;
+    try src.appendSlice(a, "if a; then b; ");
+    for (0..20000) |_| try src.appendSlice(a, "elif a; then b; ");
+    try src.appendSlice(a, "fi");
+    const text = try firstText(a, src.items);
+    try std.testing.expect(text.len > 20000);
 }
 
 fn expectChainText(src: []const u8, want: []const u8) !void {

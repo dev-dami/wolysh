@@ -69,6 +69,9 @@ pub const Parser = struct {
     /// Set while reading a native `if`/`while`/`until` condition, where a
     /// standalone `{` after a command opens the body instead of a group.
     cond_brace: bool = false,
+    /// Open groups and parentheses, against `max_depth`: hostile input fails
+    /// with a syntax error before it can overflow the stack.
+    depth: u32 = 0,
 
     pub fn init(arena: std.mem.Allocator, src: []const u8) Parser {
         return initAt(arena, src, 1);
@@ -87,11 +90,6 @@ pub const Parser = struct {
         var tail: ast.Tail = .{};
         const stmts = try self.parseAll(&tail);
         return .{ .stmts = stmts, .tail = tail };
-    }
-
-    /// Parses the statements of `src` only; used by `eval` and the REPL.
-    pub fn parseBlockSource(self: *Parser) Error!ast.Block {
-        return .{ .stmts = try self.parseAll(null) };
     }
 
     fn parseAll(self: *Parser, tail: ?*ast.Tail) Error![]ast.Stmt {
@@ -113,6 +111,23 @@ pub const Parser = struct {
             else => return self.fail("unexpected end of input looking for the closing '`'"),
         }
         return stmts.toOwnedSlice(self.arena);
+    }
+
+    pub const max_depth = 400;
+
+    pub fn enter(self: *Parser) Error!void {
+        if (self.depth >= max_depth) return self.fail("nested too deeply");
+        self.depth += 1;
+    }
+
+    /// Moves past a token of kind `tag`, or fails with `msg`.
+    pub fn expect(self: *Parser, tag: lexer.Tag, msg: []const u8) Error!void {
+        if (self.tok.tag != tag) return self.fail(msg);
+        self.advance();
+    }
+
+    pub fn leave(self: *Parser) void {
+        self.depth -= 1;
     }
 
     pub fn fail(self: *Parser, msg: []const u8) Error {
@@ -215,6 +230,8 @@ pub const Parser = struct {
     }
 
     pub fn parseStmtList(self: *Parser, out: *std.ArrayList(ast.Stmt)) Error!void {
+        try self.enter();
+        defer self.leave();
         // A nested list never ends at a native condition's `{`.
         const saved_cond_brace = self.cond_brace;
         self.cond_brace = false;
@@ -295,7 +312,7 @@ pub const Parser = struct {
             commands[0] = .{ .words = &.{}, .redirects = &.{}, .compound = try self.newCompound(.{ .statement = stmt }, start) };
             return .{ .pipeline = try self.parseLinks(.{ .commands = commands, .line = stmt.fn_decl.line }) };
         }
-        return .{ .pipeline = try self.parseCommandChain() };
+        return .{ .pipeline = try self.parseChain() };
     }
 
     fn endsWithAmp(stmt: ast.Stmt) bool {
@@ -305,10 +322,6 @@ pub const Parser = struct {
         };
         if (chain.links.len != 0) return chain.links[chain.links.len - 1].pipeline.background;
         return chain.background;
-    }
-
-    fn parseCommandChain(self: *Parser) Error!ast.Pipeline {
-        return self.parseChain();
     }
 
     /// `break [n]` / `continue [n]`. The optional count must be a positive
@@ -435,13 +448,13 @@ pub const Parser = struct {
         self.advance(); // `alias`
         if (self.tok.tag != .word or !isIdentifier(self.tok.text)) {
             self.restore(saved);
-            return .{ .pipeline = try self.parseCommandChain() };
+            return .{ .pipeline = try self.parseChain() };
         }
         const name = self.tok.text;
         self.advance();
         if (!isKeyword(self.tok, "=")) {
             self.restore(saved);
-            return .{ .pipeline = try self.parseCommandChain() };
+            return .{ .pipeline = try self.parseChain() };
         }
         self.advance();
         const value = std.mem.trim(u8, self.restOfLine(), " \t\r");
@@ -480,13 +493,11 @@ pub const Parser = struct {
     }
 
     pub fn parseBlock(self: *Parser) Error!*ast.Block {
-        if (self.tok.tag != .lbrace) return self.fail("expected '{' to open a block");
-        self.advance();
+        try self.expect(.lbrace, "expected '{' to open a block");
         self.setMode(.word);
         var stmts: std.ArrayList(ast.Stmt) = .empty;
         try self.parseStmtList(&stmts);
-        if (self.tok.tag != .rbrace) return self.fail("expected '}' to close the block");
-        self.advance();
+        try self.expect(.rbrace, "expected '}' to close the block");
         const block = try self.arena.create(ast.Block);
         block.* = .{ .stmts = try stmts.toOwnedSlice(self.arena) };
         return block;
@@ -505,7 +516,7 @@ pub const Parser = struct {
         while (self.tok.tag == .ampamp or self.tok.tag == .pipepipe) {
             const op: ast.ChainOp = if (self.tok.tag == .ampamp) .and_ else .or_;
             self.advance();
-            while (self.tok.tag == .newline) self.advance();
+            self.skipNewlines();
             // `cd dir && f() { ...; }` defines a function, as in Bash.
             const p = (try self.tryParseDefinition()) orelse try self.parsePipeline();
             try links.append(self.arena, .{ .op = op, .pipeline = p });
@@ -1055,4 +1066,51 @@ test {
     _ = @import("parser/function.zig");
     _ = @import("parser/heredoc.zig");
     _ = @import("parser/expr.zig");
+}
+
+fn expectTooDeep(src: []const u8) !void {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    var p = Parser.init(arena_state.allocator(), src);
+    try std.testing.expectError(error.SyntaxError, p.parseProgram());
+    try std.testing.expectEqualStrings("nested too deeply", p.err_msg);
+}
+
+fn repeated(a: std.mem.Allocator, prefix: []const u8, unit: []const u8, count: usize) ![]u8 {
+    var buf: std.ArrayList(u8) = .empty;
+    try buf.appendSlice(a, prefix);
+    for (0..count) |_| try buf.appendSlice(a, unit);
+    return buf.items;
+}
+
+test "deep nesting is a syntax error, not a stack overflow" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const n = 100_000;
+    try expectTooDeep(try repeated(a, "", "(", n));
+    try expectTooDeep(try repeated(a, "", "{ ", n));
+    try expectTooDeep(try repeated(a, "let x = ", "-", n));
+    try expectTooDeep(try repeated(a, "let x = ", "(", n));
+    try expectTooDeep(try repeated(a, "let x = ", "not ", n));
+    try expectTooDeep(try repeated(a, "[[ ", "( ", n));
+    try expectTooDeep(try repeated(a, "[[ ", "! ", n));
+}
+
+test "nesting below the limit still parses" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const src = try std.mem.concat(a, u8, &.{ try repeated(a, "", "( ", 100), "true", try repeated(a, "", " )", 100) });
+    var p = Parser.init(a, src);
+    _ = try p.parseProgram();
+}
+
+test "a long elif chain is not nesting" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const src = try std.mem.concat(a, u8, &.{ "if a; then b; ", try repeated(a, "", "elif a; then b; ", 5000), "else c; fi" });
+    var p = Parser.init(a, src);
+    _ = try p.parseProgram();
 }
