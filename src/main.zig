@@ -36,6 +36,13 @@ const readAllStdin = startup.readAllStdin;
 const importExportedFunctions = startup.importExportedFunctions;
 const runRepl = repl.runRepl;
 
+/// The standard library's alternate signal stack only serves its crash
+/// handler, which exists in builds with safety checks. The 256 KB thread-local
+/// array it reserves cost every start instructions in a build without one.
+pub const std_options: std.Options = .{
+    .signal_stack_size = if (std.debug.runtime_safety) 1 << 18 else null,
+};
+
 pub fn main(init: std.process.Init.Minimal) u8 {
     builtin_table.install();
     expand.render_prompt = prompt.render;
