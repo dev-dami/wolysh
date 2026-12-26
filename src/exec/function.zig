@@ -23,7 +23,7 @@ pub fn run(
     name: []const u8,
     function: *Shell.Function,
     argv: []const []const u8,
-    runtime: Runtime,
+    runtime: *const Runtime,
 ) u8 {
     if (sh.call_depth >= Shell.max_call_depth) {
         sys.writeStr(sh.default_err, "wsh: maximum function call depth reached\n");
@@ -36,7 +36,7 @@ pub fn run(
     if (stmts.len == 0) return 0;
 
     const declaration = switch (stmts[0]) {
-        .fn_decl => |decl| decl,
+        .fn_decl => |*decl| decl,
         else => return 0,
     };
 
@@ -79,7 +79,7 @@ pub fn run(
 
 /// Binds each parameter to its argument, its default or "". Returns the exit
 /// status to stop with when a default fails or the shell is out of memory.
-fn bindParams(sh: *Shell, declaration: ast.FnDecl, argv: []const []const u8, runtime: Runtime) ?u8 {
+noinline fn bindParams(sh: *Shell, declaration: *const ast.FnDecl, argv: []const []const u8, runtime: *const Runtime) ?u8 {
     for (declaration.params, 0..) |param, index| {
         const arg_index = index + 1;
         if (arg_index < argv.len) {
@@ -96,7 +96,7 @@ fn bindParams(sh: *Shell, declaration: ast.FnDecl, argv: []const []const u8, run
 
 /// The function's statements, kept for its next call. A syntax error is
 /// reported and not kept, so every call reports it.
-fn parse(sh: *Shell, function: *Shell.Function) ?[]const ast.Stmt {
+noinline fn parse(sh: *Shell, function: *Shell.Function) ?[]const ast.Stmt {
     // Numbering from the definition's own line keeps `$LINENO` meaningful.
     var parser = parser_mod.Parser.initAt(function.parsed_arena.allocator(), function.source, function.line);
     const program = parser.parseProgram() catch {
@@ -108,7 +108,7 @@ fn parse(sh: *Shell, function: *Shell.Function) ?[]const ast.Stmt {
     return program.stmts;
 }
 
-fn reportSyntaxError(sh: *Shell, parser: *const parser_mod.Parser) void {
+noinline fn reportSyntaxError(sh: *Shell, parser: *const parser_mod.Parser) void {
     var message_buffer: [512]u8 = undefined;
     const message = parser.message(&message_buffer);
     var line: [640]u8 = undefined;

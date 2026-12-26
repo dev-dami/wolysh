@@ -47,6 +47,10 @@ pub const State = struct {
     /// Puts the shadowed environment back. Call after the command has been
     /// launched, so children still inherit the temporary values.
     pub fn restore(self: State) void {
+        if (self.saved.len != 0) self.restoreEach();
+    }
+
+    noinline fn restoreEach(self: State) void {
         var index = self.saved.len;
         while (index > 0) {
             index -= 1;
@@ -63,7 +67,13 @@ pub const State = struct {
 
 /// Applies `cmd`'s prefix assignments to the shell environment. The caller
 /// restores them once the command has started.
-pub fn enter(sh: *Shell, arena: std.mem.Allocator, cmd: ast.Command) Error!State {
+pub fn enter(sh: *Shell, arena: std.mem.Allocator, assigns: []const ast.PrefixAssign) Error!State {
+    if (assigns.len == 0) return .{ .sh = sh, .saved = &.{} };
+    return enterEach(sh, arena, assigns);
+}
+
+/// Not inlined: a command without assignments must not carry this frame.
+noinline fn enterEach(sh: *Shell, arena: std.mem.Allocator, assigns: []const ast.PrefixAssign) Error!State {
     var saved: std.ArrayList(Saved) = .empty;
     // A failure part-way through must not leave half the assignments applied.
     errdefer {
@@ -79,7 +89,7 @@ pub fn enter(sh: *Shell, arena: std.mem.Allocator, cmd: ast.Command) Error!State
             if (entry.variable) |previous| sh.setVar(entry.name, previous) catch {};
         }
     }
-    for (cmd.assigns) |assignment| {
+    for (assigns) |assignment| {
         if (sh.isReadonly(assignment.name)) {
             expand_mod.printError(sh, "wsh: {s}: readonly variable\n", .{assignment.name});
             return error.ExecutionFailed;
@@ -139,12 +149,7 @@ test "temporary assignments shadow the environment and are restored" {
         .{ .name = "KEEP", .value = "new" },
         .{ .name = "FRESH", .value = "1" },
     };
-    const cmd = ast.Command{
-        .words = &.{},
-        .redirects = &.{},
-        .assigns = &assigns,
-    };
-    const scope = try enter(&sh, arena, cmd);
+    const scope = try enter(&sh, arena, &assigns);
     try std.testing.expectEqualStrings("new", sh.getEnv("KEEP").?);
     try std.testing.expectEqualStrings("1", sh.getEnv("FRESH").?);
     scope.restore();

@@ -5,6 +5,7 @@ const os = @import("../base/os.zig");
 const linux = os.linux;
 const builtins = @import("../exec/builtin.zig");
 const options = @import("options.zig");
+const stack = @import("../base/stack.zig");
 const sys = @import("../base/sys.zig");
 
 const common = @import("common.zig");
@@ -139,6 +140,7 @@ fn setLimit(ctx: Ctx, limit: *const Limit, text: []const u8, hard: bool, soft: b
     if (hard or !soft) current.max = wanted;
     if (soft or !hard) current.cur = wanted;
     const rc = linux.prlimit(0, resource, &current, null);
+    if (resource == .STACK) stack.limitChanged();
     if (linux.errno(rc) != .SUCCESS) {
         ctx.errFmt("wsh: ulimit: {s}: cannot modify limit: {s}\n", .{ limit.description, errorText(linux.errno(rc)) });
         return false;

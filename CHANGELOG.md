@@ -56,8 +56,10 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
   its command substitution (`x=$(exit 3) | true` gives `3 0`).
 - A pipeline stage whose redirection cannot be opened reports status 1 and the
   other stages still run, as in Bash.
-- The shell starts and runs commands under a small stack limit (`ulimit -s 64`)
-  instead of crashing.
+- The shell starts and runs commands and functions under a small stack limit
+  (`ulimit -s 64`) instead of crashing. A function call uses less than half the
+  stack it did, and nesting that would overflow the stack stops with "maximum
+  function call depth reached".
 
 ## [0.9.0] - 2026-12-22
 

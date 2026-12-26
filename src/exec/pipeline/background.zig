@@ -18,17 +18,16 @@ const Runtime = pipeline.Runtime;
 
 /// `a && b || c &`: the whole list runs in one forked subshell that is the
 /// job, and the job's text is the list.
-pub fn startBackgroundChain(sh: *Shell, chain: ast.Pipeline, runtime: Runtime) u8 {
+pub noinline fn startBackgroundChain(sh: *Shell, chain: *const ast.Pipeline, runtime: *const Runtime) u8 {
     const arena = sh.scratch();
     const links = arena.dupe(ast.ChainLink, chain.links) catch return runtime.expression_error(sh, error.OutOfMemory);
-    var whole = chain;
+    var whole = chain.*;
     if (links.len != 0) links[links.len - 1].pipeline.background = false else whole.background = false;
     whole.links = links;
     const stmts = arena.alloc(ast.Stmt, 1) catch return runtime.expression_error(sh, error.OutOfMemory);
     stmts[0] = .{ .pipeline = whole };
     const text = cmdtext.chainText(arena, whole) catch "pipeline";
-    const none: ast.Command = .{ .words = &.{}, .redirects = &.{} };
-    const scope = assign.enter(sh, arena, none) catch |err| return runtime.expression_error(sh, err);
+    const scope = assign.enter(sh, arena, &.{}) catch |err| return runtime.expression_error(sh, err);
     defer scope.restore();
     const stage = subshell.makeStage(sh, arena, stmts, &.{}, scope, runtime.run_statements) catch |err| {
         return runtime.expression_error(sh, err);
@@ -37,7 +36,7 @@ pub fn startBackgroundChain(sh: *Shell, chain: ast.Pipeline, runtime: Runtime) u
 }
 
 /// A simple command, `(( ))` or `[[ ]]`: what the DEBUG trap runs before.
-pub fn runsAsCommand(cmd: ast.Command) bool {
+pub fn runsAsCommand(cmd: *const ast.Command) bool {
     if (cmd.subshell != null or cmd.group != null) return false;
     const compound = cmd.compound orelse return true;
     return compound.kind.isTest();

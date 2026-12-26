@@ -45,7 +45,7 @@ pub const Runtime = struct {
 const ChildPayload = struct {
     sh: *Shell,
     argv: []const []const u8,
-    command_runtime: command.Runtime,
+    command_runtime: *const command.Runtime,
     scope: assign.State,
     /// See `Shell.stdin_redirected`.
     stdin_redirected: bool,
@@ -88,7 +88,7 @@ fn childExecute(ctx_ptr: *anyopaque) noreturn {
     strict.exitChild(sh, command.runTarget(sh, target, payload.argv, payload.command_runtime));
 }
 
-pub fn runChain(sh: *Shell, chain: ast.Pipeline, runtime: Runtime) u8 {
+pub fn runChain(sh: *Shell, chain: *const ast.Pipeline, runtime: *const Runtime) u8 {
     // `a && b &` runs the whole list in the background, as Bash does, and
     // a backgrounded list is never exec'd in place.
     // A backgrounded `time cmd &` does too: the child prints the report when
@@ -102,7 +102,7 @@ pub fn runChain(sh: *Shell, chain: ast.Pipeline, runtime: Runtime) u8 {
     const exec_last = sh.exec_candidate;
     if (chain.links.len != 0) sh.exec_candidate = false;
     var status = runLink(sh, chain, chain.links.len != 0, runtime);
-    for (chain.links, 0..) |link, index| {
+    for (chain.links, 0..) |*link, index| {
         if (sh.interrupted) break;
         // `cd dir && make`: chpwd runs before `make`, as it would in zsh.
         if (sh.directory_check) |check| check(sh);
@@ -112,7 +112,7 @@ pub fn runChain(sh: *Shell, chain: ast.Pipeline, runtime: Runtime) u8 {
         };
         if (!should_run) continue;
         if (index + 1 == chain.links.len) sh.exec_candidate = exec_last;
-        status = runLink(sh, link.pipeline, index + 1 < chain.links.len, runtime);
+        status = runLink(sh, &link.pipeline, index + 1 < chain.links.len, runtime);
     }
     return status;
 }
@@ -120,22 +120,28 @@ pub fn runChain(sh: *Shell, chain: ast.Pipeline, runtime: Runtime) u8 {
 /// One pipeline of an `&&`/`||` list, recording its line and honouring
 /// `time`. Every part but the last, and any `!` pipeline, is a condition: its
 /// failure does not trip `set -e` or ERR.
-fn runLink(sh: *Shell, link: ast.Pipeline, more_follow: bool, runtime: Runtime) u8 {
+fn runLink(sh: *Shell, link: *const ast.Pipeline, more_follow: bool, runtime: *const Runtime) u8 {
     if (link.line != 0) sh.current_line = link.line;
     const condition = more_follow or link.negate;
     if (condition) sh.condition_depth += 1;
     defer if (condition) {
         sh.condition_depth -= 1;
     };
-    const start = if (link.time != .none) timing.Snapshot.take() else null;
-    const status = runPipeline(sh, link, runtime);
-    if (start) |snapshot| timing.report(sh, snapshot, link.time == .posix);
+    const status = if (link.time == .none) runPipeline(sh, link, runtime) else runTimed(sh, link, runtime);
     return if (link.negate) invert(status) else status;
+}
+
+/// Not inlined: the snapshot would sit on the stack of every nested command.
+noinline fn runTimed(sh: *Shell, link: *const ast.Pipeline, runtime: *const Runtime) u8 {
+    const start = timing.Snapshot.take();
+    const status = runPipeline(sh, link, runtime);
+    timing.report(sh, start, link.time == .posix);
+    return status;
 }
 
 /// The statements a forked stage runs for a subshell, group or compound
 /// command, or null for a simple command.
-pub fn stageBody(arena: std.mem.Allocator, cmd: ast.Command) Error!?[]ast.Stmt {
+pub fn stageBody(arena: std.mem.Allocator, cmd: *const ast.Command) Error!?[]ast.Stmt {
     if (cmd.subshell orelse cmd.group) |statements| return statements;
     const compound = cmd.compound orelse return null;
     // Redirections were already applied to the stage itself.
@@ -163,7 +169,7 @@ const Outcome = struct {
     header: cmdtext.Header = .{},
 };
 
-fn runPipeline(sh: *Shell, link: ast.Pipeline, runtime: Runtime) u8 {
+fn runPipeline(sh: *Shell, link: *const ast.Pipeline, runtime: *const Runtime) u8 {
     const background = link.background;
     var outcome: Outcome = .{ .header = .{ .negate = link.negate, .time = link.time } };
     const status = runStages(sh, link.commands, background, runtime, &outcome);
@@ -179,7 +185,7 @@ fn runStages(
     sh: *Shell,
     commands: []const ast.Command,
     background: bool,
-    runtime: Runtime,
+    runtime: *const Runtime,
     outcome: *Outcome,
 ) u8 {
     const arena = sh.scratch();
@@ -187,22 +193,28 @@ fn runStages(
 
     var opened: std.ArrayList(i32) = .empty;
     defer for (opened.items) |fd| sys.closeFd(fd);
+    const substitutions = procsub.mark();
+    defer procsub.release(substitutions);
+
+    if (commands.len == 1) return runSingle(sh, arena, &commands[0], background, &opened, runtime, outcome);
+    return runJoined(sh, arena, commands, background, &opened, runtime, outcome);
+}
+
+/// Forks two or more commands with pipes between them.
+noinline fn runJoined(
+    sh: *Shell,
+    arena: std.mem.Allocator,
+    commands: []const ast.Command,
+    background: bool,
+    opened: *std.ArrayList(i32),
+    runtime: *const Runtime,
+    outcome: *Outcome,
+) u8 {
     // `{name}` descriptors of forked stages: Bash opens them in the child, so
     // the shell drops them once the pipeline is done.
     var named: std.ArrayList(redirect.Named) = .empty;
     defer redirect.releaseNamed(sh, named.items);
-    const substitutions = procsub.mark();
-    defer procsub.release(substitutions);
-
-    if (commands.len == 1) return runSingle(sh, arena, commands[0], background, &opened, runtime, outcome);
-    var stages: Stages = .{ .sh = sh, .arena = arena, .runtime = runtime, .opened = &opened, .named = &named };
-    return runJoined(&stages, commands, background, outcome);
-}
-
-/// Forks two or more commands with pipes between them.
-fn runJoined(stages: *Stages, commands: []const ast.Command, background: bool, outcome: *Outcome) u8 {
-    const sh = stages.sh;
-    const arena = stages.arena;
+    var stages: Stages = .{ .sh = sh, .arena = arena, .runtime = runtime, .opened = opened, .named = &named };
     // A stage after the first reads a pipe, so an asynchronous command
     // inside it keeps that input, as in Bash (`echo x | { cat & }`); the
     // first stage's does not (`{ cat & } | cat`).
@@ -220,7 +232,7 @@ fn runJoined(stages: *Stages, commands: []const ast.Command, background: bool, o
         sys.closeFd(tail_pipe[0]);
         sys.closeFd(tail_pipe[1]);
     };
-    for (if (lastpipe) commands[0 .. commands.len - 1] else commands) |original| {
+    for (if (lastpipe) commands[0 .. commands.len - 1] else commands) |*original| {
         sh.stdin_redirected = stdin_was_redirected or stages.list.items.len != 0;
         if (stages.add(original)) |status| return status;
     }
@@ -234,9 +246,9 @@ fn runJoined(stages: *Stages, commands: []const ast.Command, background: bool, o
     if (lastpipe) {
         sh.stdin_redirected = true;
         tail_owned = false;
-        return runLastInShell(stages, commands[commands.len - 1], text, tail_pipe, outcome);
+        return runLastInShell(&stages, &commands[commands.len - 1], text, tail_pipe, outcome);
     }
-    const expression_error = stages.runtime.expression_error;
+    const expression_error = runtime.expression_error;
     if (background) return startBackground(sh, arena, list, text, expression_error);
     const statuses = arena.alloc(u8, list.len) catch return expression_error(sh, error.OutOfMemory);
     outcome.statuses = statuses;
@@ -247,7 +259,7 @@ fn runJoined(stages: *Stages, commands: []const ast.Command, background: bool, o
 const Stages = struct {
     sh: *Shell,
     arena: std.mem.Allocator,
-    runtime: Runtime,
+    runtime: *const Runtime,
     opened: *std.ArrayList(i32),
     named: *std.ArrayList(redirect.Named),
     list: std.ArrayList(proc.Stage) = .empty,
@@ -257,10 +269,10 @@ const Stages = struct {
 
     /// Prepares `original` as the next stage. A status ends the pipeline
     /// before anything has forked.
-    fn add(self: *Stages, original: ast.Command) ?u8 {
+    fn add(self: *Stages, original: *const ast.Command) ?u8 {
         const sh = self.sh;
         const arena = self.arena;
-        var cmd = original;
+        var cmd = original.*;
         var resolved: command.Resolved = .{ .words = cmd.words };
         if (cmd.subshell == null and cmd.group == null and cmd.compound == null) {
             resolved = command.resolveAliases(sh, arena, cmd.words) catch return 1;
@@ -270,13 +282,13 @@ const Stages = struct {
                 self.alias_names.appendSlice(arena, resolved.names) catch return 1;
             }
         }
-        if (runsAsCommand(cmd)) strict.beforeCommand(sh, cmd.words);
+        if (runsAsCommand(&cmd)) strict.beforeCommand(sh, cmd.words);
 
         const substitutions = sh.substitutions;
-        const scope = assign.enter(sh, arena, cmd) catch |err| return self.failed(err);
+        const scope = assign.enter(sh, arena, cmd.assigns) catch |err| return self.failed(err);
         defer scope.restore();
 
-        const body = stageBody(arena, cmd) catch |err| return self.failed(err);
+        const body = stageBody(arena, &cmd) catch |err| return self.failed(err);
         var argv: std.ArrayList([]const u8) = .empty;
         if (body == null) {
             if (expression.misuse(cmd.words)) |name| {
@@ -296,7 +308,7 @@ const Stages = struct {
         // command in a child, so its files are created and its pipe is closed.
         const empty = body == null and argv.items.len == 0;
 
-        const prepared = redirect.apply(sh, arena, cmd, self.opened, .stage) catch |err| {
+        const prepared = redirect.apply(sh, arena, cmd.redirects, self.opened, .stage) catch |err| {
             // As in Bash, the stage whose redirection fails reports it and
             // exits with that status; the others still run.
             const exiting = sh.should_exit;
@@ -330,7 +342,7 @@ const Stages = struct {
 /// The `lastpipe` tail of a pipeline: `forked` are forked with their output
 /// joined to `pipe`, and `last` runs here with the pipe as its input. The
 /// pipeline's status is the last command's.
-fn runLastInShell(forked: *Stages, last: ast.Command, text: []const u8, pipe: [2]i32, outcome: *Outcome) u8 {
+fn runLastInShell(forked: *Stages, last: *const ast.Command, text: []const u8, pipe: [2]i32, outcome: *Outcome) u8 {
     const sh = forked.sh;
     const arena = forked.arena;
     const runtime = forked.runtime;
@@ -382,13 +394,13 @@ pub fn makeStage(
     argv: []const []const u8,
     redirects: []const proc.Redirection,
     scope: assign.State,
-    runtime: Runtime,
+    runtime: *const Runtime,
 ) Error!proc.Stage {
     // A pipeline stage runs in a forked child, so an autoloaded file is
     // sourced there and never changes the parent shell while it is built.
     if (command.resolve(sh, argv[0]) != null or command.autoloadPath(sh, argv[0]) != null) {
         const payload = try arena.create(ChildPayload);
-        payload.* = .{ .sh = sh, .argv = argv, .command_runtime = runtime.command, .scope = scope, .stdin_redirected = sh.stdin_redirected };
+        payload.* = .{ .sh = sh, .argv = argv, .command_runtime = &runtime.command, .scope = scope, .stdin_redirected = sh.stdin_redirected };
         return .{
             .child_fn = childExecute,
             .child_ctx = payload,
@@ -402,10 +414,10 @@ pub fn makeStage(
 fn runSingle(
     sh: *Shell,
     arena: std.mem.Allocator,
-    cmd: ast.Command,
+    cmd: *const ast.Command,
     background: bool,
     opened: *std.ArrayList(i32),
-    runtime: Runtime,
+    runtime: *const Runtime,
     outcome: *Outcome,
 ) u8 {
     if (cmd.coproc) |coproc_name| return runCoproc(sh, arena, cmd, coproc_name, opened, runtime);
@@ -416,25 +428,41 @@ fn runSingle(
 
     const resolved = command.resolveAliases(sh, arena, cmd.words) catch return 1;
     if (resolved.body == null) return runResolved(sh, arena, cmd, resolved.words, background, opened, runtime, outcome);
-    // It runs like `{ body args; }` in this command's place, so its
-    // redirections and assignments cover the whole body.
-    var grouped = cmd;
+    return runAliasBody(sh, arena, cmd, resolved, background, opened, runtime, outcome);
+}
+
+/// Runs an alias whose body is more than plain words. It runs like
+/// `{ body args; }` in the command's place, so the command's redirections and
+/// assignments cover the whole body.
+noinline fn runAliasBody(
+    sh: *Shell,
+    arena: std.mem.Allocator,
+    cmd: *const ast.Command,
+    resolved: command.Resolved,
+    background: bool,
+    opened: *std.ArrayList(i32),
+    runtime: *const Runtime,
+    outcome: *Outcome,
+) u8 {
+    var grouped = cmd.*;
     grouped.group = (command.aliasStatements(sh, arena, resolved) catch |err| return runtime.expression_error(sh, err)) orelse return 2;
     grouped.words = &.{};
     const mark = command.suppressAliases(resolved.names) catch return aliasTooDeep(sh);
     defer command.restoreAliases(mark);
-    return runResolved(sh, arena, grouped, &.{}, background, opened, runtime, outcome);
+    return runResolved(sh, arena, &grouped, &.{}, background, opened, runtime, outcome);
 }
 
 /// Runs one command whose leading aliases are already expanded into `words`.
+/// This frame is on the stack once per nested command, so whatever only a
+/// child process or a rare command needs is in a function of its own.
 fn runResolved(
     sh: *Shell,
     arena: std.mem.Allocator,
-    cmd: ast.Command,
+    cmd: *const ast.Command,
     words: []const []const u8,
     background: bool,
     opened: *std.ArrayList(i32),
-    runtime: Runtime,
+    runtime: *const Runtime,
     outcome: *Outcome,
 ) u8 {
     if (runsAsCommand(cmd)) strict.beforeCommand(sh, cmd.words);
@@ -443,15 +471,9 @@ fn runResolved(
     var argv: std.ArrayList([]const u8) = .empty;
     expand_mod.expandCommand(sh, arena, words, &argv) catch |err| return runtime.expression_error(sh, err);
 
-    // `exec`'s redirections change the shell's own descriptors for good.
-    if (!background and argv.items.len > 0 and std.mem.eql(u8, argv.items[0], "exec")) {
-        redirect.applyPersistent(sh, arena, cmd.redirects) catch |err| return runtime.expression_error(sh, err);
-        const scope = assign.enter(sh, arena, cmd) catch |err| return runtime.expression_error(sh, err);
-        defer scope.restore();
-        return command.dispatch(sh, argv.items, runtime.command);
-    }
+    if (!background and argv.items.len > 0 and std.mem.eql(u8, argv.items[0], "exec")) return runExec(sh, arena, cmd, argv.items, runtime);
 
-    const prepared = redirect.apply(sh, arena, cmd, opened, if (background) .background else .shell) catch |err| return runtime.expression_error(sh, err);
+    const prepared = redirect.apply(sh, arena, cmd.redirects, opened, if (background) .background else .shell) catch |err| return runtime.expression_error(sh, err);
     const bare = argv.items.len == 0 and cmd.subshell == null and cmd.group == null and cmd.compound == null;
     // `x=1 &` and `>fifo &` run in a child, as in Bash: the assignment must
     // not reach the shell, and opening a FIFO waits for the other end.
@@ -468,39 +490,69 @@ fn runResolved(
     // descriptor.
     var forked = false;
     defer if (forked) redirect.releaseNamed(sh, prepared.named);
-    const scope = assign.enter(sh, arena, cmd) catch |err| return runtime.expression_error(sh, err);
+    const scope = assign.enter(sh, arena, cmd.assigns) catch |err| return runtime.expression_error(sh, err);
     defer scope.restore();
 
     if ((cmd.group != null or cmd.compound != null) and !background) {
         outcome.grouped = if (cmd.compound) |compound| !compound.kind.isTest() else true;
-        return inprocess.runGroup(sh, arena, cmd, prepared, runtime);
+        return inprocess.runGroup(sh, arena, cmd, &prepared, runtime);
     }
     if (cmd.subshell) |statements| {
         if (!background and cmd.redirects.len == 0 and inprocess.mayReuseSubshell(sh)) return inprocess.reuseSubshell(sh, statements, runtime);
     }
 
-    const body = if (bare) null else stageBody(arena, cmd) catch |err| return runtime.expression_error(sh, err);
-    const stage = if (bare)
-        // `x=$(exit 6) &` ends with the status of its substitution.
-        subshell.makeStatusStage(sh, arena, if (sh.substitutions != substitutions) sh.last_status else 0, prepared.redirects, scope, runtime.run_statements)
-    else if (body) |statements|
-        subshell.makeStage(sh, arena, statements, prepared.redirects, scope, runtime.run_statements)
-    else stage: {
+    if (!bare and !background and cmd.subshell == null) {
         strict.traceCommand(sh, argv.items);
-        // `name &` runs in a forked child, which sources an autoloaded file
-        // itself (see makeStage), so the file cannot change this shell.
-        if (!background) if (inprocess.runWithoutFork(sh, arena, argv.items, prepared, runtime)) |status| return status;
+        if (inprocess.runWithoutFork(sh, arena, argv.items, &prepared, runtime)) |status| return status;
         if (inprocess.isIdleCat(sh, argv.items, prepared.fds.in)) {
             sys.writeStr(prepared.fds.err, "wsh: cat: nothing to cat (name a file, or pipe something in)\n");
             sh.last_status = 1;
             return 1;
         }
-        break :stage makeStage(sh, arena, argv.items, prepared.redirects, scope, runtime);
+    }
+    // `x=$(exit 6) &` ends with the status of its substitution.
+    const bare_status: ?u8 = if (!bare) null else if (sh.substitutions != substitutions) sh.last_status else 0;
+    return runForked(sh, arena, cmd, argv.items, &prepared, scope, bare_status, background, runtime, outcome.header, &forked);
+}
+
+/// `exec`: its redirections change the shell's own descriptors for good.
+noinline fn runExec(sh: *Shell, arena: std.mem.Allocator, cmd: *const ast.Command, argv: []const []const u8, runtime: *const Runtime) u8 {
+    redirect.applyPersistent(sh, arena, cmd.redirects) catch |err| return runtime.expression_error(sh, err);
+    const scope = assign.enter(sh, arena, cmd.assigns) catch |err| return runtime.expression_error(sh, err);
+    defer scope.restore();
+    return command.dispatch(sh, argv, &runtime.command);
+}
+
+/// Runs one prepared command in a child process. `bare_status` is given for a
+/// command without words: the child only exits with it. `forked` is set once
+/// the child is about to hold its own copy of the `{name}` descriptors, which
+/// Bash never allocates in the shell.
+noinline fn runForked(
+    sh: *Shell,
+    arena: std.mem.Allocator,
+    cmd: *const ast.Command,
+    argv: []const []const u8,
+    prepared: *const redirect.Prepared,
+    scope: assign.State,
+    bare_status: ?u8,
+    background: bool,
+    runtime: *const Runtime,
+    header: cmdtext.Header,
+    forked: *bool,
+) u8 {
+    const stage = if (bare_status) |status|
+        subshell.makeStatusStage(sh, arena, status, prepared.redirects, scope, runtime.run_statements)
+    else if (stageBody(arena, cmd) catch |err| return runtime.expression_error(sh, err)) |statements|
+        subshell.makeStage(sh, arena, statements, prepared.redirects, scope, runtime.run_statements)
+    else stage: {
+        // `name &` runs in a forked child, which sources an autoloaded file
+        // itself (see makeStage), so the file cannot change this shell.
+        if (background) strict.traceCommand(sh, argv);
+        break :stage makeStage(sh, arena, argv, prepared.redirects, scope, runtime);
     };
     const stages = [_]proc.Stage{stage catch |err| return runtime.expression_error(sh, err)};
-    // The child holds its own copy; Bash never allocates `{name}` in the shell.
-    forked = true;
-    const text = pipelineText(arena, &.{cmd}, outcome.header) catch "pipeline";
+    forked.* = true;
+    const text = pipelineText(arena, cmd[0..1], header) catch "pipeline";
     if (background) return startBackground(sh, arena, &stages, text, runtime.expression_error);
     return runForeground(sh, arena, &stages, text, runtime.expression_error);
 }

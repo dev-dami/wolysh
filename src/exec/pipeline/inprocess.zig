@@ -21,7 +21,7 @@ const Redirected = struct {
     high: redirect.Saved,
     own: redirect.Fds,
 
-    fn enter(sh: *Shell, arena: std.mem.Allocator, prepared: redirect.Prepared) Error!Redirected {
+    fn enter(sh: *Shell, arena: std.mem.Allocator, prepared: *const redirect.Prepared) Error!Redirected {
         const high = try prepared.enter(arena);
         const own: redirect.Fds = .{ .in = sh.default_in, .out = sh.default_out, .err = sh.default_err };
         sh.default_in = prepared.fds.in;
@@ -39,7 +39,7 @@ const Redirected = struct {
 };
 
 /// Runs a `{ ...; }` group or compound command in this shell.
-pub fn runGroup(sh: *Shell, arena: std.mem.Allocator, cmd: ast.Command, prepared: redirect.Prepared, runtime: Runtime) u8 {
+pub fn runGroup(sh: *Shell, arena: std.mem.Allocator, cmd: *const ast.Command, prepared: *const redirect.Prepared, runtime: *const Runtime) u8 {
     const redirected = Redirected.enter(sh, arena, prepared) catch |err| return runtime.expression_error(sh, err);
     defer redirected.leave();
     // A compound command's input redirection (`{ cat & wait; } <file`)
@@ -60,7 +60,7 @@ pub fn mayReuseSubshell(sh: *Shell) bool {
     return sh.exec_candidate and sh.subshell_process and !sh.hasScopedTraps();
 }
 
-pub fn reuseSubshell(sh: *Shell, statements: []const ast.Stmt, runtime: Runtime) u8 {
+pub fn reuseSubshell(sh: *Shell, statements: []const ast.Stmt, runtime: *const Runtime) u8 {
     sh.subshell_exec = true;
     // As a forked subshell starts: the logical depth goes up and the parent's
     // jobs are gone (`( sleep 1 & ( jobs ) )`).
@@ -76,27 +76,32 @@ pub fn runWithoutFork(
     sh: *Shell,
     arena: std.mem.Allocator,
     argv: []const []const u8,
-    prepared: redirect.Prepared,
-    runtime: Runtime,
+    prepared: *const redirect.Prepared,
+    runtime: *const Runtime,
 ) ?u8 {
     const name = argv[0];
     var target = command.resolve(sh, name);
     if (target == null) if (command.autoloadPath(sh, name)) |path| {
-        // Inside the command's own redirections, so `f >out` sends what the
-        // file prints while loading to `out`, as it would the body's output.
-        // They are left again before the command itself runs below.
-        const redirected = Redirected.enter(sh, arena, prepared) catch |err| return runtime.expression_error(sh, err);
-        command.autoloadFunction(sh, name, path, runtime.command.run_source);
-        redirected.leave();
-        if (sh.should_exit) return sh.exit_code;
+        if (autoload(sh, arena, name, path, prepared, runtime)) |status| return status;
         target = command.resolve(sh, name);
     };
     if (target) |found| {
         const redirected = Redirected.enter(sh, arena, prepared) catch |err| return runtime.expression_error(sh, err);
         defer redirected.leave();
-        return command.runTarget(sh, found, argv, runtime.command);
+        return command.runTarget(sh, found, argv, &runtime.command);
     }
     return null;
+}
+
+/// Loads the function `name`; a status means the command must not run.
+noinline fn autoload(sh: *Shell, arena: std.mem.Allocator, name: []const u8, path: []const u8, prepared: *const redirect.Prepared, runtime: *const Runtime) ?u8 {
+    // Inside the command's own redirections, so `f >out` sends what the
+    // file prints while loading to `out`, as it would the body's output.
+    // They are left again before the command itself runs.
+    const redirected = Redirected.enter(sh, arena, prepared) catch |err| return runtime.expression_error(sh, err);
+    command.autoloadFunction(sh, name, path, runtime.command.run_source);
+    redirected.leave();
+    return if (sh.should_exit) sh.exit_code else null;
 }
 
 /// Whether `argv` is a bare `cat` at the prompt, which would just sit waiting

@@ -565,11 +565,14 @@ class SmallStackTests(unittest.TestCase):
     """The shell starts and runs ordinary commands under `ulimit -s 64`, as
     Bash does: no large buffer may live on the stack."""
 
-    def run_small(self, command):
+    CHAIN = "f() { [ $1 -gt 0 ] && f $(($1-1)) || echo end; }; f %d"
+    REFUSED = "wsh: maximum function call depth reached\n"
+
+    def run_small(self, command, kib=64):
         import resource
 
         def limit():
-            resource.setrlimit(resource.RLIMIT_STACK, (64 * 1024, 64 * 1024))
+            resource.setrlimit(resource.RLIMIT_STACK, (kib * 1024, kib * 1024))
 
         return subprocess.run(
             [str(SHELL), "--no-config", "-c", command], preexec_fn=limit,
@@ -582,12 +585,42 @@ class SmallStackTests(unittest.TestCase):
             ("for i in 1 2 3; do :; done; echo loop", "loop\n"),
             ("f() { echo called; }; f", "called\n"),
             ("echo $(echo sub)", "sub\n"),
+            ("f() { echo $1; }; f arg", "arg\n"),
+            ("f() { if [ $1 = x ]; then echo yes; fi; }; f x", "yes\n"),
+            ("echo $(/bin/echo forked)", "forked\n"),
             ("echo a | cat", "a\n"),
             ("/bin/echo external", "external\n"),
         ]:
             with self.subTest(command=command):
                 result = self.run_small(command)
                 self.assertEqual((result.returncode, result.stdout), (0, expected), result.stderr)
+
+    def test_a_hundred_calls_fit_in_a_megabyte(self):
+        result = self.run_small(self.CHAIN % 100, 1024)
+        self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "end\n", ""))
+
+    def test_the_call_limit_is_reached_under_the_usual_stack(self):
+        result = self.run_small(self.CHAIN % 255, 8192)
+        self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "end\n", ""))
+        result = self.run_small("f() { f; }; f; echo $?", 8192)
+        self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "1\n", self.REFUSED))
+
+    def test_nesting_past_a_small_stack_is_refused(self):
+        for kib in (64, 256, 1024):
+            for command in [
+                "f() { f; }; f; echo $?",
+                # Refused in the test of the `if`, the innermost call is 0.
+                "f() { if :; then for i in 1; do { f; }; done; fi; }; f; echo 1",
+                "f() { eval f; }; f; echo $?",
+                "x='eval \"$x\"'; eval \"$x\"; echo $?",
+            ]:
+                with self.subTest(kib=kib, command=command):
+                    result = self.run_small(command, kib)
+                    self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "1\n", self.REFUSED))
+
+    def test_a_lowered_limit_is_noticed(self):
+        result = self.run_small("f() { f; }; :; ulimit -s 256; f; echo $?", 8192)
+        self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "1\n", self.REFUSED))
 
 
 class Session:
