@@ -664,14 +664,14 @@ class SmallStackTests(unittest.TestCase):
     CHAIN = "f() { [ $1 -gt 0 ] && f $(($1-1)) || echo end; }; f %d"
     REFUSED = "wsh: maximum function call depth reached\n"
 
-    def run_small(self, command, kib=64, shell=(str(SHELL), "--no-config")):
+    def run_small(self, command, kib=64):
         import resource
 
         def limit():
             resource.setrlimit(resource.RLIMIT_STACK, (kib * 1024, kib * 1024))
 
         return subprocess.run(
-            [*shell, "-c", command], preexec_fn=limit,
+            [str(SHELL), "--no-config", "-c", command], preexec_fn=limit,
             stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=10,
             # The environment is on the stack too, so its size must not vary.
             env={"PATH": os.environ["PATH"][:1024]},
@@ -736,9 +736,6 @@ class SmallStackTests(unittest.TestCase):
                 self.assertGreater(result.returncode + len(result.stdout), 0)
 
     def test_a_lowered_limit_is_noticed(self):
-        # macOS may refuse to shrink the stack of a running process.
-        if self.run_small("ulimit -s 256", 8192, [shutil.which("bash"), "--norc"]).returncode != 0:
-            self.skipTest("Bash cannot lower the stack limit here either")
         result = self.run_small("f() { f; }; :; ulimit -s 256; f; echo $?", 8192)
         self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "1\n", self.REFUSED))
 

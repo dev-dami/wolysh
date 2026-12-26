@@ -40,6 +40,8 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
   before it, as in Bash.
 - `declare -g` in a function sets the global also when a `local` or a prefix
   assignment of that name hides it. The value was lost before.
+- `ulimit -s` can change the stack limit on macOS. It always failed with
+  "Invalid argument".
 - `command` and `builtin` run `eval`, `source`, `.`, `return`, `break` and
   `continue`. They reported "command not found" and "not a shell builtin".
 - `universal NAME=value` no longer fails with "the store is locked by another
