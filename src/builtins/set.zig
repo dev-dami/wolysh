@@ -12,6 +12,7 @@ const Options = shellmod.Options;
 const usage = "wsh: set: usage: set [-aefuxCEH] [-o option-name] [--] [-] [arg ...]\n";
 
 const option_table = @import("../shell/set_options.zig");
+const sort = @import("../base/sort.zig");
 const options = option_table.options;
 pub const get = option_table.get;
 pub const put = option_table.put;
@@ -118,7 +119,7 @@ fn listVariables(ctx: Ctx) u8 {
     while (env_it.next()) |entry| {
         if (!sh.hasVar(entry.key_ptr.*)) names.append(sh.gpa, entry.key_ptr.*) catch return common.outOfMemory(ctx);
     }
-    common.sortNames(names.items);
+    sort.strings(names.items);
 
     var out: std.ArrayList(u8) = .empty;
     defer out.deinit(sh.gpa);

@@ -23,6 +23,18 @@ each `tests/*_test.py` file.
 The test suites expect the ReleaseFast binary at `zig-out/bin/wsh` by default.
 To run the PTY tests against another binary, set `WSH=/absolute/path/to/wsh`.
 
+While you edit on Linux x86_64, leave this running:
+
+```sh
+zig build --watch -fincremental
+```
+
+It rebuilds the Debug shell at `zig-out/bin/wsh` after each save and compiles only
+what changed: well under a second of CPU for a small edit, where a plain
+`zig build` takes about nine. Without `--watch`, `-fincremental` saves nothing.
+Do not add it to `zig build test`: the test binary it made aborted. Build
+ReleaseFast again before you run the suites.
+
 On a Mac, use `-Dtarget=aarch64-macos` (or `x86_64-macos`) and
 `brew install bash` first: the suites compare with `bash` on `PATH`, and the one
 macOS ships is 3.2.

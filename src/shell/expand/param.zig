@@ -10,6 +10,7 @@ const special_vars = @import("../special_vars.zig");
 const expand = @import("../expand.zig");
 const scan = @import("scan.zig");
 const param_syntax = @import("param_syntax.zig");
+const sort = @import("../../base/sort.zig");
 
 const printError = expand.printError;
 const expandLiteral = expand.expandLiteral;
@@ -304,7 +305,7 @@ pub fn namesWithPrefix(self: *Expander, prefix: []const u8) Error![]const []cons
             try names.append(self.arena, name);
         }
     }
-    std.mem.sort([]const u8, names.items, {}, lessThan);
+    sort.strings(names.items);
     return names.items;
 }
 
@@ -573,10 +574,6 @@ fn isMissing(p: Expander.Param, colon: bool) bool {
     if (!colon) return false;
     if (p.list) return p.items.len == 0 or (p.items.len == 1 and p.items[0].len == 0);
     return p.text.len == 0;
-}
-
-fn lessThan(_: void, a: []const u8, b: []const u8) bool {
-    return std.mem.lessThan(u8, a, b);
 }
 
 /// How an error message names a parameter: `name`, `name[sub]` or `$1`.

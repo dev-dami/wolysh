@@ -8,6 +8,7 @@
 
 const std = @import("std");
 const os = @import("../base/os.zig");
+const message = @import("../base/message.zig");
 const sys = @import("../base/sys.zig");
 const fs = @import("../base/fs.zig");
 const Shell = @import("../shell/shell.zig").Shell;
@@ -52,13 +53,13 @@ pub const Context = struct {
     }
 
     pub fn outFmt(self: Context, comptime fmt: []const u8, args: anytype) void {
-        const text = std.fmt.allocPrint(self.arena, fmt, args) catch return;
+        const text = message.allocPrint(self.arena, fmt, args) catch return;
         self.out(text);
     }
 
     pub fn errFmt(self: Context, comptime fmt: []const u8, args: anytype) void {
         var buf: [1024]u8 = undefined;
-        const text = std.fmt.bufPrint(&buf, fmt, args) catch return;
+        const text = message.bufPrint(&buf, fmt, args) catch return;
         self.err(text);
     }
 

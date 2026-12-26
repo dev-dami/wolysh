@@ -13,6 +13,7 @@
 const std = @import("std");
 const linux = @import("../base/os.zig").linux;
 const fs = @import("../base/fs.zig");
+const sort = @import("../base/sort.zig");
 
 const max_segments = 64;
 
@@ -652,28 +653,8 @@ pub fn globWith(arena: std.mem.Allocator, pattern: []const u8, out: *std.ArrayLi
     try walk(&ctx, if (absolute) "/" else "", segs.items, 0);
 
     if (out.items.len == start_index) return false;
-    sortMatches(out.items[start_index..]);
+    sort.strings(out.items[start_index..]);
     return true;
-}
-
-/// Byte order, as Bash sorts in the C locale. Equal keys are the same bytes,
-/// so an unstable sort cannot reorder anything visible, and the prefix every
-/// match shares need not be compared again.
-fn sortMatches(items: [][]const u8) void {
-    if (items.len < 2) return;
-    var shared = items[0].len;
-    for (items[1..]) |item| {
-        const n = @min(shared, item.len);
-        var i: usize = 0;
-        while (i < n and item[i] == items[0][i]) i += 1;
-        shared = i;
-        if (shared == 0) break;
-    }
-    std.mem.sortUnstable([]const u8, items, shared, struct {
-        fn lt(skip: usize, a: []const u8, b: []const u8) bool {
-            return std.mem.lessThan(u8, a[skip..], b[skip..]);
-        }
-    }.lt);
 }
 
 test "segment matching" {
@@ -878,16 +859,4 @@ test "glob against the source directory" {
     }
     try std.testing.expect(try globWith(arena, "src/lang/LEXER.ZI?", &out, .{ .nocase = true }));
     try std.testing.expectEqualStrings("src/lang/lexer.zig", out.items[0]);
-}
-
-test "sorting skips the shared prefix and keeps byte order" {
-    var items = [_][]const u8{ "dir/b", "dir/a.txt", "dir/a", "dir/", "dir/B", "dir/\xff" };
-    sortMatches(&items);
-    const want = [_][]const u8{ "dir/", "dir/B", "dir/a", "dir/a.txt", "dir/b", "dir/\xff" };
-    for (want, items) |w, g| try std.testing.expectEqualStrings(w, g);
-    var one = [_][]const u8{"x"};
-    sortMatches(&one);
-    var same = [_][]const u8{ "ab", "ab" };
-    sortMatches(&same);
-    try std.testing.expectEqualStrings("ab", same[1]);
 }

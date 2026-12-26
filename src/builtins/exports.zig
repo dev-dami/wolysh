@@ -2,13 +2,13 @@
 
 const std = @import("std");
 const validName = @import("../base/names.zig").validName;
-const common = @import("common.zig");
 const Ctx = @import("../exec/builtin.zig").Ctx;
 const options = @import("options.zig");
 const printf = @import("printf.zig");
 const arrays = @import("../shell/arrays.zig");
 const special_vars = @import("../shell/special_vars.zig");
 const value = @import("../base/value.zig");
+const sort = @import("../base/sort.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -16,7 +16,7 @@ fn sortedKeys(arena: Allocator, iterator: anytype) Allocator.Error![][]const u8 
     var names: std.ArrayList([]const u8) = .empty;
     var it = iterator;
     while (it.next()) |key| try names.append(arena, key.*);
-    common.sortNames(names.items);
+    sort.strings(names.items);
     return names.items;
 }
 

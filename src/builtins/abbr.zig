@@ -6,9 +6,9 @@
 //! nothing expands outside the interactive editor, as in fish.
 
 const std = @import("std");
-const common = @import("common.zig");
 const Ctx = @import("../exec/builtin.zig").Ctx;
 const quote = @import("../base/quote.zig");
+const sort = @import("../base/sort.zig");
 
 const Mode = enum { add, erase, list, query };
 
@@ -107,7 +107,7 @@ fn list(ctx: Ctx) u8 {
     var names: std.ArrayList([]const u8) = .empty;
     var it = ctx.sh.abbrs.keyIterator();
     while (it.next()) |key| names.append(arena, key.*) catch return 1;
-    common.sortNames(names.items);
+    sort.strings(names.items);
     var out: std.ArrayList(u8) = .empty;
     for (names.items) |name| {
         // `--` so a name such as `-g` replays as a name, not an option.

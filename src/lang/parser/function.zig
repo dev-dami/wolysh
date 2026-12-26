@@ -47,8 +47,7 @@ pub fn parseFunctionKeyword(self: *Parser) Error!ast.Stmt {
         self.advance();
         if (self.tok.tag == .lparen) {
             self.advance();
-            if (self.tok.tag != .rparen) return self.fail("expected ')' after '('");
-            self.advance();
+            try self.expect(.rparen, "expected ')' after '('");
         }
         break :blk t.text;
     };
@@ -130,8 +129,7 @@ pub fn parseFn(self: *Parser) Error!ast.Stmt {
     if (self.tok.tag != .ident) return self.fail("expected a function name after 'fn'");
     const name = self.tok.text;
     self.advance();
-    if (self.tok.tag != .lparen) return self.fail("expected '(' after the function name");
-    self.advance();
+    try self.expect(.lparen, "expected '(' after the function name");
     var params: std.ArrayList(ast.Param) = .empty;
     while (self.tok.tag != .rparen) {
         if (self.tok.tag != .ident) return self.fail("expected a parameter name");
@@ -149,8 +147,7 @@ pub fn parseFn(self: *Parser) Error!ast.Stmt {
         }
         break;
     }
-    if (self.tok.tag != .rparen) return self.fail("expected ')' to close the parameter list");
-    self.advance();
+    try self.expect(.rparen, "expected ')' to close the parameter list");
     const body = try self.parseBlock();
     // The next token starts after the closing brace; slicing to it keeps the
     // whole declaration, which the executor stores for later calls.

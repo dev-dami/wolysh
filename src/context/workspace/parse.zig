@@ -2,6 +2,7 @@
 
 const std = @import("std");
 const types = @import("types.zig");
+const sort = @import("../../base/sort.zig");
 
 const Allocator = std.mem.Allocator;
 const testing = std.testing;
@@ -37,7 +38,7 @@ pub fn parsePackageJson(arena: Allocator, text: []const u8) Allocator.Error!Pack
         };
         try out.append(arena, .{ .name = entry.key_ptr.*, .description = command });
     }
-    sortNamed(out.items);
+    sortNamed(arena, out.items);
     package.scripts = out.items;
     return package;
 }
@@ -340,9 +341,9 @@ pub fn parseMakeTargets(arena: Allocator, text: []const u8, out: *std.ArrayList(
     }
 }
 
-pub fn sortNamed(items: []Named) void {
-    std.mem.sort(Named, items, {}, struct {
-        fn lessThan(_: void, a: Named, b: Named) bool {
+pub fn sortNamed(gpa: Allocator, items: []Named) void {
+    sort.stable(Named, gpa, items, struct {
+        fn lessThan(a: Named, b: Named) bool {
             return std.mem.lessThan(u8, a.name, b.name);
         }
     }.lessThan);

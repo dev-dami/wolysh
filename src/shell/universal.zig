@@ -27,6 +27,7 @@ const atomic_file = @import("../base/atomic_file.zig");
 const history = @import("history.zig");
 const timed_lock = @import("../base/timed_lock.zig");
 const strict = @import("strict.zig");
+const sort = @import("../base/sort.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -87,7 +88,7 @@ fn unescape(arena: Allocator, text: []const u8) Allocator.Error![]const u8 {
     return out.items;
 }
 
-fn lessThan(_: void, a: Entry, b: Entry) bool {
+fn lessThan(a: Entry, b: Entry) bool {
     return std.mem.lessThan(u8, a.name, b.name);
 }
 
@@ -120,7 +121,7 @@ pub fn parse(arena: Allocator, data: []const u8) Allocator.Error![]Entry {
 
 /// The file's text for `entries`, sorted by name.
 pub fn serialize(arena: Allocator, entries: []Entry) Allocator.Error![]const u8 {
-    std.mem.sort(Entry, entries, {}, lessThan);
+    sort.stable(Entry, arena, entries, lessThan);
     var out: std.ArrayList(u8) = .empty;
     try out.appendSlice(arena, "# wsh universal variables: FLAG<TAB>NAME<TAB>VALUE. Edit with `universal`.\n");
     for (entries) |e| {
