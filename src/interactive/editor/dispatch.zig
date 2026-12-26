@@ -81,18 +81,47 @@ pub fn handleKey(self: *Editor, key: Key) Outcome {
     return outcome;
 }
 
+/// The key after Ctrl-X.
+fn runCtrlXKey(self: *Editor, key: Key) Outcome {
+    switch (key) {
+        .byte => |b| switch (b) {
+            0x15 => self.undo(), // Ctrl-X Ctrl-U
+            0x05 => return self.editInEditor(), // Ctrl-X Ctrl-E
+            else => {},
+        },
+        else => {},
+    }
+    return .handled;
+}
+
+/// Meta-key editing in emacs mode.
+fn runAltKey(self: *Editor, c: u8) void {
+    switch (c) {
+        'b', 'B' => self.moveWordLeft(),
+        'f', 'F' => self.moveWordRight(),
+        'd', 'D' => self.killWordForward(),
+        0x7f, 0x08 => self.killWordBackward(),
+        'y', 'Y' => self.yankPop(),
+        '/' => self.redo(),
+        'r', 'R' => self.recallCancelled(),
+        '.', '_' => self.yankLastArg(),
+        'u', 'U' => self.changeWordCase(.upper),
+        'l', 'L' => self.changeWordCase(.lower),
+        'c', 'C' => self.changeWordCase(.capital),
+        // Alt-Enter: a new line at the cursor, without running the
+        // command, as fish does.
+        '\r', '\n' => {
+            self.insertSlice("\n");
+            self.this_command = .insert;
+        },
+        else => {},
+    }
+}
+
 pub fn handleInsertKey(self: *Editor, key: Key) Outcome {
     if (self.ctrl_x) {
         self.ctrl_x = false;
-        switch (key) {
-            .byte => |b| switch (b) {
-                0x15 => self.undo(), // Ctrl-X Ctrl-U
-                0x05 => return self.editInEditor(), // Ctrl-X Ctrl-E
-                else => {},
-            },
-            else => {},
-        }
-        return .handled;
+        return runCtrlXKey(self, key);
     }
 
     const chord: ?bindings.Chord = switch (key) {
@@ -126,26 +155,7 @@ pub fn handleInsertKey(self: *Editor, key: Key) Outcome {
         .alt => |c| if (self.sh.options.vi) {
             vi.enterNormal(self);
             return vi.handleNormal(self, .{ .byte = c });
-        } else switch (c) {
-            'b', 'B' => self.moveWordLeft(),
-            'f', 'F' => self.moveWordRight(),
-            'd', 'D' => self.killWordForward(),
-            0x7f, 0x08 => self.killWordBackward(),
-            'y', 'Y' => self.yankPop(),
-            '/' => self.redo(),
-            'r', 'R' => self.recallCancelled(),
-            '.', '_' => self.yankLastArg(),
-            'u', 'U' => self.changeWordCase(.upper),
-            'l', 'L' => self.changeWordCase(.lower),
-            'c', 'C' => self.changeWordCase(.capital),
-            // Alt-Enter: a new line at the cursor, without running the
-            // command, as fish does.
-            '\r', '\n' => {
-                self.insertSlice("\n");
-                self.this_command = .insert;
-            },
-            else => {},
-        },
+        } else runAltKey(self, c),
         .left => self.moveLeft(),
         .right => self.acceptSuggestionOrMoveRight(),
         .home => self.moveLineStart(),

@@ -107,7 +107,6 @@ pub fn isConfigCommand(argv: []const [:0]const u8) bool {
 /// `-c` the first operand is the command and the next one `$0`; with `-s` all
 /// operands are positional; otherwise the first operand is a script file.
 pub fn parseArgs(argv: []const [:0]const u8, options: *Options) ?ParsedArgs {
-    var rest: std.ArrayList([]const u8) = .empty;
     var i: usize = 1;
     var result = ParsedArgs{};
 
@@ -173,7 +172,14 @@ pub fn parseArgs(argv: []const [:0]const u8, options: *Options) ?ParsedArgs {
         }
     }
 
-    const operands = argv[i..];
+    return takeOperands(argv, i, options);
+}
+
+/// What follows the options: the command and `$0` after `-c`, else the
+/// script file, then the positional parameters.
+fn takeOperands(argv: []const [:0]const u8, from: usize, options: *Options) ?ParsedArgs {
+    var result = ParsedArgs{};
+    const operands = argv[from..];
     var params = operands;
     if (options.command_mode) {
         if (operands.len == 0) return missingArgument("-c");
@@ -188,6 +194,7 @@ pub fn parseArgs(argv: []const [:0]const u8, options: *Options) ?ParsedArgs {
         params = operands[1..];
     }
 
+    var rest: std.ArrayList([]const u8) = .empty;
     for (params) |param| rest.append(gpaOf(argv), param) catch return null;
     result.rest = rest.toOwnedSlice(gpaOf(argv)) catch return null;
     return result;
