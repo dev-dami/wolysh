@@ -2,6 +2,7 @@
 
 const std = @import("std");
 const validName = @import("../base/names.zig").validName;
+const common = @import("common.zig");
 const Ctx = @import("../exec/builtin.zig").Ctx;
 const options = @import("options.zig");
 const printf = @import("printf.zig");
@@ -11,15 +12,11 @@ const value = @import("../base/value.zig");
 
 const Allocator = std.mem.Allocator;
 
-fn lessThan(_: void, a: []const u8, b: []const u8) bool {
-    return std.mem.lessThan(u8, a, b);
-}
-
 fn sortedKeys(arena: Allocator, iterator: anytype) Allocator.Error![][]const u8 {
     var names: std.ArrayList([]const u8) = .empty;
     var it = iterator;
     while (it.next()) |key| try names.append(arena, key.*);
-    std.mem.sort([]const u8, names.items, {}, lessThan);
+    common.sortNames(names.items);
     return names.items;
 }
 

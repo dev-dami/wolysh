@@ -5,6 +5,7 @@
 //! sequences longer than one key and keyboard macros are not supported.
 
 const std = @import("std");
+const common = @import("common.zig");
 const Ctx = @import("../exec/builtin.zig").Ctx;
 const options = @import("options.zig");
 const bindings = @import("../shell/bindings.zig");
@@ -21,15 +22,9 @@ pub fn run(ctx: Ctx) u8 {
         switch (parser.next()) {
             .end => break,
             .invalid => |c| {
-                ctx.errFmt("wsh: bind: -{c}: invalid option\n", .{c});
-                ctx.err(usage);
-                return 2;
+                return common.badOption(ctx, "bind", c, usage);
             },
-            .missing => |c| {
-                ctx.errFmt("wsh: bind: -{c}: option requires an argument\n", .{c});
-                ctx.err(usage);
-                return 2;
-            },
+            .missing => |c| return common.missingArg(ctx, "bind", c, usage),
             .option => |c| {
                 switch (c) {
                     'l' => for (bindings.functionNames()) |name| {

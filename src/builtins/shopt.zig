@@ -5,6 +5,7 @@ const linux = @import("../base/os.zig").linux;
 const builtins = @import("../exec/builtin.zig");
 const shellmod = @import("../shell/shell.zig");
 const sys = @import("../base/sys.zig");
+const common = @import("common.zig");
 const set_builtin = @import("set.zig");
 
 const Options = shellmod.Options;
@@ -59,11 +60,7 @@ pub fn run(ctx: builtins.Ctx) u8 {
                 'p' => as_command = true,
                 'q' => quiet = true,
                 'o' => set_options = true,
-                else => {
-                    ctx.errFmt("wsh: shopt: -{c}: invalid option\n", .{c});
-                    ctx.err("shopt: usage: shopt [-pqsu] [-o] [optname ...]\n");
-                    return 2;
-                },
+                else => return common.badOption(ctx, "shopt", c, "shopt: usage: shopt [-pqsu] [-o] [optname ...]\n"),
             }
         }
     }

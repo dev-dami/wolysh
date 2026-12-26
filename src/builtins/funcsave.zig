@@ -4,6 +4,7 @@
 
 const std = @import("std");
 const linux = @import("../base/os.zig").linux;
+const common = @import("common.zig");
 const Ctx = @import("../exec/builtin.zig").Ctx;
 const options = @import("options.zig");
 const autoload = @import("../shell/autoload.zig");
@@ -18,11 +19,7 @@ pub fn run(ctx: Ctx) u8 {
     while (true) {
         switch (parser.next()) {
             .end => break,
-            .invalid, .missing => |c| {
-                ctx.errFmt("wsh: funcsave: -{c}: invalid option\n", .{c});
-                ctx.err(usage);
-                return 2;
-            },
+            .invalid, .missing => |c| return common.badOption(ctx, "funcsave", c, usage),
             .option => target = parser.optarg,
         }
     }

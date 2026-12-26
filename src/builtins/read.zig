@@ -7,6 +7,7 @@
 const std = @import("std");
 const linux = @import("../base/os.zig").linux;
 const validName = @import("../base/names.zig").validName;
+const common = @import("common.zig");
 const Ctx = @import("../exec/builtin.zig").Ctx;
 const options = @import("options.zig");
 const shellmod = @import("../shell/shell.zig");
@@ -58,80 +59,87 @@ pub const Line = struct {
     }
 };
 
-pub fn read(ctx: Ctx) u8 {
-    var raw = false;
-    var silent = false;
-    var array: ?[]const u8 = null;
-    var delim: u8 = '\n';
-    var nchars: ?usize = null;
-    var exact = false;
-    var prompt: ?[]const u8 = null;
-    var timeout: ?i128 = null;
-    var fd = ctx.stdin;
-    var shown: i32 = 0;
-    var editing = false;
-    var initial: ?[]const u8 = null;
+const Options = struct {
+    raw: bool = false,
+    silent: bool = false,
+    array: ?[]const u8 = null,
+    delim: u8 = '\n',
+    nchars: ?usize = null,
+    exact: bool = false,
+    prompt: ?[]const u8 = null,
+    timeout: ?i128 = null,
+    fd: i32 = 0,
+    shown: i32 = 0,
+    editing: bool = false,
+    initial: ?[]const u8 = null,
+    names: []const []const u8 = &.{},
+};
 
+/// Fills `opts` from the command line; the status to exit with once an error
+/// has been reported.
+fn parseArgs(ctx: Ctx, opts: *Options) ?u8 {
+    opts.fd = ctx.stdin;
     var parser = options.Parser.init(ctx.argv, "ra:d:n:N:p:st:u:ei:E");
     while (true) {
         switch (parser.next()) {
             .end => break,
-            .invalid => |c| {
-                ctx.errFmt("wsh: read: -{c}: invalid option\n", .{c});
-                ctx.err(read_usage);
-                return 2;
-            },
-            .missing => |c| {
-                ctx.errFmt("wsh: read: -{c}: option requires an argument\n", .{c});
-                ctx.err(read_usage);
-                return 2;
-            },
+            .invalid => |c| return common.badOption(ctx, "read", c, read_usage),
+            .missing => |c| return common.missingArg(ctx, "read", c, read_usage),
             .option => |c| switch (c) {
-                'r' => raw = true,
-                's' => silent = true,
-                'a' => array = parser.optarg,
-                'd' => delim = if (parser.optarg.len == 0) 0 else parser.optarg[0],
+                'r' => opts.raw = true,
+                's' => opts.silent = true,
+                'a' => opts.array = parser.optarg,
+                'd' => opts.delim = if (parser.optarg.len == 0) 0 else parser.optarg[0],
                 'n', 'N' => {
-                    nchars = std.fmt.parseInt(usize, parser.optarg, 10) catch {
+                    opts.nchars = std.fmt.parseInt(usize, parser.optarg, 10) catch {
                         ctx.errFmt("wsh: read: {s}: invalid number\n", .{parser.optarg});
                         return 1;
                     };
-                    exact = c == 'N';
+                    opts.exact = c == 'N';
                 },
-                'p' => prompt = parser.optarg,
-                't' => timeout = parseTimeout(parser.optarg) orelse {
+                'p' => opts.prompt = parser.optarg,
+                't' => opts.timeout = parseTimeout(parser.optarg) orelse {
                     ctx.errFmt("wsh: read: {s}: invalid timeout specification\n", .{parser.optarg});
                     return 1;
                 },
                 'u' => {
-                    fd = parseFd(ctx, "read", parser.optarg) orelse return 1;
-                    shown = fd;
+                    opts.fd = parseFd(ctx, "read", parser.optarg) orelse return 1;
+                    opts.shown = opts.fd;
                 },
                 // Line editing is the terminal driver's (erase, kill-word,
                 // kill-line); `-i` queues its text as if it had been typed.
-                'e', 'E' => editing = true,
-                'i' => initial = parser.optarg,
+                'e', 'E' => opts.editing = true,
+                'i' => opts.initial = parser.optarg,
                 else => unreachable,
             },
         }
     }
 
-    const names = parser.rest();
-    for (names) |name| {
+    opts.names = parser.rest();
+    for (opts.names) |name| {
         if (!validName(name)) {
             ctx.errFmt("wsh: read: `{s}': not a valid identifier\n", .{name});
             return 1;
         }
     }
-    if (array) |name| {
+    if (opts.array) |name| {
         if (!validName(name)) {
             ctx.errFmt("wsh: read: `{s}': not a valid identifier\n", .{name});
             return 1;
         }
     }
+    return null;
+}
+
+pub fn read(ctx: Ctx) u8 {
+    var opts: Options = .{};
+    if (parseArgs(ctx, &opts)) |status| return status;
+    const fd = opts.fd;
+    const nchars = opts.nchars;
+    const delim = opts.delim;
 
     // `-t 0` only asks whether input is waiting.
-    if (timeout) |t| {
+    if (opts.timeout) |t| {
         if (t == 0) {
             var fds = [_]linux.pollfd{.{ .fd = fd, .events = linux.POLL.IN, .revents = 0 }};
             const rc = linux.poll(&fds, 1, 0);
@@ -143,13 +151,13 @@ pub fn read(ctx: Ctx) u8 {
     // Clear ECHO before the prompt appears, as Bash does: anyone who types as
     // soon as they see the prompt (a script on a pty, a fast typist) must not
     // have the first bytes echoed because the mode change came a moment late.
-    const terminal = if (is_tty) TerminalMode.enter(fd, silent, nchars != null or delim != '\n') else TerminalMode{ .fd = fd };
+    const terminal = if (is_tty) TerminalMode.enter(fd, opts.silent, nchars != null or delim != '\n') else TerminalMode{ .fd = fd };
     defer terminal.leave();
-    if (prompt) |text| {
+    if (opts.prompt) |text| {
         if (is_tty) ctx.err(text);
     }
-    if (editing and is_tty) {
-        if (initial) |text| queueInput(fd, text, nchars, delim);
+    if (opts.editing and is_tty) {
+        if (opts.initial) |text| queueInput(fd, text, nchars, delim);
     }
 
     var arena_state = std.heap.ArenaAllocator.init(ctx.sh.gpa);
@@ -157,27 +165,20 @@ pub fn read(ctx: Ctx) u8 {
     const arena = arena_state.allocator();
 
     var input = Input.init(ctx.sh, fd);
-    input.shown = shown;
-    if (timeout) |t| input.deadline = now() + t;
+    input.shown = opts.shown;
+    if (opts.timeout) |t| input.deadline = now() + t;
     var line = Line{};
     const status = readRecord(ctx, &input, arena, &line, .{
-        .raw = raw,
+        .raw = opts.raw,
         .delim = delim,
         .nchars = nchars,
-        .exact = exact,
-    }) catch {
-        input.finish();
-        ctx.err("wsh: read: out of memory\n");
-        return 1;
-    };
+        .exact = opts.exact,
+    }) catch return input_mod.outOfMemory(ctx, &input);
     input.finish();
     if (status == interrupt_status) return status;
     if (status == 2) return 1;
 
-    const assigned = assignRecord(ctx, arena, &line, names, array, exact) catch {
-        ctx.err("wsh: read: out of memory\n");
-        return 1;
-    };
+    const assigned = assignRecord(ctx, arena, &line, opts.names, opts.array, opts.exact) catch return common.outOfMemory(ctx);
     return if (assigned) status else 1;
 }
 

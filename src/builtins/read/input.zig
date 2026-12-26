@@ -5,6 +5,7 @@ const linux = @import("../../base/os.zig").linux;
 const Ctx = @import("../../exec/builtin.zig").Ctx;
 const shellmod = @import("../../shell/shell.zig");
 const sys = @import("../../base/sys.zig");
+const common = @import("../common.zig");
 const read = @import("../read.zig");
 
 const posix = std.posix;
@@ -262,6 +263,5 @@ fn utf8Continuations(lead: u8) usize {
 
 pub fn outOfMemory(ctx: Ctx, input: *Input) u8 {
     input.finish();
-    ctx.errFmt("wsh: {s}: out of memory\n", .{ctx.argv[0]});
-    return 1;
+    return common.outOfMemory(ctx);
 }

@@ -110,12 +110,6 @@ fn builtinLet(ctx: Ctx) u8 {
     return if (last != 0) 0 else 1;
 }
 
-// --- environment and variables ---------------------------------------------
-
-fn builtinLocal(ctx: Ctx) u8 {
-    return declare_builtin.local(ctx);
-}
-
 // --- lookup helpers --------------------------------------------------------
 
 fn builtinWhich(ctx: Ctx) u8 {
@@ -247,7 +241,7 @@ const definitions = [_]builtins.Builtin{
     .{ .name = "import-env", .summary = "import the environment a bash script exports", .run = import_env.run },
     .{ .name = "unset", .summary = "remove a variable", .run = builtinUnset },
     .{ .name = "set", .summary = "set shell options and positional parameters", .run = set_builtin.run },
-    .{ .name = "local", .summary = "declare a function-local variable", .run = builtinLocal },
+    .{ .name = "local", .summary = "declare a function-local variable", .run = declare_builtin.local },
     .{ .name = "declare", .summary = "set variable attributes and arrays", .run = declare_builtin.declare },
     .{ .name = "typeset", .summary = "set variable attributes and arrays", .run = declare_builtin.declare },
     .{ .name = "readonly", .summary = "mark variables readonly", .run = exports_builtin.readonlyBuiltin },
@@ -540,7 +534,7 @@ test "local and readonly builtins" {
     try sh.beginScope();
     {
         const argv = [_][]const u8{ "local", "outer=two", "fresh=3" };
-        try testing.expectEqual(@as(u8, 0), builtinLocal(Ctx{ .sh = &sh, .argv = &argv, .stderr = -1 }));
+        try testing.expectEqual(@as(u8, 0), declare_builtin.local(Ctx{ .sh = &sh, .argv = &argv, .stderr = -1 }));
     }
     try testing.expectEqualStrings("two", sh.getVar("outer").?.string);
     try testing.expectEqualStrings("3", sh.getVar("fresh").?.string);
