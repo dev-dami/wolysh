@@ -276,7 +276,7 @@ fn conditionText(arena: std.mem.Allocator, out: *List, cond: ast.Condition, leve
     if (cond.list) |stmts| try listText(arena, out, stmts, level);
 }
 
-const max_elif_indent = 32;
+const max_elif_indent: usize = 32;
 
 fn compoundText(arena: std.mem.Allocator, out: *List, compound: *const ast.Compound, level: usize) Error!void {
     switch (compound.kind) {
