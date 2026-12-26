@@ -29,6 +29,11 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
   in the hint after a command fails on a busy port.
 - A signal that was ignored when the shell started stays ignored in the programs
   it runs, as in Bash, so `nohup wsh script` protects them from a hangup too.
+- `mkfifo p; echo x > p & cat p` no longer hangs the shell: a background
+  command or pipeline stage opens a FIFO in its own process, as in Bash.
+- `x=1 &` no longer sets `x` in the shell, and `>f | cat` creates `f`.
+- The shell starts and runs commands under a small stack limit (`ulimit -s 64`)
+  instead of crashing.
 
 ## [0.9.0] - 2026-12-22
 
