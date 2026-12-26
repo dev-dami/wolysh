@@ -271,6 +271,7 @@ const Stages = struct {
         }
         if (runsAsCommand(cmd)) strict.beforeCommand(sh, cmd.words);
 
+        const substitutions = sh.substitutions;
         const scope = assign.enter(sh, arena, cmd) catch |err| return self.failed(err);
         defer scope.restore();
 
@@ -293,14 +294,24 @@ const Stages = struct {
         // A stage with only redirections (`>f | cat`) still runs, as an empty
         // command in a child, so its files are created and its pipe is closed.
         const empty = body == null and argv.items.len == 0;
-        const stage_body = if (empty) (arena.alloc(ast.Stmt, 0) catch |err| return self.failed(err)) else body;
 
-        const prepared = redirect.apply(sh, arena, cmd, self.opened, .stage) catch |err| return self.failed(err);
+        const prepared = redirect.apply(sh, arena, cmd, self.opened, .stage) catch |err| {
+            // As in Bash, the stage whose redirection fails reports it and
+            // exits with that status; the others still run.
+            const exiting = sh.should_exit;
+            const status = self.failed(err);
+            if (!exiting) sh.should_exit = false;
+            const failed_stage = subshell.makeStatusStage(sh, arena, status, &.{}, scope, self.runtime.run_statements);
+            self.list.append(arena, failed_stage catch |e| return self.failed(e)) catch return 1;
+            return null;
+        };
         keepNamed(arena, self.named, scope, prepared.named) catch {
             redirect.releaseNamed(sh, prepared.named);
             return 1;
         };
-        const stage = if (stage_body) |statements|
+        const stage = if (empty)
+            subshell.makeStatusStage(sh, arena, if (sh.substitutions != substitutions) sh.last_status else 0, prepared.redirects, scope, self.runtime.run_statements)
+        else if (body) |statements|
             subshell.makeStage(sh, arena, statements, prepared.redirects, scope, self.runtime.run_statements)
         else stage: {
             strict.traceCommand(sh, argv.items);
@@ -469,8 +480,11 @@ fn runSingle(
         if (!background and cmd.redirects.len == 0 and mayReuseSubshell(sh)) return reuseSubshell(sh, statements, runtime);
     }
 
-    const body = if (bare) arena.alloc(ast.Stmt, 0) catch |err| return runtime.expression_error(sh, err) else stageBody(arena, cmd) catch |err| return runtime.expression_error(sh, err);
-    const stage = if (body) |statements|
+    const body = if (bare) null else stageBody(arena, cmd) catch |err| return runtime.expression_error(sh, err);
+    const stage = if (bare)
+        // `x=$(exit 6) &` ends with the status of its substitution.
+        subshell.makeStatusStage(sh, arena, if (sh.substitutions != substitutions) sh.last_status else 0, prepared.redirects, scope, runtime.run_statements)
+    else if (body) |statements|
         subshell.makeStage(sh, arena, statements, prepared.redirects, scope, runtime.run_statements)
     else stage: {
         strict.traceCommand(sh, argv.items);

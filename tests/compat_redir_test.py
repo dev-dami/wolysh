@@ -597,6 +597,25 @@ class FifoRedirectTests(unittest.TestCase):
         self.same_as_bash("echo hi | >g; ls g")
         self.same_as_bash('y=2 | cat; echo "[${y-unset}]"')
 
+    def test_stage_with_only_assignments_keeps_its_substitution_status(self):
+        self.same_as_bash('x=$(exit 3) | true; echo "${PIPESTATUS[*]}"')
+        self.same_as_bash("true | x=$(exit 4); echo $?")
+        self.same_as_bash("set -o pipefail; x=$(exit 5) | cat; echo $?")
+        self.same_as_bash("x=$(exit 6) & wait $!; echo $?")
+        self.same_as_bash("x=1 | cat; echo $?")
+
+    def test_stage_whose_redirection_fails_does_not_end_the_pipeline(self):
+        for script in [
+            '>/nodir/f | cat; echo "${PIPESTATUS[*]}"',
+            'echo a >/nodir/f | cat; echo "${PIPESTATUS[*]}"',
+            'cat </nodir/f | wc -c; echo "${PIPESTATUS[*]}"',
+            'echo m | cat >/nodir/f | cat; echo "${PIPESTATUS[*]}"',
+            'echo l | cat >/nodir/f; echo "${PIPESTATUS[*]}"',
+            'echo h | cat </nodir/f | wc -c; echo "${PIPESTATUS[*]}"',
+        ]:
+            with self.subTest(script=script):
+                self.same_as_bash(script.replace("/nodir/f", "nodir/f"))
+
     def test_regular_file_is_still_opened_by_the_shell(self):
         self.same_as_bash("echo hi > out & wait; cat out")
 

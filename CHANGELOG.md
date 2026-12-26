@@ -32,6 +32,10 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 - `mkfifo p; echo x > p & cat p` no longer hangs the shell: a background
   command or pipeline stage opens a FIFO in its own process, as in Bash.
 - `x=1 &` no longer sets `x` in the shell, and `>f | cat` creates `f`.
+- A pipeline stage or background job with only assignments keeps the status of
+  its command substitution (`x=$(exit 3) | true` gives `3 0`).
+- A pipeline stage whose redirection cannot be opened reports status 1 and the
+  other stages still run, as in Bash.
 - The shell starts and runs commands under a small stack limit (`ulimit -s 64`)
   instead of crashing.
 
