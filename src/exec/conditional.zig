@@ -33,10 +33,44 @@ pub fn evaluate(sh: *Shell, arena: std.mem.Allocator, cond: *const ast.Cond) Err
 fn check(sh: *Shell, arena: std.mem.Allocator, cond: *const ast.Cond, negated: bool) Error!bool {
     return switch (cond.*) {
         .not => |inner| !(try check(sh, arena, inner, true)),
-        .and_ => |pair| (try check(sh, arena, pair.lhs, false)) and (try check(sh, arena, pair.rhs, false)),
-        .or_ => |pair| (try check(sh, arena, pair.lhs, false)) or (try check(sh, arena, pair.rhs, false)),
+        .and_, .or_ => chain(sh, arena, cond),
         .unary => |test_| unary(sh, arena, test_.op, test_.operand, negated),
         .binary => |test_| binary(sh, arena, test_.op, test_.lhs, test_.rhs, negated),
+    };
+}
+
+/// `a && b && c` is a left-leaning tree: it is read as a loop along the left
+/// side, the leftmost test first, so a chain of any length costs no stack. Each
+/// right side is only evaluated when the result so far does not decide.
+fn chain(sh: *Shell, arena: std.mem.Allocator, cond: *const ast.Cond) Error!bool {
+    var length: usize = 0;
+    var leaf = cond;
+    while (leftOf(leaf)) |next| : (leaf = next) length += 1;
+    var small: [8]*const ast.Cond = undefined;
+    const nodes = if (length <= small.len) small[0..length] else try arena.alloc(*const ast.Cond, length);
+    var node = cond;
+    for (nodes) |*slot| {
+        slot.* = node;
+        node = leftOf(node).?;
+    }
+    var holds = try check(sh, arena, leaf, false);
+    var k = length;
+    while (k > 0) {
+        k -= 1;
+        switch (nodes[k].*) {
+            .and_ => |pair| holds = holds and try check(sh, arena, pair.rhs, false),
+            .or_ => |pair| holds = holds or try check(sh, arena, pair.rhs, false),
+            else => unreachable,
+        }
+    }
+    return holds;
+}
+
+fn leftOf(cond: *const ast.Cond) ?*const ast.Cond {
+    return switch (cond.*) {
+        .and_ => |pair| pair.lhs,
+        .or_ => |pair| pair.lhs,
+        else => null,
     };
 }
 
