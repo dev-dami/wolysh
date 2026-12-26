@@ -207,6 +207,8 @@ def main():
         "platform": platform.platform(),
         "machine": "GitHub Actions runner" if os.environ.get("GITHUB_ACTIONS") else "machine",
         "cpu_count": os.cpu_count(),
+        # A release is known by its version alone.
+        "commit": "" if os.environ.get("GITHUB_REF_TYPE") == "tag" else os.environ.get("GITHUB_SHA", "")[:7],
         "versions": versions,
         "runs": args.runs,
         "items": ITEMS,
