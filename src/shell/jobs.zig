@@ -580,14 +580,6 @@ pub const Table = struct {
         }
         return false;
     }
-
-    pub fn runningCount(self: *const Table) usize {
-        var n: usize = 0;
-        for (self.jobs.items) |job| {
-            if (job.state != .done) n += 1;
-        }
-        return n;
-    }
 };
 
 test "table add and lookup" {

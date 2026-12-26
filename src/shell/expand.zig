@@ -629,12 +629,8 @@ pub const Expander = struct {
         self.brace_words += 1;
         if (self.brace_words > max_brace_values) return error.BraceExpansionTooLarge;
         self.active = true;
-        try self.scanBraceWord(try self.joinWord(prefix, mid, suffix), depth + 1);
+        try self.scanBraceWord(try std.fmt.allocPrint(self.arena, "{s}{s}{s}", .{ prefix, mid, suffix }), depth + 1);
         try self.flush();
-    }
-
-    fn joinWord(self: *Expander, prefix: []const u8, mid: []const u8, suffix: []const u8) Error![]const u8 {
-        return std.fmt.allocPrint(self.arena, "{s}{s}{s}", .{ prefix, mid, suffix });
     }
 
     // --- parameters ---------------------------------------------------------
