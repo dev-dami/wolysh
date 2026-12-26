@@ -311,8 +311,10 @@ pub const Shell = struct {
         return sh;
     }
 
-    pub fn init(gpa: std.mem.Allocator, init_args: std.process.Init.Minimal) !Shell {
-        var sh = blank(gpa);
+    /// In place: a `Shell` is about 16 KB, and returning one copies it, which
+    /// overflows the stack under `ulimit -s 64`.
+    pub fn init(sh: *Shell, gpa: std.mem.Allocator, init_args: std.process.Init.Minimal) !void {
+        sh.* = blank(gpa);
         errdefer sh.deinit();
         special_vars.start();
 
@@ -346,8 +348,6 @@ pub const Shell = struct {
         } else {
             sh.hostname = try gpa.dupe(u8, "localhost");
         }
-
-        return sh;
     }
 
     pub fn deinit(self: *Shell) void {

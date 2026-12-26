@@ -84,7 +84,7 @@ fn launchCoproc(
 ) u8 {
     const scope = assign.enter(sh, arena, cmd) catch |err| return runtime.expression_error(sh, err);
     defer scope.restore();
-    const prepared = redirect.apply(sh, arena, cmd, opened, true) catch |err| return runtime.expression_error(sh, err);
+    const prepared = redirect.apply(sh, arena, cmd, opened, .stage) catch |err| return runtime.expression_error(sh, err);
     defer redirect.releaseNamed(sh, prepared.named);
 
     // The coprocess reads the shell's pipe, so an asynchronous command inside
