@@ -1,5 +1,6 @@
 //! The terminal, and waiting for the command in front.
 
+const std = @import("std");
 const os = @import("../../base/os.zig");
 const sys = @import("../../base/sys.zig");
 const jobs = @import("../jobs.zig");
@@ -82,6 +83,16 @@ pub fn captureTerminalModes(self: *Shell) void {
     }
 }
 
+/// What `waitJob` has learned about the job so far.
+const WaitState = struct {
+    status: u8,
+    signal: ?u32,
+    stopped_signal: ?u32 = null,
+    // Any process of the job, not just the last, as Bash's
+    // `job_signal_status`.
+    signaled: bool = false,
+};
+
 pub fn waitJob(self: *Shell, job: *jobs.Job, statuses: ?[]u8) WaitOutcome {
     // The first foreground job finds the terminal as the shell started
     // with it (the editor has left raw mode), which Bash reads when job
@@ -89,12 +100,7 @@ pub fn waitJob(self: *Shell, job: *jobs.Job, statuses: ?[]u8) WaitOutcome {
     if (job.foreground) self.captureTerminalModes();
     self.giveTerminal(job.pgid);
 
-    var last_status: u8 = job.status;
-    var last_signal: ?u32 = job.signal;
-    var stopped_signal: ?u32 = null;
-    // Any process of the job, not just the last, as Bash's
-    // `job_signal_status`.
-    var signaled = false;
+    var state = WaitState{ .status = job.status, .signal = job.signal };
     const wait_flags = self.stopReports();
     // With `set -b` the wait also wakes for the other jobs, so one that
     // finishes meanwhile is reported at once, as Bash does.
@@ -102,65 +108,67 @@ pub fn waitJob(self: *Shell, job: *jobs.Job, statuses: ?[]u8) WaitOutcome {
     if (watching) self.reportCollected(job);
 
     while (true) {
-        var reaped_any = false;
         const flags = wait_flags | @as(u32, if (watching) linux.W.NOHANG else 0);
-        for (job.pids, 0..) |pid, idx| {
-            if (pid == 0) continue;
-            const st = takeForegroundExit(job, idx, flags) orelse continue;
-            reaped_any = true;
-            switch (st.kind) {
-                .exited, .signaled => {
-                    if (st.kind == .signaled) signaled = true;
-                    if (idx + 1 == job.pids.len) {
-                        last_status = st.exitCode();
-                        last_signal = if (st.kind == .signaled) st.sig else null;
-                    }
-                    if (statuses) |out| {
-                        if (idx < out.len) out[idx] = st.exitCode();
-                    }
-                    endProcess(job, idx, st);
-                },
-                .stopped => {
-                    stopped_signal = st.sig;
-                },
-                .continued => {},
-            }
-            break;
-        }
-
-        if (stopped_signal) |sig| {
-            // Stop the rest of the pipeline too, so the job is coherent.
-            proc.signalGroup(job.pgid, .STOP);
-            self.takeTerminal();
-            self.settleTerminalModes(job, true);
-            const status = 128 +% @as(u8, @intCast(@min(sig, 127)));
-            if (statuses) |out| {
-                for (job.pids, 0..) |pid, idx| {
-                    if (pid != 0 and idx < out.len) out[idx] = status;
-                }
-            }
-            return .{
-                .status = status,
-                .stopped = true,
-                .stopped_signal = sig,
-            };
-        }
-
+        const reaped_any = reapOne(job, flags, statuses, &state);
+        if (state.stopped_signal) |sig| return stopOutcome(self, job, statuses, sig);
         if (!reaped_any) {
-            var all_gone = true;
-            for (job.pids) |pid| {
-                if (pid != 0) {
-                    all_gone = false;
-                    break;
-                }
-            }
-            if (all_gone) break;
+            if (std.mem.allEqual(i32, job.pids, 0)) break;
             if (watching) watching = self.awaitChildEvent(job);
         }
     }
+    return finishWait(self, job, state);
+}
 
+/// Waits for the first process of `job` that has news and records it in
+/// `state`. False when none had any.
+fn reapOne(job: *jobs.Job, flags: u32, statuses: ?[]u8, state: *WaitState) bool {
+    for (job.pids, 0..) |pid, idx| {
+        if (pid == 0) continue;
+        const st = takeForegroundExit(job, idx, flags) orelse continue;
+        switch (st.kind) {
+            .exited, .signaled => {
+                if (st.kind == .signaled) state.signaled = true;
+                if (idx + 1 == job.pids.len) {
+                    state.status = st.exitCode();
+                    state.signal = if (st.kind == .signaled) st.sig else null;
+                }
+                if (statuses) |out| {
+                    if (idx < out.len) out[idx] = st.exitCode();
+                }
+                endProcess(job, idx, st);
+            },
+            .stopped => state.stopped_signal = st.sig,
+            .continued => {},
+        }
+        return true;
+    }
+    return false;
+}
+
+/// The wait ends early because a process of `job` stopped on `sig`.
+fn stopOutcome(self: *Shell, job: *jobs.Job, statuses: ?[]u8, sig: u32) WaitOutcome {
+    // Stop the rest of the pipeline too, so the job is coherent.
+    proc.signalGroup(job.pgid, .STOP);
     self.takeTerminal();
-    self.settleTerminalModes(job, signaled);
+    self.settleTerminalModes(job, true);
+    const status = 128 +% @as(u8, @intCast(@min(sig, 127)));
+    if (statuses) |out| {
+        for (job.pids, 0..) |pid, idx| {
+            if (pid != 0 and idx < out.len) out[idx] = status;
+        }
+    }
+    return .{
+        .status = status,
+        .stopped = true,
+        .stopped_signal = sig,
+    };
+}
+
+/// Every process of `job` has been reaped: take the terminal back and
+/// report.
+fn finishWait(self: *Shell, job: *jobs.Job, state: WaitState) WaitOutcome {
+    self.takeTerminal();
+    self.settleTerminalModes(job, state.signaled);
     // Bash reaps every finished child while it waits for a foreground
     // one, so a coprocess that exited meanwhile loses its variables here.
     // The sweep of reported jobs waits for the caller: dropping a job
@@ -169,10 +177,10 @@ pub fn waitJob(self: *Shell, job: *jobs.Job, statuses: ?[]u8) WaitOutcome {
     self.notifyKilledJobs();
     // Ctrl-C reached the job, not the shell; stop the command line too,
     // unless the user trapped SIGINT.
-    if (self.interactive and last_signal == @intFromEnum(linux.SIG.INT) and self.getTrap(@intFromEnum(linux.SIG.INT)) == null) {
+    if (self.interactive and state.signal == @intFromEnum(linux.SIG.INT) and self.getTrap(@intFromEnum(linux.SIG.INT)) == null) {
         self.interrupted = true;
     }
-    return .{ .status = last_status, .signal = last_signal };
+    return .{ .status = state.status, .signal = state.signal };
 }
 
 /// True when the external command `stage`, the last command of `-c`
