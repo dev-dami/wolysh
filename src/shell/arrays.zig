@@ -93,43 +93,70 @@ pub fn assignCompound(
         .indexed => false,
         .auto => if (existing) |v| v == .map else false,
     };
-    const attrs = sh.getAttrs(name);
+    const target = Target{ .sh = sh, .arena = arena, .name = name, .attrs = sh.getAttrs(name), .existing = existing, .append = append };
+    if (as_map) return assignMap(target, words);
+    return assignList(target, words);
+}
 
-    if (as_map) {
-        var entries: std.ArrayList(value.Entry) = .empty;
-        if (append) {
-            if (existing) |v| if (v == .map) try entries.appendSlice(arena, v.map);
-        }
-        var i: usize = 0;
-        while (i < words.len) : (i += 1) {
-            var key: []const u8 = undefined;
-            var text: []const u8 = "";
-            var add = false;
-            if (compound.keyed(words[i])) |k| {
-                key = try expand.expandLiteral(sh, arena, k.key);
-                text = try expand.expandAssignment(sh, arena, k.value);
-                add = k.append;
-            } else {
-                // bash 5.1: bare words alternate between keys and values.
-                key = try expand.expandLiteral(sh, arena, words[i]);
-                if (i + 1 < words.len) {
-                    i += 1;
-                    text = try expand.expandLiteral(sh, arena, words[i]);
-                }
-            }
-            const slot = findEntry(entries.items, key);
-            const old: ?Value = if (slot) |s| entries.items[s].value else null;
-            const item = try combine(sh, arena, attrs, old, text, add);
-            if (slot) |s| {
-                entries.items[s].value = item;
-            } else {
-                try entries.append(arena, .{ .key = key, .value = item });
-            }
-        }
-        try sh.setVar(name, .{ .map = entries.items });
-        return;
+/// What `assignCompound` is storing into.
+const Target = struct {
+    sh: *Shell,
+    arena: std.mem.Allocator,
+    name: []const u8,
+    attrs: Shell.Attrs,
+    existing: ?Value,
+    append: bool,
+};
+
+/// `name=([key]=value ...)` or bare key/value pairs, into an associative array.
+fn assignMap(t: Target, words: []const []const u8) Error!void {
+    const sh = t.sh;
+    const arena = t.arena;
+    const attrs = t.attrs;
+    const existing = t.existing;
+    const append = t.append;
+    const name = t.name;
+    var entries: std.ArrayList(value.Entry) = .empty;
+    if (append) {
+        if (existing) |v| if (v == .map) try entries.appendSlice(arena, v.map);
     }
+    var i: usize = 0;
+    while (i < words.len) : (i += 1) {
+        var key: []const u8 = undefined;
+        var text: []const u8 = "";
+        var add = false;
+        if (compound.keyed(words[i])) |k| {
+            key = try expand.expandLiteral(sh, arena, k.key);
+            text = try expand.expandAssignment(sh, arena, k.value);
+            add = k.append;
+        } else {
+            // bash 5.1: bare words alternate between keys and values.
+            key = try expand.expandLiteral(sh, arena, words[i]);
+            if (i + 1 < words.len) {
+                i += 1;
+                text = try expand.expandLiteral(sh, arena, words[i]);
+            }
+        }
+        const slot = findEntry(entries.items, key);
+        const old: ?Value = if (slot) |s| entries.items[s].value else null;
+        const item = try combine(sh, arena, attrs, old, text, add);
+        if (slot) |s| {
+            entries.items[s].value = item;
+        } else {
+            try entries.append(arena, .{ .key = key, .value = item });
+        }
+    }
+    try sh.setVar(name, .{ .map = entries.items });
+}
 
+/// Elements of an indexed array, `[index]=value` or plain words.
+fn assignList(t: Target, words: []const []const u8) Error!void {
+    const sh = t.sh;
+    const arena = t.arena;
+    const attrs = t.attrs;
+    const existing = t.existing;
+    const append = t.append;
+    const name = t.name;
     var items: std.ArrayList(Value) = .empty;
     if (append) {
         if (existing) |v| switch (v) {

@@ -126,13 +126,20 @@ pub fn parseBraced(inner: []const u8) ?Braced {
         }
         return b;
     }
+    if (!parseOperator(&b, rest)) return null;
+    return b;
+}
+
+/// Reads the operator and operands after the name in `rest` into `b`. False
+/// when `rest` is not a valid operator.
+fn parseOperator(b: *Braced, rest: []const u8) bool {
     switch (rest[0]) {
         ':' => {
             if (rest.len > 1 and std.mem.indexOfScalar(u8, "-=?+", rest[1]) != null) {
                 b.colon = true;
                 b.op = wordOp(rest[1]);
                 b.word = rest[2..];
-                return b;
+                return true;
             }
             b.op = .substring;
             const body = rest[1..];
@@ -140,7 +147,7 @@ pub fn parseBraced(inner: []const u8) ?Braced {
                 b.word = body[0..at];
                 b.word2 = body[at + 1 ..];
             } else {
-                if (std.mem.trim(u8, body, " \t").len == 0) return null;
+                if (std.mem.trim(u8, body, " \t").len == 0) return false;
                 b.word = body;
             }
         },
@@ -178,13 +185,13 @@ pub fn parseBraced(inner: []const u8) ?Braced {
             }
         },
         '@' => {
-            if (rest.len != 2 or std.mem.indexOfScalar(u8, "QEPULuaAK", rest[1]) == null) return null;
+            if (rest.len != 2 or std.mem.indexOfScalar(u8, "QEPULuaAK", rest[1]) == null) return false;
             b.op = .transform;
             b.word = rest[1..2];
         },
-        else => return null,
+        else => return false,
     }
-    return b;
+    return true;
 }
 
 fn wordOp(c: u8) Op {
