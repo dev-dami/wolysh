@@ -291,6 +291,9 @@ pub const Editor = struct {
         if (below == 1) self.write("\r\n");
         if (is_complete) |check| {
             if (!check(self.buf.items)) {
+                // The list the accepting key skipped, so the next frame is
+                // the one it would have been.
+                if (self.live_due) self.flushLive();
                 // Each continuation line starts in vi insert mode.
                 self.vi.reset();
                 self.buf.append(self.sh.gpa, '\n') catch return .failed;
@@ -459,6 +462,7 @@ pub const Editor = struct {
     pub const runBoundCommand = dispatch.runBoundCommand;
     pub const handleControlOrByte = dispatch.handleControlOrByte;
     pub const acceptLine = dispatch.acceptLine;
+    pub const flushLive = dispatch.flushLive;
     pub const typeSpace = dispatch.typeSpace;
     pub const expandAbbr = dispatch.expandAbbr;
     pub const endOfInput = dispatch.endOfInput;
