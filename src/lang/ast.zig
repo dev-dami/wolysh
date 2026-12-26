@@ -184,6 +184,10 @@ pub const If = struct {
     /// The `else` branch. `else if` and `elif` are desugared into a block
     /// holding one nested `if` command.
     else_: ?*Block,
+    /// True when `else_` is the one `if` an `elif` made, as opposed to an
+    /// `else if` written by hand. The runner and `declare -f` walk such a
+    /// chain in a loop, so a long one costs no stack.
+    else_is_elif: bool = false,
 };
 
 pub const For = struct {

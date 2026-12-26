@@ -288,15 +288,27 @@ fn runStmt(sh: *Shell, stmt: ast.Stmt) u8 {
     }
 }
 
-fn runIf(sh: *Shell, branch: ast.If) u8 {
-    const passed = switch (testCondition(sh, branch.cond)) {
-        .failed => |code| return code,
-        .passed => |passed| passed,
-    };
-    if (stopRequested(sh) or sh.break_pending or sh.continue_pending) return sh.last_status;
-    if (passed) return runStmts(sh, branch.then.stmts);
-    if (branch.else_) |else_block| return runStmts(sh, else_block.stmts);
-    return 0;
+fn runIf(sh: *Shell, first: ast.If) u8 {
+    var branch = first;
+    while (true) {
+        const passed = switch (testCondition(sh, branch.cond)) {
+            .failed => |code| return code,
+            .passed => |passed| passed,
+        };
+        if (stopRequested(sh) or sh.break_pending or sh.continue_pending) return sh.last_status;
+        if (passed) return runStmts(sh, branch.then.stmts);
+        const else_block = branch.else_ orelse return 0;
+        if (!branch.else_is_elif) return runStmts(sh, else_block.stmts);
+        // An `elif` is walked here instead of run as a nested statement, so a
+        // chain of thousands does not use the stack, as in Bash. What running
+        // that statement would do is its line and the checks of `runList`;
+        // an `if` is no command, so no DEBUG trap, ERR or `set -e` applies to it.
+        const stmt = else_block.stmts[0];
+        if (sh.interrupted) return 130;
+        sh.runPendingTraps();
+        if (stmtLine(stmt) != 0) sh.current_line = stmtLine(stmt);
+        branch = stmt.pipeline.commands[0].compound.?.kind.if_;
+    }
 }
 
 const TestResult = union(enum) {

@@ -267,14 +267,6 @@ const Arith = struct {
     /// quote the text from here.
     last_start: usize = 0,
 
-    const State = struct {
-        pos: usize,
-        cur: Token,
-        prev: Kind,
-        after_prefix: bool,
-        last_start: usize,
-    };
-
     fn run(self: *Arith) Error!i64 {
         if (self.depth > max_depth) return self.fail("expression recursion level exceeded");
         try self.advance();
@@ -296,18 +288,6 @@ const Arith = struct {
     fn enter(self: *Arith) Error!void {
         self.depth += 1;
         if (self.depth > max_depth) return self.fail("expression recursion level exceeded");
-    }
-
-    fn save(self: *const Arith) State {
-        return .{ .pos = self.pos, .cur = self.cur, .prev = self.prev, .after_prefix = self.after_prefix, .last_start = self.last_start };
-    }
-
-    fn restore(self: *Arith, state: State) void {
-        self.pos = state.pos;
-        self.cur = state.cur;
-        self.prev = state.prev;
-        self.after_prefix = state.after_prefix;
-        self.last_start = state.last_start;
     }
 
     fn text(self: *const Arith, tok: Token) []const u8 {
@@ -526,8 +506,7 @@ const Arith = struct {
     fn assignment(self: *Arith) Error!i64 {
         try self.enter();
         defer self.depth -= 1;
-        if (self.cur.kind == .ident) {
-            const state = self.save();
+        if (self.cur.kind == .ident and self.assignFollows()) {
             const name = self.text(self.cur);
             try self.advance();
             switch (self.cur.kind) {
@@ -546,7 +525,7 @@ const Arith = struct {
                     try self.store(name, v);
                     return v;
                 },
-                else => self.restore(state),
+                else => unreachable,
             }
         }
         const v = try self.conditional();
@@ -554,6 +533,24 @@ const Arith = struct {
             return self.fail("attempted assignment to non-variable");
         }
         return v;
+    }
+
+    /// Whether the token after the current name is `=` or `op=`, read from
+    /// the text so that a name that is not assigned is not lexed twice.
+    fn assignFollows(self: *const Arith) bool {
+        const s = self.src;
+        var i = self.pos;
+        while (i < s.len and isSpaceByte(s[i])) i += 1;
+        if (i >= s.len) return false;
+        const c = s[i];
+        const c1: u8 = if (i + 1 < s.len) s[i + 1] else 0;
+        const c2: u8 = if (i + 2 < s.len) s[i + 2] else 0;
+        return switch (c) {
+            '=' => c1 != '=',
+            '<', '>' => c1 == c and c2 == '=',
+            '&', '|', '*', '/', '%', '^', '+', '-' => c1 == '=',
+            else => false,
+        };
     }
 
     fn conditional(self: *Arith) Error!i64 {
@@ -776,6 +773,15 @@ const Arith = struct {
     }
 
     fn nested(self: *Arith, src: []const u8) Error!i64 {
+        // Short plain decimal text (a loop counter) is its own value. A
+        // leading zero means octal and a `#` a base, so those go to the lexer.
+        if (src.len > 0 and src.len <= 18 and src[0] != '0' and self.depth < max_depth) {
+            var v: i64 = 0;
+            for (src) |ch| {
+                if (ch < '0' or ch > '9') break;
+                v = v * 10 + (ch - '0');
+            } else return v;
+        }
         var sub = Arith{ .sh = self.sh, .arena = self.arena, .src = src, .depth = self.depth + 1 };
         return sub.run();
     }
@@ -1087,4 +1093,41 @@ test "deep nesting fails cleanly" {
     @memset(negations[0..depth], '!');
     negations[depth] = '1';
     try testing.expectError(error.InvalidArithmetic, evaluate(&sh, arena, negations));
+}
+
+test "a name is told from an assignment by the text after it" {
+    var sh = try shell.Shell.initBare(testing.allocator);
+    defer sh.deinit();
+    var state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+
+    try sh.setVar("a", .{ .string = "6" });
+    try expectValue(&sh, arena, "a == 6", 1);
+    try expectValue(&sh, arena, "a <= 6", 1);
+    try expectValue(&sh, arena, "a >= 7", 0);
+    try expectValue(&sh, arena, "a != 6", 0);
+    try expectValue(&sh, arena, "a ** 2", 36);
+    try expectValue(&sh, arena, "a && 2", 1);
+    try expectValue(&sh, arena, "a<<1", 12);
+    try expectValue(&sh, arena, "a = 3", 3);
+    try expectValue(&sh, arena, "a   +=  4", 7);
+    try expectValue(&sh, arena, "a<<=1", 14);
+    try expectValue(&sh, arena, "a>>= 2", 3);
+    try expectValue(&sh, arena, "a**2", 9);
+    try testing.expectError(error.InvalidArithmetic, evaluate(&sh, arena, "a ** = 2"));
+
+    // Plain decimal text in a variable is read directly; octal, bases and
+    // text that is not a bare number keep their meaning.
+    try sh.setVar("n", .{ .string = "123" });
+    try sh.setVar("z", .{ .string = "0" });
+    try sh.setVar("o", .{ .string = "017" });
+    try sh.setVar("h", .{ .string = "16#ff" });
+    try sh.setVar("e", .{ .string = "4*5" });
+    try sh.setVar("big", .{ .string = "1234567890123456789" });
+    try expectValue(&sh, arena, "n + z", 123);
+    try expectValue(&sh, arena, "o", 15);
+    try expectValue(&sh, arena, "h", 255);
+    try expectValue(&sh, arena, "e", 20);
+    try expectValue(&sh, arena, "big", 1234567890123456789);
 }
