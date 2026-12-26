@@ -112,11 +112,7 @@ fn launchCoproc(
     stage.stdio.out = from_child[1];
     stage.close_in_child = arena.dupe(i32, &.{ to_child[1], from_child[0] }) catch return 1;
 
-    // Bash's job text is `coproc NAME cmd`, the command as written.
-    const text = blk: {
-        const cmd_text = pipelineText(arena, &.{cmd}, .{}) catch break :blk "coproc";
-        break :blk std.fmt.allocPrint(arena, "coproc {s} {s}", .{ name, cmd_text }) catch "coproc";
-    };
+    const text = jobText(arena, cmd, name);
     sh.collectExits();
     const launched = proc.launch(arena, &.{stage}, .{}) catch |err| return runtime.expression_error(sh, err);
     const pid = launched.pids[launched.pids.len - 1];
@@ -129,6 +125,17 @@ fn launchCoproc(
         sys.writeStr(sh.default_err, line);
     }
 
+    return bindCoproc(sh, name, pid, from_child[0], to_child[1]);
+}
+
+/// Bash's job text is `coproc NAME cmd`, the command as written.
+fn jobText(arena: std.mem.Allocator, cmd: ast.Command, name: []const u8) []const u8 {
+    const cmd_text = pipelineText(arena, &.{cmd}, .{}) catch return "coproc";
+    return std.fmt.allocPrint(arena, "coproc {s} {s}", .{ name, cmd_text }) catch "coproc";
+}
+
+/// Sets `NAME` and `NAME_PID` and records the coprocess.
+fn bindCoproc(sh: *Shell, name: []const u8, pid: i32, read_fd: i32, write_fd: i32) u8 {
     // The shell reads what the child writes (`NAME[0]`) and writes what the
     // child reads (`NAME[1]`).
     var pid_name_buf: [256]u8 = undefined;
@@ -136,8 +143,8 @@ fn launchCoproc(
     closeCoprocDescriptors(sh, name, pid_name);
     // These two are named by the script (`>&${NAME[1]}`), and redirections
     // only accept descriptors that are not close-on-exec.
-    for ([_]i32{ from_child[0], to_child[1] }) |fd| _ = linux.fcntl(fd, linux.F.SETFD, 0);
-    const fds = [_]value.Value{ .{ .int = from_child[0] }, .{ .int = to_child[1] } };
+    for ([_]i32{ read_fd, write_fd }) |fd| _ = linux.fcntl(fd, linux.F.SETFD, 0);
+    const fds = [_]value.Value{ .{ .int = read_fd }, .{ .int = write_fd } };
     sh.setVar(name, .{ .list = &fds }) catch return 1;
     sh.setVar(pid_name, .{ .int = pid }) catch return 1;
     sh.trackCoproc(name, pid) catch return 1;
