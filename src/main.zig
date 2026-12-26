@@ -44,6 +44,10 @@ pub const std_options: std.Options = .{
     .signal_stack_size = if (std.debug.runtime_safety) 1 << 18 else null,
 };
 
+/// The shell lives in static memory: it is large, and on the stack it would
+/// count against every level of nesting under a small `ulimit -s`.
+var the_shell: Shell = undefined;
+
 pub fn main(init: std.process.Init.Minimal) u8 {
     stack.begin(init.environ.block.slice.ptr);
     builtin_table.install();
@@ -74,27 +78,27 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         return 0;
     }
 
-    var sh: Shell = undefined;
+    const sh = &the_shell;
     sh.init(gpa, init) catch {
         sys.writeStr(2, "wsh: cannot initialise the shell\n");
         return 1;
     };
     defer sh.deinit();
-    exec.install(&sh);
+    exec.install(sh);
 
-    if (prepare(&sh, gpa, &options, parsed.rest, argv)) |status| return status;
+    if (prepare(sh, gpa, &options, parsed.rest, argv)) |status| return status;
 
-    if (options.command) |command| return runCommandString(&sh, gpa, &options, command);
-    if (options.script) |script| return runScriptFile(&sh, gpa, &options, script);
+    if (options.command) |command| return runCommandString(sh, gpa, &options, command);
+    if (options.script) |script| return runScriptFile(sh, gpa, &options, script);
 
     if (options.check) {
         const data = readAllStdin(gpa) orelse return 1;
         defer gpa.free(data);
-        return exec.checkSource(&sh, data);
+        return exec.checkSource(sh, data);
     }
-    if (!sh.interactive) return strict.finish(&sh, stdin_script.run(&sh));
+    if (!sh.interactive) return strict.finish(sh, stdin_script.run(sh));
 
-    return runRepl(&sh, gpa, options.no_config);
+    return runRepl(sh, gpa, options.no_config);
 }
 
 /// `wsh run ...`, `wsh session ...`, `update` and `config` skip shell start-up

@@ -618,6 +618,24 @@ class SmallStackTests(unittest.TestCase):
                     result = self.run_small(command, kib)
                     self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "1\n", self.REFUSED))
 
+    def test_a_command_substitution_runs_under_a_small_stack(self):
+        for command in [
+            "f() { echo hi; }; x=$(f); echo $x",
+            "f() { echo hi; }; echo $(f)",
+            "f() { echo hi; }; x=$(f | cat); echo $x",
+        ]:
+            with self.subTest(command=command):
+                result = self.run_small(command)
+                self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "hi\n", ""))
+
+    def test_a_very_small_stack_runs_or_refuses_cleanly(self):
+        for command in ["f() { echo $1; }; f 2", "for i in 1 2; do echo $i; done"]:
+            with self.subTest(command=command):
+                result = self.run_small(command, 32)
+                self.assertIn(result.returncode, (0, 1), result.stderr)
+                self.assertIn(result.stderr, ("", self.REFUSED))
+                self.assertGreater(result.returncode + len(result.stdout), 0)
+
     def test_a_lowered_limit_is_noticed(self):
         result = self.run_small("f() { f; }; :; ulimit -s 256; f; echo $?", 8192)
         self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "1\n", self.REFUSED))
