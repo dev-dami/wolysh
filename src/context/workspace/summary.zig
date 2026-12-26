@@ -33,67 +33,46 @@ pub fn summary(arena: Allocator, project: Project) Allocator.Error![]const u8 {
         try out.append(arena, '\n');
     }
     if (project.kinds.contains(.node)) {
-        try out.appendSlice(arena, "  node: ");
-        try out.appendSlice(arena, project.name orelse "package.json");
-        try out.append(arena, '\n');
-        if (project.scripts.len > 0) {
-            try out.appendSlice(arena, "  scripts: ");
-            try appendNames(arena, &out, project.scripts);
-            try out.append(arena, '\n');
-        }
+        try textLine(arena, &out, "node", project.name orelse "package.json");
+        try namesLine(arena, &out, "scripts", project.scripts);
     }
     if (project.kinds.contains(.cargo)) {
-        try out.appendSlice(arena, "  cargo: ");
-        try out.appendSlice(arena, project.cargo_name orelse "Cargo.toml");
-        try out.append(arena, '\n');
-        if (project.members.len > 0) {
-            try out.appendSlice(arena, "  members: ");
-            try appendNames(arena, &out, project.members);
-            try out.append(arena, '\n');
-        }
-        if (project.bins.len > 0) {
-            try out.appendSlice(arena, "  bins: ");
-            try appendNames(arena, &out, project.bins);
-            try out.append(arena, '\n');
-        }
+        try textLine(arena, &out, "cargo", project.cargo_name orelse "Cargo.toml");
+        try namesLine(arena, &out, "members", project.members);
+        try namesLine(arena, &out, "bins", project.bins);
     }
     if (project.kinds.contains(.zig)) {
         if (project.steps.len > 0) {
-            try out.appendSlice(arena, "  zig steps: ");
-            try appendNames(arena, &out, project.steps);
-        } else {
-            try out.appendSlice(arena, "  zig: build.zig");
-        }
-        try out.append(arena, '\n');
+            try namesLine(arena, &out, "zig steps", project.steps);
+        } else try out.appendSlice(arena, "  zig: build.zig\n");
     }
-    if (project.kinds.contains(.make) and project.targets.len > 0) {
-        try out.appendSlice(arena, "  make: ");
-        try appendNames(arena, &out, project.targets);
-        try out.append(arena, '\n');
-    }
-    if (project.kinds.contains(.compose) and project.services.len > 0) {
-        try out.appendSlice(arena, "  compose: ");
-        try appendNames(arena, &out, project.services);
-        try out.append(arena, '\n');
-    }
-    if (project.python_files.len > 0) {
-        try out.appendSlice(arena, "  python: ");
-        try appendNames(arena, &out, project.python_files);
-        try out.append(arena, '\n');
-    }
-    if (project.venv) |venv| {
-        try out.appendSlice(arena, "  venv: ");
-        try out.appendSlice(arena, venv);
-        try out.append(arena, '\n');
-    }
+    if (project.kinds.contains(.make)) try namesLine(arena, &out, "make", project.targets);
+    if (project.kinds.contains(.compose)) try namesLine(arena, &out, "compose", project.services);
+    try namesLine(arena, &out, "python", project.python_files);
+    if (project.venv) |venv| try textLine(arena, &out, "venv", venv);
     return out.items;
 }
 
-fn appendNames(arena: Allocator, out: *std.ArrayList(u8), entries: []const Named) Allocator.Error!void {
+/// `  label: text`, always.
+fn textLine(arena: Allocator, out: *std.ArrayList(u8), label: []const u8, text: []const u8) Allocator.Error!void {
+    try out.appendSlice(arena, "  ");
+    try out.appendSlice(arena, label);
+    try out.appendSlice(arena, ": ");
+    try out.appendSlice(arena, text);
+    try out.append(arena, '\n');
+}
+
+/// `  label: name name ...`, left out when there are no names.
+fn namesLine(arena: Allocator, out: *std.ArrayList(u8), label: []const u8, entries: []const Named) Allocator.Error!void {
+    if (entries.len == 0) return;
+    try out.appendSlice(arena, "  ");
+    try out.appendSlice(arena, label);
+    try out.appendSlice(arena, ": ");
     for (entries, 0..) |entry, index| {
         if (index > 0) try out.append(arena, ' ');
         try out.appendSlice(arena, entry.name);
     }
+    try out.append(arena, '\n');
 }
 
 test "the summary lists the root and what it holds" {
