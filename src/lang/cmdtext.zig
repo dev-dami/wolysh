@@ -289,7 +289,7 @@ fn compoundText(arena: std.mem.Allocator, out: *List, compound: *const ast.Compo
             var node = first;
             var depth: usize = 0;
             while (true) {
-                const at = level + 4 * @min(depth, max_elif_indent);
+                const at = level + 4 * @as(usize, @min(depth, max_elif_indent));
                 try out.appendSlice(arena, "if ");
                 try conditionText(arena, out, node.cond, at);
                 try out.appendSlice(arena, "; then");
@@ -314,7 +314,7 @@ fn compoundText(arena: std.mem.Allocator, out: *List, compound: *const ast.Compo
                 if (depth == 0) break;
                 depth -= 1;
                 try out.appendSlice(arena, ";\n");
-                try indent(arena, out, level + 4 * @min(depth, max_elif_indent));
+                try indent(arena, out, level + 4 * @as(usize, @min(depth, max_elif_indent)));
             }
         },
         .while_ => |node| {
