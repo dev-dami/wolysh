@@ -95,13 +95,6 @@ pub const Redirection = struct {
     pub const named_path = std.math.maxInt(i32);
 };
 
-/// Whether the child is to open a FIFO, which may take until another process
-/// opens the other end.
-pub fn opensFifo(redirects: []const Redirection) bool {
-    for (redirects) |redirect| if (redirect.reopen == Redirection.named_path) return true;
-    return false;
-}
-
 /// Puts one redirection in place in a forked child. Returns false, after
 /// reporting why, when a reopened path cannot be opened.
 fn applyRedirection(redirect: Redirection) bool {

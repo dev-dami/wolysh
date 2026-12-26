@@ -502,6 +502,35 @@ class CoreCompatTests(unittest.TestCase):
                     self.assertEqual(result.stderr, expected.stderr)
 
 
+class SmallStackTests(unittest.TestCase):
+    """The shell starts and runs ordinary commands under `ulimit -s 64`, as
+    Bash does: no large buffer may live on the stack."""
+
+    def run_small(self, command):
+        import resource
+
+        def limit():
+            resource.setrlimit(resource.RLIMIT_STACK, (64 * 1024, 64 * 1024))
+
+        return subprocess.run(
+            [str(SHELL), "--no-config", "-c", command], preexec_fn=limit,
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=10,
+        )
+
+    def test_ordinary_commands_run(self):
+        for command, expected in [
+            (":", ""),
+            ("for i in 1 2 3; do :; done; echo loop", "loop\n"),
+            ("f() { echo called; }; f", "called\n"),
+            ("echo $(echo sub)", "sub\n"),
+            ("echo a | cat", "a\n"),
+            ("/bin/echo external", "external\n"),
+        ]:
+            with self.subTest(command=command):
+                result = self.run_small(command)
+                self.assertEqual((result.returncode, result.stdout), (0, expected), result.stderr)
+
+
 class Session:
     """A pty-driven interactive shell, as in tests/pty_test.py."""
 

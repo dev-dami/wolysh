@@ -289,15 +289,18 @@ const Stages = struct {
                 if (!exiting) sh.should_exit = false;
                 return status;
             };
-            if (argv.items.len == 0) return null;
         }
+        // A stage with only redirections (`>f | cat`) still runs, as an empty
+        // command in a child, so its files are created and its pipe is closed.
+        const empty = body == null and argv.items.len == 0;
+        const stage_body = if (empty) (arena.alloc(ast.Stmt, 0) catch |err| return self.failed(err)) else body;
 
         const prepared = redirect.apply(sh, arena, cmd, self.opened, .stage) catch |err| return self.failed(err);
         keepNamed(arena, self.named, scope, prepared.named) catch {
             redirect.releaseNamed(sh, prepared.named);
             return 1;
         };
-        const stage = if (body) |statements|
+        const stage = if (stage_body) |statements|
             subshell.makeStage(sh, arena, statements, prepared.redirects, scope, self.runtime.run_statements)
         else stage: {
             strict.traceCommand(sh, argv.items);
@@ -440,8 +443,9 @@ fn runSingle(
 
     const prepared = redirect.apply(sh, arena, cmd, opened, if (background) .background else .shell) catch |err| return runtime.expression_error(sh, err);
     const bare = argv.items.len == 0 and cmd.subshell == null and cmd.group == null and cmd.compound == null;
-    // `>fifo &` still needs a child, to wait for the other end.
-    if (bare and !(background and proc.opensFifo(prepared.redirects))) {
+    // `x=1 &` and `>fifo &` run in a child, as in Bash: the assignment must
+    // not reach the shell, and opening a FIFO waits for the other end.
+    if (bare and !background) {
         // `NAME=value` on its own outlives the command line.
         assign.persist(sh, arena, cmd.assigns) catch |err| return runtime.expression_error(sh, err);
         // POSIX: the status of the last command substitution performed, else 0.
@@ -465,7 +469,7 @@ fn runSingle(
         if (!background and cmd.redirects.len == 0 and mayReuseSubshell(sh)) return reuseSubshell(sh, statements, runtime);
     }
 
-    const body = if (bare) &.{} else stageBody(arena, cmd) catch |err| return runtime.expression_error(sh, err);
+    const body = if (bare) arena.alloc(ast.Stmt, 0) catch |err| return runtime.expression_error(sh, err) else stageBody(arena, cmd) catch |err| return runtime.expression_error(sh, err);
     const stage = if (body) |statements|
         subshell.makeStage(sh, arena, statements, prepared.redirects, scope, runtime.run_statements)
     else stage: {
