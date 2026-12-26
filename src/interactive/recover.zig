@@ -415,18 +415,6 @@ fn resolve(arena: std.mem.Allocator, cwd: []const u8, path: []const u8) ?[:0]con
     return arena.dupeZ(u8, full) catch null;
 }
 
-/// The first file on `PATH` named `name`, whether or not it is executable.
-fn firstPathMatch(arena: std.mem.Allocator, sh: *Shell, name: []const u8) ?[:0]const u8 {
-    var it = std.mem.splitScalar(u8, sh.pathEnv(), ':');
-    while (it.next()) |dir| {
-        if (dir.len == 0) continue;
-        const full = std.fmt.allocPrint(arena, "{s}/{s}", .{ dir, name }) catch return null;
-        const z = arena.dupeZ(u8, full) catch return null;
-        if (fs.kind(z) == .file) return z;
-    }
-    return null;
-}
-
 /// The directory under `cwd/parent` whose name is closest to `base`.
 fn closestDirectory(arena: std.mem.Allocator, cwd: []const u8, parent: []const u8, base: []const u8) !?[]const u8 {
     const dir_path = resolve(arena, cwd, if (parent.len == 0) "." else parent) orelse return null;
