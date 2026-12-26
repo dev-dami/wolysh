@@ -320,19 +320,7 @@ pub const Expander = struct {
     }
 
     pub fn scanText(self: *Expander, word: []const u8) Error!void {
-        // A bare name that names a shell variable is a reference to it. The
-        // value becomes a single field: a language-level reference should not
-        // be split on whitespace or globbed.
-        if (self.bare_vars) {
-            if (bareIdentifier(word)) |name| {
-                // Stored variables only: `print UID` stays a word.
-                if (self.sh.vars.get(name)) |v| {
-                    try self.appendQuoted(try self.renderValue(v));
-                    try self.flush();
-                    return;
-                }
-            }
-        }
+        if (self.bare_vars and try self.scanBareVar(word)) return;
 
         var i: usize = 0;
         // Where an assignment value starts (`NAME=value`, including the
@@ -345,54 +333,9 @@ pub const Expander = struct {
         while (i < word.len) {
             const c = word[i];
             switch (c) {
-                '~' => {
-                    const at_prefix = i == 0 or if (value_start) |start|
-                        i == start or (i > start and word[i - 1] == ':')
-                    else
-                        false;
-                    if (at_prefix) {
-                        if (try self.expandTilde(word, i)) |next| {
-                            i = next;
-                            continue;
-                        }
-                    }
-                    try self.appendRaw("~");
-                    i += 1;
-                },
-                '<', '>' => {
-                    if (i + 1 < word.len and word[i + 1] == '(') {
-                        const close = findMatching(word, i + 1, '(', ')') orelse return Error.UnterminatedSubstitution;
-                        const path = self.openProcsub(word[i + 2 .. close], if (c == '<') .read else .write) catch |err| switch (err) {
-                            error.OutOfMemory => return error.OutOfMemory,
-                            error.ProcessSubstitutionFailed => {
-                                self.report("cannot start process substitution", word[i .. close + 1]);
-                                return error.ExecutionFailed;
-                            },
-                        };
-                        try self.appendQuoted(path);
-                        i = close + 1;
-                    } else {
-                        try self.appendRaw(word[i .. i + 1]);
-                        i += 1;
-                    }
-                },
-                '\\' => {
-                    if (i + 1 < word.len) {
-                        if (word[i + 1] == '\n') {
-                            i += 2;
-                            continue;
-                        }
-                        if (self.mode == .regex) {
-                            try self.appendRaw(word[i .. i + 2]);
-                        } else {
-                            try self.appendQuoted(word[i + 1 .. i + 2]);
-                        }
-                        i += 2;
-                    } else {
-                        try self.appendQuoted("\\");
-                        i += 1;
-                    }
-                },
+                '~' => i = try self.scanTilde(word, i, value_start),
+                '<', '>' => i = try self.scanAngle(word, i),
+                '\\' => i = try self.scanBackslash(word, i),
                 '\'' => {
                     const end = std.mem.indexOfScalarPos(u8, word, i + 1, '\'') orelse word.len;
                     try self.appendQuoted(word[i + 1 .. end]);
@@ -425,6 +368,66 @@ pub const Expander = struct {
                 },
             }
         }
+    }
+
+    /// A bare name that names a shell variable is a reference to it. The
+    /// value becomes a single field: a language-level reference should not
+    /// be split on whitespace or globbed. False when `word` is not one.
+    fn scanBareVar(self: *Expander, word: []const u8) Error!bool {
+        const name = bareIdentifier(word) orelse return false;
+        // Stored variables only: `print UID` stays a word.
+        const v = self.sh.vars.get(name) orelse return false;
+        try self.appendQuoted(try self.renderValue(v));
+        try self.flush();
+        return true;
+    }
+
+    /// A `~` at `word[i]`; returns the index to go on from.
+    fn scanTilde(self: *Expander, word: []const u8, i: usize, value_start: ?usize) Error!usize {
+        const at_prefix = i == 0 or if (value_start) |start|
+            i == start or (i > start and word[i - 1] == ':')
+        else
+            false;
+        if (at_prefix) {
+            if (try self.expandTilde(word, i)) |next| return next;
+        }
+        try self.appendRaw("~");
+        return i + 1;
+    }
+
+    /// A `<` or `>` at `word[i]`: a process substitution when `(` follows,
+    /// else the character itself.
+    fn scanAngle(self: *Expander, word: []const u8, i: usize) Error!usize {
+        if (i + 1 >= word.len or word[i + 1] != '(') {
+            try self.appendRaw(word[i .. i + 1]);
+            return i + 1;
+        }
+        const close = findMatching(word, i + 1, '(', ')') orelse return Error.UnterminatedSubstitution;
+        const path = self.openProcsub(word[i + 2 .. close], if (word[i] == '<') .read else .write) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.ProcessSubstitutionFailed => {
+                self.report("cannot start process substitution", word[i .. close + 1]);
+                return error.ExecutionFailed;
+            },
+        };
+        try self.appendQuoted(path);
+        return close + 1;
+    }
+
+    /// A backslash at `word[i]`: a line continuation vanishes, any other
+    /// escape quotes the next character (kept raw in a regex).
+    fn scanBackslash(self: *Expander, word: []const u8, i: usize) Error!usize {
+        if (i + 1 >= word.len) {
+            try self.appendQuoted("\\");
+            return i + 1;
+        }
+        if (word[i + 1] == '\n') return i + 2;
+        if (self.mode == .regex) {
+            try self.appendRaw(word[i .. i + 2]);
+        } else {
+            try self.appendQuoted(word[i + 1 .. i + 2]);
+        }
+        return i + 2;
     }
 
     /// Expands the tilde-prefix starting at `word[i]`, which runs to the next
@@ -626,12 +629,8 @@ pub const Expander = struct {
         self.brace_words += 1;
         if (self.brace_words > max_brace_values) return error.BraceExpansionTooLarge;
         self.active = true;
-        try self.scanBraceWord(try self.joinWord(prefix, mid, suffix), depth + 1);
+        try self.scanBraceWord(try std.fmt.allocPrint(self.arena, "{s}{s}{s}", .{ prefix, mid, suffix }), depth + 1);
         try self.flush();
-    }
-
-    fn joinWord(self: *Expander, prefix: []const u8, mid: []const u8, suffix: []const u8) Error![]const u8 {
-        return std.fmt.allocPrint(self.arena, "{s}{s}{s}", .{ prefix, mid, suffix });
     }
 
     // --- parameters ---------------------------------------------------------

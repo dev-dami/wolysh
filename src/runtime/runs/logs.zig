@@ -11,7 +11,6 @@ const linux = os.linux;
 const Context = state.Context;
 const testing = std.testing;
 
-const eql = common.eql;
 const usageError = common.usageError;
 const optionValue = common.optionValue;
 const isOption = common.isOption;
@@ -21,20 +20,28 @@ const loadNamed = common.loadNamed;
 
 const LogsMode = union(enum) { all, head: u64, tail: u64, since: u64 };
 
-pub fn logs(ctx: Context, args: []const []const u8) u8 {
+const LogsArgs = struct {
+    name: []const u8,
+    mode: LogsMode = .all,
+    json: bool = false,
+    query: Query = .{},
+};
+
+/// Reads `NAME [--tail N | --head N | --since N] [--json] [query options]`;
+/// null with the error printed, and its status in `status`, when they are bad.
+fn parseLogsArgs(ctx: Context, args: []const []const u8, status: *u8) ?LogsArgs {
     var name: ?[]const u8 = null;
-    var mode: LogsMode = .all;
-    var json = false;
-    var query: Query = .{};
+    var parsed = LogsArgs{ .name = "" };
+    status.* = 2;
     var index: usize = 0;
     while (index < args.len) : (index += 1) {
         const arg = args[index];
-        if (eql(arg, "--json")) {
-            json = true;
+        if (std.mem.eql(u8, arg, "--json")) {
+            parsed.json = true;
             continue;
         }
-        if (query.take(args, &index)) |taken| {
-            if (!taken) return usageError(ctx);
+        if (parsed.query.take(args, &index)) |taken| {
+            if (!taken) return usageFail(ctx, status);
             continue;
         }
         const kinds = [_][]const u8{ "--tail", "--head", "--since" };
@@ -42,31 +49,59 @@ pub fn logs(ctx: Context, args: []const []const u8) u8 {
             if (isOption(arg, long)) break k;
         } else null;
         if (kind) |k| {
-            if (std.meta.activeTag(mode) != .all) return usageError(ctx);
-            const text = optionValue(args, &index, kinds[k]) orelse return usageError(ctx);
+            if (std.meta.activeTag(parsed.mode) != .all) return usageFail(ctx, status);
+            const text = optionValue(args, &index, kinds[k]) orelse return usageFail(ctx, status);
             const n = std.fmt.parseInt(u64, text, 10) catch {
                 ctx.errFmt("wsh: run: {s}: invalid number\n", .{text});
-                return 2;
+                return null;
             };
-            mode = switch (k) {
+            parsed.mode = switch (k) {
                 0 => .{ .tail = n },
                 1 => .{ .head = n },
                 else => .{ .since = n },
             };
             continue;
         }
-        if (arg.len != 0 and arg[0] == '-') return usageError(ctx);
-        if (name != null) return usageError(ctx);
+        if (arg.len != 0 and arg[0] == '-') return usageFail(ctx, status);
+        if (name != null) return usageFail(ctx, status);
         name = arg;
     }
-    const run_name = name orelse return usageError(ctx);
-    const run = loadNamed(ctx, run_name) orelse return 1;
+    parsed.name = name orelse return usageFail(ctx, status);
+    return parsed;
+}
+
+fn usageFail(ctx: Context, status: *u8) ?LogsArgs {
+    status.* = usageError(ctx);
+    return null;
+}
+
+/// One JSON object with the byte range read and where to continue from.
+fn printJsonRange(ctx: Context, run: common.Run, fd: i32, start: u64, end: u64) u8 {
     const arena = ctx.arena;
-    const log_path = std.fmt.allocPrintSentinel(arena, "{s}/output.log", .{run.dir}, 0) catch return 1;
-    if (query.wanted()) {
+    const data = arena.alloc(u8, end - start) catch return 1;
+    const n = preadAll(fd, data, start);
+    const text = std.json.Stringify.valueAlloc(arena, .{
+        .name = run.meta.name,
+        .state = @tagName(run.state),
+        .offset = start,
+        .next_offset = start + n,
+        .data = validUtf8(arena, data[0..n]) catch return 1,
+    }, .{}) catch return 1;
+    ctx.outFmt("{s}\n", .{text});
+    return 0;
+}
+
+pub fn logs(ctx: Context, args: []const []const u8) u8 {
+    var status: u8 = 2;
+    const parsed = parseLogsArgs(ctx, args, &status) orelse return status;
+    const mode = parsed.mode;
+    const run_name = parsed.name;
+    const run = loadNamed(ctx, run_name) orelse return 1;
+    const log_path = std.fmt.allocPrintSentinel(ctx.arena, "{s}/output.log", .{run.dir}, 0) catch return 1;
+    if (parsed.query.wanted()) {
         // Questions about the whole log; a byte range would cut lines apart.
         if (std.meta.activeTag(mode) != .all) return usageError(ctx);
-        return query.answer(ctx, log_path, json);
+        return parsed.query.answer(ctx, log_path, parsed.json);
     }
     const fd = sys.openRead(log_path) orelse {
         ctx.errFmt("wsh: run: {s}: cannot read the output log\n", .{run_name});
@@ -81,19 +116,7 @@ pub fn logs(ctx: Context, args: []const []const u8) u8 {
         .head => |lines| .{ .start = 0, .end = headEnd(fd, size, lines) },
         .tail => |lines| .{ .start = tailStart(fd, size, lines), .end = size },
     };
-    if (json) {
-        const data = arena.alloc(u8, range.end - range.start) catch return 1;
-        const n = preadAll(fd, data, range.start);
-        const text = std.json.Stringify.valueAlloc(arena, .{
-            .name = run.meta.name,
-            .state = @tagName(run.state),
-            .offset = range.start,
-            .next_offset = range.start + n,
-            .data = validUtf8(arena, data[0..n]) catch return 1,
-        }, .{}) catch return 1;
-        ctx.outFmt("{s}\n", .{text});
-        return 0;
-    }
+    if (parsed.json) return printJsonRange(ctx, run, fd, range.start, range.end);
     var buf: [65536]u8 = undefined;
     var offset = range.start;
     while (offset < range.end) {
@@ -122,9 +145,9 @@ const Query = struct {
     /// false when it is malformed or repeats another question.
     fn take(self: *Query, args: []const []const u8, index: *usize) ?bool {
         const arg = args[index.*];
-        if (eql(arg, "--failures") or eql(arg, "--stats")) {
+        if (std.mem.eql(u8, arg, "--failures") or std.mem.eql(u8, arg, "--stats")) {
             if (self.question() != null) return false;
-            if (eql(arg, "--failures")) self.failures = true else self.stats = true;
+            if (std.mem.eql(u8, arg, "--failures")) self.failures = true else self.stats = true;
             return true;
         }
         const options = [_][]const u8{ "--budget", "--find", "--grep", "--limit", "--context" };

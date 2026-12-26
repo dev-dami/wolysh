@@ -330,7 +330,12 @@ const Arith = struct {
             self.pos = j;
             return .{ .kind = .ident, .start = i, .end = j };
         }
+        return self.lexOperator(i, after_prefix);
+    }
 
+    fn lexOperator(self: *Arith, i: usize, after_prefix: bool) Error!Token {
+        const s = self.src;
+        const c = s[i];
         const c1: u8 = if (i + 1 < s.len) s[i + 1] else 0;
         const c2: u8 = if (i + 2 < s.len) s[i + 2] else 0;
         var tok = Token{ .start = i };
@@ -405,36 +410,34 @@ const Arith = struct {
                     tok.kind = single;
                 }
             },
-            '+', '-' => {
-                const single: Kind = if (c == '+') .add else .sub;
-                if (c1 == c) {
-                    if (after_prefix) {
-                        self.pos = i;
-                        return self.fail(if (c == '+') "++: assignment requires lvalue" else "--: assignment requires lvalue");
-                    }
-                    if (self.prev == .ident) {
-                        tok.kind = if (c == '+') .post_inc else .post_dec;
-                        width = 2;
-                    } else if (identFollows(s, i + 2)) {
-                        tok.kind = if (c == '+') .pre_inc else .pre_dec;
-                        width = 2;
-                    } else {
-                        // `++5` is two unary pluses, as in bash.
-                        tok.kind = single;
-                    }
-                } else if (c1 == '=') {
-                    tok.kind = .op_assign;
-                    tok.op = single;
-                    width = 2;
-                } else {
-                    tok.kind = single;
-                }
-            },
+            '+', '-' => width = try self.lexPlusMinus(&tok, i, c1, after_prefix),
             else => tok.kind = .invalid,
         }
         tok.end = i + width;
         self.pos = tok.end;
         return tok;
+    }
+
+    /// `+`, `-`, `++`, `--`, `+=` and `-=`. Sets the kind and returns the width.
+    fn lexPlusMinus(self: *Arith, tok: *Token, i: usize, c1: u8, after_prefix: bool) Error!usize {
+        const plus = self.src[i] == '+';
+        const single: Kind = if (plus) .add else .sub;
+        tok.kind = single;
+        if (c1 == '=') {
+            tok.kind = .op_assign;
+            tok.op = single;
+            return 2;
+        }
+        if (c1 != self.src[i]) return 1;
+        if (after_prefix) {
+            self.pos = i;
+            return self.fail(if (plus) "++: assignment requires lvalue" else "--: assignment requires lvalue");
+        }
+        // `++5` is two unary pluses, as in bash.
+        const post = self.prev == .ident;
+        if (!post and !identFollows(self.src, i + 2)) return 1;
+        tok.kind = if (post) (if (plus) .post_inc else .post_dec) else (if (plus) .pre_inc else .pre_dec);
+        return 2;
     }
 
     /// The `]` closing the subscript opened at `open`.

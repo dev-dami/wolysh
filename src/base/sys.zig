@@ -55,10 +55,6 @@ pub fn writeAll(fd: fd_t, bytes: []const u8) WriteResult {
     return .ok;
 }
 
-pub fn writeAllIgnore(fd: fd_t, bytes: []const u8) void {
-    _ = writeAll(fd, bytes);
-}
-
 pub fn writeStr(fd: fd_t, s: []const u8) void {
     _ = writeAll(fd, s);
 }
@@ -272,10 +268,6 @@ pub const StringBuilder = struct {
 
     pub fn appendByte(self: *StringBuilder, b: u8) std.Io.Writer.Error!void {
         try self.allocating.writer.writeByte(b);
-    }
-
-    pub fn appendSplat(self: *StringBuilder, b: u8, n: usize) std.mem.Allocator.Error!void {
-        try self.allocating.writer.splatByteAll(b, n);
     }
 
     pub fn print(self: *StringBuilder, comptime fmt: []const u8, args: anytype) std.Io.Writer.Error!void {

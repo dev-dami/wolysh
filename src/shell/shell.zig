@@ -311,8 +311,10 @@ pub const Shell = struct {
         return sh;
     }
 
-    pub fn init(gpa: std.mem.Allocator, init_args: std.process.Init.Minimal) !Shell {
-        var sh = blank(gpa);
+    /// In place: a `Shell` is about 16 KB, and returning one copies it, which
+    /// overflows the stack under `ulimit -s 64`.
+    pub fn init(sh: *Shell, gpa: std.mem.Allocator, init_args: std.process.Init.Minimal) !void {
+        sh.* = blank(gpa);
         errdefer sh.deinit();
         special_vars.start();
 
@@ -346,8 +348,6 @@ pub const Shell = struct {
         } else {
             sh.hostname = try gpa.dupe(u8, "localhost");
         }
-
-        return sh;
     }
 
     pub fn deinit(self: *Shell) void {
@@ -357,66 +357,8 @@ pub const Shell = struct {
         }
         self.call_frames.deinit(self.gpa);
 
-        var vit = self.vars.iterator();
-        while (vit.next()) |entry| {
-            self.gpa.free(entry.key_ptr.*);
-            freeValue(self.gpa, entry.value_ptr.*);
-        }
-        self.vars.deinit();
-
-        var eit = self.env.iterator();
-        while (eit.next()) |entry| {
-            self.gpa.free(entry.key_ptr.*);
-            self.gpa.free(entry.value_ptr.*);
-        }
-        self.env.deinit();
-
-        var fit = self.funcs.iterator();
-        while (fit.next()) |entry| {
-            self.gpa.free(entry.key_ptr.*);
-            entry.value_ptr.*.release();
-        }
-        self.funcs.deinit();
-
-        var xit = self.exported_funcs.keyIterator();
-        while (xit.next()) |key| self.gpa.free(key.*);
-        self.exported_funcs.deinit();
-
-        var rfit = self.readonly_funcs.keyIterator();
-        while (rfit.next()) |key| self.gpa.free(key.*);
-        self.readonly_funcs.deinit();
-
-        var ait = self.aliases.iterator();
-        while (ait.next()) |entry| {
-            self.gpa.free(entry.key_ptr.*);
-            self.gpa.free(entry.value_ptr.*);
-        }
-        self.aliases.deinit();
-
-        var abit = self.abbrs.iterator();
-        while (abit.next()) |entry| {
-            self.gpa.free(entry.key_ptr.*);
-            self.gpa.free(entry.value_ptr.*);
-        }
-        self.abbrs.deinit();
-
-        var rit = self.readonly.iterator();
-        while (rit.next()) |entry| self.gpa.free(entry.key_ptr.*);
-        self.readonly.deinit();
-
-        var attr_it = self.attrs.iterator();
-        while (attr_it.next()) |entry| self.gpa.free(entry.key_ptr.*);
-        self.attrs.deinit();
-
-        for (self.scopes.items) |*scope| {
-            for (scope.saved.items) |saved| {
-                self.gpa.free(saved.name);
-                freeValue(self.gpa, saved.previous);
-                if (saved.env_previous) |text| self.gpa.free(text);
-            }
-            scope.saved.deinit(self.gpa);
-        }
-        self.scopes.deinit(self.gpa);
+        self.deinitTables();
+        self.deinitScopes();
         for (self.coproc_list.items) |entry| self.gpa.free(entry.name);
         self.coproc_list.deinit(self.gpa);
 
@@ -432,14 +374,67 @@ pub const Shell = struct {
         self.hist.deinit(self.gpa);
         self.command_cache.deinit(self.gpa);
         self.autoload.deinit(self.gpa);
-        if (self.prompt_owned.len != 0) self.gpa.free(self.prompt_owned);
-        if (self.cwd.len != 0) self.gpa.free(self.cwd);
-        if (self.hostname.len != 0) self.gpa.free(self.hostname);
-        if (self.history_path.len != 0) self.gpa.free(self.history_path);
-        if (self.feedback_path.len != 0) self.gpa.free(self.feedback_path);
-        if (self.config_path.len != 0) self.gpa.free(self.config_path);
-        if (self.settings_path.len != 0) self.gpa.free(self.settings_path);
+        const owned = [_][]const u8{ self.prompt_owned, self.cwd, self.hostname, self.history_path, self.feedback_path, self.config_path, self.settings_path };
+        for (owned) |text| {
+            if (text.len != 0) self.gpa.free(text);
+        }
         self.line_arena.deinit();
+    }
+
+    /// Frees the variable, function, alias and attribute tables with the
+    /// keys and values they own.
+    fn deinitTables(self: *Shell) void {
+        var vit = self.vars.iterator();
+        while (vit.next()) |entry| {
+            self.gpa.free(entry.key_ptr.*);
+            freeValue(self.gpa, entry.value_ptr.*);
+        }
+        self.vars.deinit();
+
+        freeStringTable(self.gpa, &self.env);
+
+        var fit = self.funcs.iterator();
+        while (fit.next()) |entry| {
+            self.gpa.free(entry.key_ptr.*);
+            entry.value_ptr.*.release();
+        }
+        self.funcs.deinit();
+
+        freeKeys(self.gpa, &self.exported_funcs);
+        freeKeys(self.gpa, &self.readonly_funcs);
+        freeStringTable(self.gpa, &self.aliases);
+        freeStringTable(self.gpa, &self.abbrs);
+        freeKeys(self.gpa, &self.readonly);
+        freeKeys(self.gpa, &self.attrs);
+    }
+
+    fn deinitScopes(self: *Shell) void {
+        for (self.scopes.items) |*scope| {
+            for (scope.saved.items) |saved| {
+                self.gpa.free(saved.name);
+                freeValue(self.gpa, saved.previous);
+                if (saved.env_previous) |text| self.gpa.free(text);
+            }
+            scope.saved.deinit(self.gpa);
+        }
+        self.scopes.deinit(self.gpa);
+    }
+
+    /// Frees a map of owned string keys to owned string values, then the map.
+    fn freeStringTable(gpa: std.mem.Allocator, map: anytype) void {
+        var it = map.iterator();
+        while (it.next()) |entry| {
+            gpa.free(entry.key_ptr.*);
+            gpa.free(entry.value_ptr.*);
+        }
+        map.deinit();
+    }
+
+    /// Frees the owned string keys of a map or set, then the container.
+    fn freeKeys(gpa: std.mem.Allocator, map: anytype) void {
+        var it = map.keyIterator();
+        while (it.next()) |key| gpa.free(key.*);
+        map.deinit();
     }
 
     /// Allocator for values and expansions that only need to survive the

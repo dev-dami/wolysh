@@ -19,7 +19,6 @@ const linux = os.linux;
 const Request = wire.Request;
 const Reply = wire.Reply;
 
-const eql = common.eql;
 const default_stall_ms = relay_mod.default_stall_ms;
 const relay = relay_mod.relay;
 
@@ -53,6 +52,19 @@ pub var prompt: ?Prompt = null;
 /// runs `exit`. `ctl` is its end of the daemon's socket pair. After the
 /// first attach it also keeps a terminal and a prompt on it for the rest of
 /// its life; requests from the daemon interrupt the prompt.
+/// The session's environment: the caller's, with `WSH_SESSION` set to the
+/// session's own name.
+fn sessionEnviron(arena: std.mem.Allocator, name: []const u8, env: []const []const u8) ?[:null]const ?[*:0]const u8 {
+    var entries: std.ArrayList(?[*:0]const u8) = .empty;
+    for (env) |entry| {
+        if (std.mem.startsWith(u8, entry, "WSH_SESSION=")) continue;
+        entries.append(arena, (arena.dupeZ(u8, entry) catch return null).ptr) catch return null;
+    }
+    entries.append(arena, (std.fmt.allocPrintSentinel(arena, "WSH_SESSION={s}", .{name}, 0) catch return null).ptr) catch return null;
+    entries.append(arena, null) catch return null;
+    return entries.items[0 .. entries.items.len - 1 :null];
+}
+
 pub fn host(gpa: std.mem.Allocator, ctl: i32, name: []const u8, cwd: []const u8, env: []const []const u8) noreturn {
     const editing = prompt orelse linux.exit(1);
     _ = sys.setsid();
@@ -62,16 +74,10 @@ pub fn host(gpa: std.mem.Allocator, ctl: i32, name: []const u8, cwd: []const u8,
     const cwd_z = setup.dupeZ(u8, cwd) catch linux.exit(1);
     _ = fs.chdir(cwd_z);
 
-    var entries: std.ArrayList(?[*:0]const u8) = .empty;
-    for (env) |entry| {
-        if (std.mem.startsWith(u8, entry, "WSH_SESSION=")) continue;
-        entries.append(setup, (setup.dupeZ(u8, entry) catch linux.exit(1)).ptr) catch linux.exit(1);
-    }
-    entries.append(setup, (std.fmt.allocPrintSentinel(setup, "WSH_SESSION={s}", .{name}, 0) catch linux.exit(1)).ptr) catch linux.exit(1);
-    entries.append(setup, null) catch linux.exit(1);
-    const block: [:null]const ?[*:0]const u8 = entries.items[0 .. entries.items.len - 1 :null];
+    const block = sessionEnviron(setup, name, env) orelse linux.exit(1);
 
-    var sh = Shell.init(gpa, .{ .environ = .{ .block = .{ .slice = block } }, .args = .{ .vector = &.{} } }) catch linux.exit(1);
+    var sh: Shell = undefined;
+    sh.init(gpa, .{ .environ = .{ .block = .{ .slice = block } }, .args = .{ .vector = &.{} } }) catch linux.exit(1);
     exec.install(&sh);
     sh.interactive = false;
     sh.job_control = false;
@@ -98,9 +104,9 @@ pub fn host(gpa: std.mem.Allocator, ctl: i32, name: []const u8, cwd: []const u8,
         defer frame.closeFds();
         const req = wire.parseJson(Request, arena, frame.body);
         const op = if (req) |r| r.op else "";
-        if (eql(op, "exec") and frame.fd_count == 4) {
+        if (std.mem.eql(u8, op, "exec") and frame.fd_count == 4) {
             hostExec(&sh, arena, ctl, frame.passed(), req.?.source orelse "", tty);
-        } else if (eql(op, "attach") and frame.fd_count >= 1) {
+        } else if (std.mem.eql(u8, op, "attach") and frame.fd_count >= 1) {
             // The relay of an older terminal is gone, or the daemon would
             // have sent the attach there.
             if (tty >= 0) closeTerminal(&sh, editing, tty);

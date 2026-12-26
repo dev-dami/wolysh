@@ -17,7 +17,6 @@ const Context = state.Context;
 const Request = wire.Request;
 const Reply = wire.Reply;
 
-const eql = common.eql;
 const usageError = common.usageError;
 const sendInput = frames.sendInput;
 const sendSize = frames.sendSize;
@@ -129,7 +128,7 @@ pub fn new(ctx: Context, args: []const []const u8) u8 {
 pub fn list(ctx: Context, args: []const []const u8) u8 {
     var json = false;
     for (args) |arg| {
-        if (eql(arg, "--json")) json = true else return usageError(ctx);
+        if (std.mem.eql(u8, arg, "--json")) json = true else return usageError(ctx);
     }
     const fd = connect(ctx, false) orelse return 0;
     defer sys.closeFd(fd);
@@ -183,7 +182,7 @@ pub fn execIn(ctx: Context, args: []const []const u8) u8 {
     if (args.len < 2) return usageError(ctx);
     const name = args[0];
     if (!checkName(ctx, name)) return 2;
-    const words = if (eql(args[1], "--")) args[2..] else args[1..];
+    const words = if (std.mem.eql(u8, args[1], "--")) args[2..] else args[1..];
     if (words.len == 0) return usageError(ctx);
     const source = std.mem.join(ctx.arena, " ", words) catch return 1;
 
@@ -239,6 +238,69 @@ fn onClientResize(_: linux.SIG) callconv(.c) void {
     client_resized.store(true, .monotonic);
 }
 
+/// Copies the keys typed to the session and its output to the terminal,
+/// until either side ends; true when the user typed the detach chord.
+fn relayTerminal(ctx: Context, fd: i32) bool {
+    var buf: [65536]u8 = undefined;
+    var prefix_seen = false;
+    while (true) {
+        if (client_resized.swap(false, .monotonic)) {
+            if (sys.windowSize(ctx.stdout)) |now| {
+                if (!sendSize(fd, now)) return false;
+            }
+        }
+        var fds = [_]linux.pollfd{
+            .{ .fd = ctx.stdin, .events = linux.POLL.IN, .revents = 0 },
+            .{ .fd = fd, .events = linux.POLL.IN, .revents = 0 },
+        };
+        const rc = linux.poll(&fds, 2, -1);
+        if (linux.errno(rc) == .INTR) continue;
+        if (linux.errno(rc) != .SUCCESS) return false;
+        if (fds[1].revents != 0) {
+            const n = sys.readSome(fd, &buf) orelse return false;
+            if (n == 0) return false;
+            if (sys.writeAll(ctx.stdout, buf[0..n]) != .ok) return false;
+        }
+        if (fds[0].revents != 0) {
+            const n = sys.readSome(ctx.stdin, &buf) orelse return false;
+            if (n == 0) return false;
+            var out: [65536 + 1]u8 = undefined;
+            var detached = false;
+            const len = filterInput(buf[0..n], &prefix_seen, &out, &detached);
+            if (detached) {
+                _ = sendInput(fd, .bytes, out[0..len]);
+                return true;
+            }
+            if (len != 0 and !sendInput(fd, .bytes, out[0..len])) return false;
+        }
+    }
+}
+
+/// Bytes go through unchanged except the detach chord; the prefix typed
+/// twice sends one literal prefix byte. Stops at the chord's `d`, setting
+/// `detached`; returns how many bytes of `out` to send.
+fn filterInput(input: []const u8, prefix_seen: *bool, out: []u8, detached: *bool) usize {
+    var len: usize = 0;
+    for (input) |c| {
+        if (prefix_seen.*) {
+            prefix_seen.* = false;
+            if (c == 'd') {
+                detached.* = true;
+                return len;
+            }
+            out[len] = detach_prefix;
+            len += 1;
+            if (c == detach_prefix) continue;
+        } else if (c == detach_prefix) {
+            prefix_seen.* = true;
+            continue;
+        }
+        out[len] = c;
+        len += 1;
+    }
+    return len;
+}
+
 pub fn attach(ctx: Context, args: []const []const u8) u8 {
     if (args.len != 1) return usageError(ctx);
     const name = args[0];
@@ -271,55 +333,7 @@ pub fn attach(ctx: Context, args: []const []const u8) u8 {
     _ = linux.sigaction(.WINCH, &act, &previous);
     defer _ = linux.sigaction(.WINCH, &previous, null);
 
-    var buf: [65536]u8 = undefined;
-    var prefix_seen = false;
-    var detached = false;
-    loop: while (true) {
-        if (client_resized.swap(false, .monotonic)) {
-            if (sys.windowSize(ctx.stdout)) |now| {
-                if (!sendSize(fd, now)) break;
-            }
-        }
-        var fds = [_]linux.pollfd{
-            .{ .fd = ctx.stdin, .events = linux.POLL.IN, .revents = 0 },
-            .{ .fd = fd, .events = linux.POLL.IN, .revents = 0 },
-        };
-        const rc = linux.poll(&fds, 2, -1);
-        if (linux.errno(rc) == .INTR) continue;
-        if (linux.errno(rc) != .SUCCESS) break;
-        if (fds[1].revents != 0) {
-            const n = sys.readSome(fd, &buf) orelse break;
-            if (n == 0) break;
-            if (sys.writeAll(ctx.stdout, buf[0..n]) != .ok) break;
-        }
-        if (fds[0].revents != 0) {
-            const n = sys.readSome(ctx.stdin, &buf) orelse break;
-            if (n == 0) break;
-            // Bytes go through unchanged except the detach chord; the prefix
-            // typed twice sends one literal prefix byte.
-            var out: [65536 + 1]u8 = undefined;
-            var len: usize = 0;
-            for (buf[0..n]) |c| {
-                if (prefix_seen) {
-                    prefix_seen = false;
-                    if (c == 'd') {
-                        detached = true;
-                        _ = sendInput(fd, .bytes, out[0..len]);
-                        break :loop;
-                    }
-                    out[len] = detach_prefix;
-                    len += 1;
-                    if (c == detach_prefix) continue;
-                } else if (c == detach_prefix) {
-                    prefix_seen = true;
-                    continue;
-                }
-                out[len] = c;
-                len += 1;
-            }
-            if (len != 0 and !sendInput(fd, .bytes, out[0..len])) break;
-        }
-    }
+    const detached = relayTerminal(ctx, fd);
     raw.disable();
     ctx.errFmt("\r\n[{s} {s}]\r\n", .{ if (detached) "detached from session" else "left session", name });
     return 0;

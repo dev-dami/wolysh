@@ -17,7 +17,6 @@ const Run = common.Run;
 const lockLoaded = common.lockLoaded;
 const sweep = common.sweep;
 const ttlMs = common.ttlMs;
-const eql = common.eql;
 const usageError = common.usageError;
 const optionValue = common.optionValue;
 const isOption = common.isOption;
@@ -30,7 +29,7 @@ pub fn status(ctx: Context, args: []const []const u8) u8 {
     var json = false;
     var name: ?[]const u8 = null;
     for (args) |arg| {
-        if (eql(arg, "--json")) {
+        if (std.mem.eql(u8, arg, "--json")) {
             json = true;
         } else if (arg.len != 0 and arg[0] == '-') {
             return usageError(ctx);
@@ -97,7 +96,7 @@ pub fn kill(ctx: Context, args: []const []const u8) u8 {
         const arg = args[index];
         const spec: ?[]const u8 = if (isOption(arg, "--signal"))
             optionValue(args, &index, "--signal") orelse return usageError(ctx)
-        else if (eql(arg, "-s")) blk: {
+        else if (std.mem.eql(u8, arg, "-s")) blk: {
             index += 1;
             if (index >= args.len) return usageError(ctx);
             break :blk args[index];

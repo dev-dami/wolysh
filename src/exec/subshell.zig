@@ -19,6 +19,8 @@ const Payload = struct {
     /// The subshell's standard input is not the shell's own (see
     /// `Shell.stdin_redirected`).
     stdin_redirected: bool,
+    /// Set for a stage that runs nothing and just exits with this status.
+    status: ?u8 = null,
 };
 
 fn child(ctx_ptr: *anyopaque) noreturn {
@@ -45,7 +47,7 @@ fn child(ctx_ptr: *anyopaque) noreturn {
     sh.coproc_list.clearRetainingCapacity();
     strict.enterSubshell(sh);
     payload.scope.apply() catch linux.exit(1);
-    strict.exitChild(sh, payload.run_statements(sh, payload.statements));
+    strict.exitChild(sh, payload.status orelse payload.run_statements(sh, payload.statements));
 }
 
 pub fn makeStage(
@@ -64,4 +66,20 @@ pub fn makeStage(
         .stdio = .{ .in = sh.default_in, .out = sh.default_out, .err = sh.default_err },
         .redirects = redirects,
     };
+}
+
+/// A stage with no command (`x=$(exit 3) | cat`, or one whose redirection
+/// failed), which exits with `status`, as the same stage does in Bash.
+pub fn makeStatusStage(
+    sh: *Shell,
+    arena: std.mem.Allocator,
+    status: u8,
+    redirects: []const proc.Redirection,
+    scope: assign.State,
+    run_statements: RunStatements,
+) !proc.Stage {
+    const stage = try makeStage(sh, arena, &.{}, redirects, scope, run_statements);
+    const payload: *Payload = @ptrCast(@alignCast(stage.child_ctx.?));
+    payload.status = status;
+    return stage;
 }

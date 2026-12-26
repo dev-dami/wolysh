@@ -45,12 +45,9 @@ pub fn variableNames(sh: *Shell, arena: Allocator, prefix: []const u8, out: *std
     }
 }
 
-/// Every command name starting with `prefix`: builtins, functions, aliases,
-/// and executables on PATH (only for a non-empty prefix).
-pub fn commandNames(sh: *Shell, arena: Allocator, prefix: []const u8, out: *std.ArrayList([]const u8)) !void {
-    var seen: std.StringHashMap(void) = .init(sh.gpa);
-    defer seen.deinit();
-
+/// The builtins, functions, aliases, autoloadable functions and reserved
+/// words that start with `prefix`.
+fn shellCommandNames(sh: *Shell, arena: Allocator, prefix: []const u8, out: *std.ArrayList([]const u8), seen: *std.StringHashMap(void)) !void {
     for (builtins.all()) |b| {
         if (!wordMatches(b.name, prefix)) continue;
         try seen.put(b.name, {});
@@ -90,9 +87,11 @@ pub fn commandNames(sh: *Shell, arena: Allocator, prefix: []const u8, out: *std.
         try seen.put(word, {});
         try out.append(arena, word);
     }
+}
 
-    if (prefix.len == 0) return;
-
+/// The executables on PATH that start with `prefix`. False when the scan
+/// budget ran out (`match_mod.scan`), so the caller stops adding names.
+fn pathCommandNames(sh: *Shell, arena: Allocator, prefix: []const u8, out: *std.ArrayList([]const u8), seen: *std.StringHashMap(void)) !bool {
     var dirs = std.mem.splitScalar(u8, sh.pathEnv(), ':');
     while (dirs.next()) |dir| {
         if (dir.len == 0 or dir.len + 1 > linux.PATH_MAX) continue;
@@ -106,7 +105,7 @@ pub fn commandNames(sh: *Shell, arena: Allocator, prefix: []const u8, out: *std.
             if (match_mod.scan.live_bound) {
                 if (match_mod.scan.path_left == 0) {
                     match_mod.scan.path_exceeded = true;
-                    return;
+                    return false;
                 }
                 match_mod.scan.path_left -= 1;
             }
@@ -120,6 +119,18 @@ pub fn commandNames(sh: *Shell, arena: Allocator, prefix: []const u8, out: *std.
             try out.append(arena, name);
         }
     }
+    return true;
+}
+
+/// Every command name starting with `prefix`: builtins, functions, aliases,
+/// and executables on PATH (only for a non-empty prefix).
+pub fn commandNames(sh: *Shell, arena: Allocator, prefix: []const u8, out: *std.ArrayList([]const u8)) !void {
+    var seen: std.StringHashMap(void) = .init(sh.gpa);
+    defer seen.deinit();
+
+    try shellCommandNames(sh, arena, prefix, out, &seen);
+    if (prefix.len == 0) return;
+    if (!try pathCommandNames(sh, arena, prefix, out, &seen)) return;
 
     // The project's own commands, which an interactive shell runs too.
     if (!node.enabled(sh)) return;

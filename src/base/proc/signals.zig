@@ -330,6 +330,25 @@ pub fn resetSignalsForExec() void {
     while (caught != 0) : (caught &= caught - 1) setHandlerUnrecorded(@enumFromInt(@ctz(caught) + 1), linux.SIG.DFL);
 }
 
+/// The signals a program must start with at their default, as `resetSignals`
+/// leaves them, for a start that can only reset signals and not ignore them.
+/// Null when the program must find one ignored that the shell does not ignore.
+pub fn spawnDefaults() ?linux.sigset_t {
+    if (trap_ignored & signalBit(.CHLD) != 0) return null;
+    var defaults = linux.sigemptyset();
+    for (shell_signals) |sig| {
+        if (trap_ignored & signalBit(sig) != 0) continue;
+        if (!staysIgnored(sig)) {
+            linux.sigaddset(&defaults, sig);
+            continue;
+        }
+        var now: linux.Sigaction = undefined;
+        if (linux.errno(linux.sigaction(sig, null, &now)) != .SUCCESS) return null;
+        if (now.handler.handler != linux.SIG.IGN) return null;
+    }
+    return defaults;
+}
+
 /// Sends the started program `pid` the signals noted before its `execve`.
 pub fn resendSignals(pid: i32) void {
     const noted = early_signals.swap(0, .monotonic);
