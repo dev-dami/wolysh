@@ -68,11 +68,7 @@ pub fn install(all_builtins: []Builtin, indexOf: IndexOf) void {
 }
 
 /// Every builtin, turned off or not.
-pub fn all() []const Builtin {
-    return installed();
-}
-
-fn installed() []Builtin {
+pub fn all() []Builtin {
     // Without this check every builtin would be a "command not found". Not
     // `@panic`, whose stack-trace printer would add 200 KB to the binary.
     if (table.len == 0) {
@@ -83,7 +79,7 @@ fn installed() []Builtin {
 }
 
 fn find(name: []const u8) ?*Builtin {
-    const builtins = installed();
+    const builtins = all();
     return &builtins[index_of(name) orelse return null];
 }
 

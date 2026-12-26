@@ -38,7 +38,8 @@ pub fn unary(sh: *const Shell, op: []const u8, operand: []const u8) IntegerError
         'z' => return operand.len == 0,
         'n' => return operand.len != 0,
         'v' => return sh.getVar(operand) != null or sh.getEnv(operand) != null,
-        'o' => return optionEnabled(sh, operand),
+        // `set -o` names that `test -o` can query.
+        'o' => return set_options.get(&sh.options, set_options.byName(operand) orelse return false),
         't' => {
             const fd = parseInteger(operand) orelse return error.IntegerExpected;
             if (fd < 0 or fd > std.math.maxInt(i32)) return false;
@@ -105,11 +106,6 @@ pub fn binary(lhs: []const u8, op: []const u8, rhs: []const u8) IntegerError!boo
     const a = parseInteger(lhs) orelse return error.IntegerExpected;
     const b = parseInteger(rhs) orelse return error.IntegerExpected;
     return compareIntegers(op, a, b);
-}
-
-/// `set -o` names that `test -o` can query.
-fn optionEnabled(sh: *const Shell, name: []const u8) bool {
-    return set_options.get(&sh.options, set_options.byName(name) orelse return false);
 }
 
 fn timeOrder(a: linux.statx_timestamp, b: linux.statx_timestamp) std.math.Order {

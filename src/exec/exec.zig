@@ -465,10 +465,6 @@ fn executeExpressionCall(sh: *Shell, arena: std.mem.Allocator, callee: []const u
     return error.ExecutionFailed;
 }
 
-pub fn isExpressionFunction(name: []const u8) bool {
-    return expression.isFunction(name);
-}
-
 fn runChain(sh: *Shell, chain: ast.Pipeline) u8 {
     return pipeline.runChain(sh, chain, pipelineRuntime());
 }
