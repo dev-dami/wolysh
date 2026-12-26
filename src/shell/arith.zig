@@ -8,6 +8,11 @@ const shell = @import("shell.zig");
 const expand = @import("expand.zig");
 const value = @import("../base/value.zig");
 const arrays = @import("arrays.zig");
+const scan = @import("arith/scan.zig");
+
+const isIdentStart = scan.isIdentStart;
+const isIdentChar = scan.isIdentChar;
+const expansionEnd = scan.expansionEnd;
 
 pub const Error = error{
     InvalidArithmetic,
@@ -19,6 +24,12 @@ pub const Error = error{
 /// dropped. Empty input is 0. On failure `errorMessage` says why.
 pub fn evaluate(sh: *shell.Shell, arena: std.mem.Allocator, src: []const u8) Error!i64 {
     message_len = 0;
+    if (sh.expansion_depth >= shell.max_expansion_depth) {
+        setMessage("{s}: expression nested too deeply", .{std.mem.trim(u8, src[0..@min(src.len, 40)], " \t\r\n")});
+        return error.InvalidArithmetic;
+    }
+    sh.expansion_depth += 1;
+    defer sh.expansion_depth -= 1;
     const text = try expandText(sh, arena, src);
     return evaluateExpanded(sh, arena, text);
 }
@@ -66,14 +77,6 @@ fn isSpaceByte(c: u8) bool {
     return c == ' ' or c == '\t' or c == '\n' or c == '\r';
 }
 
-fn isIdentStart(c: u8) bool {
-    return std.ascii.isAlphabetic(c) or c == '_';
-}
-
-fn isIdentChar(c: u8) bool {
-    return std.ascii.isAlphanumeric(c) or c == '_';
-}
-
 /// Replaces `$` expansions and command substitutions with their values and
 /// drops double quotes, leaving everything else for the evaluator.
 pub fn expandText(sh: *shell.Shell, arena: std.mem.Allocator, src: []const u8) Error![]const u8 {
@@ -109,64 +112,6 @@ pub fn expandText(sh: *shell.Shell, arena: std.mem.Allocator, src: []const u8) E
         }
     }
     return out.items;
-}
-
-/// End of the expansion or backtick substitution starting at `i`, or null when
-/// its closing delimiter is missing. A `$` that starts nothing ends at `i + 1`.
-fn expansionEnd(s: []const u8, i: usize) ?usize {
-    if (s[i] == '`') {
-        var j = i + 1;
-        while (j < s.len) : (j += 1) {
-            if (s[j] == '\\') {
-                j += 1;
-            } else if (s[j] == '`') {
-                return j + 1;
-            }
-        }
-        return null;
-    }
-    if (i + 1 >= s.len) return i + 1;
-    const c = s[i + 1];
-    if (c == '{' or c == '(') {
-        const close = matchingClose(s, i + 1) orelse return null;
-        return close + 1;
-    }
-    if (isIdentStart(c)) {
-        var j = i + 2;
-        while (j < s.len and isIdentChar(s[j])) j += 1;
-        return j;
-    }
-    if (std.ascii.isDigit(c) or std.mem.indexOfScalar(u8, "?$!#@*-", c) != null) return i + 2;
-    return i + 1;
-}
-
-/// Index of the delimiter closing the `(` or `{` at `open`, skipping quoted
-/// text and nested pairs.
-fn matchingClose(s: []const u8, open: usize) ?usize {
-    const open_c = s[open];
-    const close_c: u8 = if (open_c == '(') ')' else '}';
-    var depth: usize = 0;
-    var i = open;
-    while (i < s.len) : (i += 1) {
-        const c = s[i];
-        if (c == '\\') {
-            i += 1;
-        } else if (c == '\'') {
-            i = std.mem.indexOfScalarPos(u8, s, i + 1, '\'') orelse return null;
-        } else if (c == '"') {
-            i += 1;
-            while (i < s.len and s[i] != '"') : (i += 1) {
-                if (s[i] == '\\') i += 1;
-            }
-            if (i >= s.len) return null;
-        } else if (c == open_c) {
-            depth += 1;
-        } else if (c == close_c) {
-            depth -= 1;
-            if (depth == 0) return i;
-        }
-    }
-    return null;
 }
 
 const Kind = enum {

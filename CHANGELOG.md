@@ -41,10 +41,18 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
   seconds, and still gives up after 8 seconds if the lock holder does nothing.
 - A port held by Node 24 is reported as `node`, not `MainThread`, in `ports` and
   in the hint after a command fails on a busy port.
-- Input nested more than 400 levels deep (`(`, `{`, `if`, `case`, `let (`, `[[ (`)
-  is a syntax error with status 2, and a `${a:-${a:-...` chain that deep is an
-  expansion error, instead of a crash of the shell. A long `elif` chain is not
-  nesting, and runs in a loop, so thousands of branches work.
+- Input nested 400 or more levels deep is a syntax error with status 2
+  ("nested too deeply") instead of a crash of the shell. Every nesting
+  construct counts one level per level: `(`, `{`, `if` (and its condition),
+  `while`, `until`, `for`, `select`, `case`, function bodies, `[[ (`, `let (`,
+  unary `-` and `!`, and wsh's own `if x { }`. A chain of native `else if` links
+  counts one level per link. Nested `$(...)` and `$((...))` stop at 400 with an
+  error, and arithmetic parentheses stop at about 340, where the arithmetic
+  evaluator's own recursion limit ("expression recursion level exceeded")
+  applies. Long flat input is not nesting and has no limit: `elif`, `&&`, `||`,
+  `;`, `a + b + c`, `a[0][0]...` and `[[ a && b && ... ]]` chains of 100000
+  parse and run, and a pipeline of any length parses (each stage still runs as
+  its own process).
 - A signal that was ignored when the shell started stays ignored in the programs
   it runs, as in Bash, so `nohup wsh script` protects them from a hangup too.
 - An interactive `wsh` started in the background now stops itself and waits to

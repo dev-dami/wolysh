@@ -30,6 +30,10 @@ const linux = os.linux;
 
 const inheritedPwd = cwd_mod.inheritedPwd;
 
+/// Deepest `$(...)` / `$((...))` nesting; Bash has no limit, but real
+/// scripts stay under ten.
+pub const max_expansion_depth = 400;
+
 pub const Config = options_mod.Config;
 pub const Options = options_mod.Options;
 pub const cloneValue = vars.cloneValue;
@@ -114,6 +118,10 @@ pub const Shell = struct {
     /// Command substitutions run so far (wrapping). A command without a
     /// command word compares it to know whether its status comes from one.
     substitutions: u32 = 0,
+    /// `$(...)` and `$((...))` being expanded inside one another, against
+    /// `max_expansion_depth`: hostile nesting fails before it exhausts the
+    /// stack or spends quadratic time re-reading the same text.
+    expansion_depth: u16 = 0,
 
     interactive: bool = false,
     login: bool = false,
