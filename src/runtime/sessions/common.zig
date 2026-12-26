@@ -14,10 +14,6 @@ pub const usage =
     \\
 ;
 
-pub fn eql(a: []const u8, b: []const u8) bool {
-    return std.mem.eql(u8, a, b);
-}
-
 pub fn usageError(ctx: Context) u8 {
     ctx.err(usage);
     return 2;

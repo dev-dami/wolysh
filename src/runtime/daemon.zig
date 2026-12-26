@@ -364,6 +364,31 @@ fn reply(conn: i32, arena: std.mem.Allocator, value: wire.Reply) void {
     _ = wire.sendJson(conn, arena, value, &.{});
 }
 
+/// Hands the client's connection and request to the session's host, or for
+/// a second attach to its terminal relay, which answer on it; the daemon is
+/// out of the path from here on. True when the session now owns `conn`.
+fn forwardToSession(self: *Daemon, conn: i32, arena: std.mem.Allocator, session: *Session, frame: *wire.Frame, is_attach: bool) bool {
+    const to_relay = is_attach and session.relay >= 0;
+    var fds: [wire.max_fds]i32 = undefined;
+    fds[0] = conn;
+    const passed = frame.passed();
+    const count: usize = @min(passed.len, wire.max_fds - 1);
+    @memcpy(fds[1 .. 1 + count], passed[0..count]);
+    const queue = if (to_relay) &session.to_relay else &session.to_host;
+    queue.push(self.gpa, frame.body, fds[0 .. 1 + count]) catch {
+        reply(conn, arena, .{ .ok = false, .@"error" = "out of memory" });
+        return false;
+    };
+    frame.fd_count = 0;
+    if (!to_relay) session.busy += 1;
+    session.last_used_ms = clock.nowMs();
+    // Whatever the socket does not take now, the poll loop sends later.
+    if (to_relay) {
+        if (!queue.drain(self.gpa, session.relay)) dropRelay(self, session);
+    } else if (!queue.drain(self.gpa, session.ctl)) session.ended = true;
+    return true;
+}
+
 /// Answers or routes one client request. True when the connection went to
 /// a session, which then owns it.
 fn handleClient(self: *Daemon, conn: i32) bool {
@@ -410,28 +435,7 @@ fn handleClient(self: *Daemon, conn: i32) bool {
         return false;
     };
     if (std.mem.eql(u8, req.op, "exec") or std.mem.eql(u8, req.op, "attach")) {
-        // The host, or for a second attach the terminal relay, gets the
-        // client's connection with the request and answers on it; the daemon
-        // is out of the path from here on.
-        const to_relay = std.mem.eql(u8, req.op, "attach") and session.relay >= 0;
-        var fds: [wire.max_fds]i32 = undefined;
-        fds[0] = conn;
-        const passed = frame.passed();
-        const count: usize = @min(passed.len, wire.max_fds - 1);
-        @memcpy(fds[1 .. 1 + count], passed[0..count]);
-        const queue = if (to_relay) &session.to_relay else &session.to_host;
-        queue.push(self.gpa, frame.body, fds[0 .. 1 + count]) catch {
-            reply(conn, arena, .{ .ok = false, .@"error" = "out of memory" });
-            return false;
-        };
-        frame.fd_count = 0;
-        if (!to_relay) session.busy += 1;
-        session.last_used_ms = clock.nowMs();
-        // Whatever the socket does not take now, the poll loop sends later.
-        if (to_relay) {
-            if (!queue.drain(self.gpa, session.relay)) dropRelay(self, session);
-        } else if (!queue.drain(self.gpa, session.ctl)) session.ended = true;
-        return true;
+        return forwardToSession(self, conn, arena, session, &frame, std.mem.eql(u8, req.op, "attach"));
     }
     if (std.mem.eql(u8, req.op, "kill")) {
         const stopped = stopSession(self, arena, session);
