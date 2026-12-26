@@ -19,7 +19,6 @@ const linux = os.linux;
 const Request = wire.Request;
 const Reply = wire.Reply;
 
-const eql = common.eql;
 const default_stall_ms = relay_mod.default_stall_ms;
 const relay = relay_mod.relay;
 
@@ -104,9 +103,9 @@ pub fn host(gpa: std.mem.Allocator, ctl: i32, name: []const u8, cwd: []const u8,
         defer frame.closeFds();
         const req = wire.parseJson(Request, arena, frame.body);
         const op = if (req) |r| r.op else "";
-        if (eql(op, "exec") and frame.fd_count == 4) {
+        if (std.mem.eql(u8, op, "exec") and frame.fd_count == 4) {
             hostExec(&sh, arena, ctl, frame.passed(), req.?.source orelse "", tty);
-        } else if (eql(op, "attach") and frame.fd_count >= 1) {
+        } else if (std.mem.eql(u8, op, "attach") and frame.fd_count >= 1) {
             // The relay of an older terminal is gone, or the daemon would
             // have sent the attach there.
             if (tty >= 0) closeTerminal(&sh, editing, tty);

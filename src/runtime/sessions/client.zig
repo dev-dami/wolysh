@@ -17,7 +17,6 @@ const Context = state.Context;
 const Request = wire.Request;
 const Reply = wire.Reply;
 
-const eql = common.eql;
 const usageError = common.usageError;
 const sendInput = frames.sendInput;
 const sendSize = frames.sendSize;
@@ -129,7 +128,7 @@ pub fn new(ctx: Context, args: []const []const u8) u8 {
 pub fn list(ctx: Context, args: []const []const u8) u8 {
     var json = false;
     for (args) |arg| {
-        if (eql(arg, "--json")) json = true else return usageError(ctx);
+        if (std.mem.eql(u8, arg, "--json")) json = true else return usageError(ctx);
     }
     const fd = connect(ctx, false) orelse return 0;
     defer sys.closeFd(fd);
@@ -183,7 +182,7 @@ pub fn execIn(ctx: Context, args: []const []const u8) u8 {
     if (args.len < 2) return usageError(ctx);
     const name = args[0];
     if (!checkName(ctx, name)) return 2;
-    const words = if (eql(args[1], "--")) args[2..] else args[1..];
+    const words = if (std.mem.eql(u8, args[1], "--")) args[2..] else args[1..];
     if (words.len == 0) return usageError(ctx);
     const source = std.mem.join(ctx.arena, " ", words) catch return 1;
 

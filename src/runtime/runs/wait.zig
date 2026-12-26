@@ -13,7 +13,6 @@ const Context = state.Context;
 const testing = std.testing;
 
 const load = common.load;
-const eql = common.eql;
 const usageError = common.usageError;
 const optionValue = common.optionValue;
 const isOption = common.isOption;
@@ -101,7 +100,7 @@ fn parseWaitArgs(ctx: Context, args: []const []const u8, status: *u8) ?WaitArgs 
                 ctx.errFmt("wsh: run: {s}: invalid duration\n", .{text});
                 return null;
             };
-        } else if (eql(arg, "--regex")) {
+        } else if (std.mem.eql(u8, arg, "--regex")) {
             parsed.use_regex = true;
         } else if (arg.len != 0 and arg[0] == '-') {
             return usage(ctx, status);

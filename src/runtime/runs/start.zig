@@ -19,7 +19,6 @@ const Meta = common.Meta;
 const writeMeta = common.writeMeta;
 const sweep = common.sweep;
 const ttlMs = common.ttlMs;
-const eql = common.eql;
 const usageError = common.usageError;
 const optionValue = common.optionValue;
 const isOption = common.isOption;
@@ -38,13 +37,13 @@ fn parseStart(args: []const []const u8) ?StartOptions {
     var index: usize = 0;
     while (index < args.len) : (index += 1) {
         const arg = args[index];
-        if (eql(arg, "--")) {
+        if (std.mem.eql(u8, arg, "--")) {
             index += 1;
             break;
         }
-        if (eql(arg, "-d") or eql(arg, "--detach")) {
+        if (std.mem.eql(u8, arg, "-d") or std.mem.eql(u8, arg, "--detach")) {
             options.detach = true;
-        } else if (eql(arg, "--tty") or eql(arg, "-t")) {
+        } else if (std.mem.eql(u8, arg, "--tty") or std.mem.eql(u8, arg, "-t")) {
             options.tty = true;
         } else if (isOption(arg, "--name")) {
             options.name = optionValue(args, &index, "--name") orelse return null;

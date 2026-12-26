@@ -11,7 +11,6 @@ const linux = os.linux;
 const Context = state.Context;
 const testing = std.testing;
 
-const eql = common.eql;
 const usageError = common.usageError;
 const optionValue = common.optionValue;
 const isOption = common.isOption;
@@ -37,7 +36,7 @@ fn parseLogsArgs(ctx: Context, args: []const []const u8, status: *u8) ?LogsArgs 
     var index: usize = 0;
     while (index < args.len) : (index += 1) {
         const arg = args[index];
-        if (eql(arg, "--json")) {
+        if (std.mem.eql(u8, arg, "--json")) {
             parsed.json = true;
             continue;
         }
@@ -146,9 +145,9 @@ const Query = struct {
     /// false when it is malformed or repeats another question.
     fn take(self: *Query, args: []const []const u8, index: *usize) ?bool {
         const arg = args[index.*];
-        if (eql(arg, "--failures") or eql(arg, "--stats")) {
+        if (std.mem.eql(u8, arg, "--failures") or std.mem.eql(u8, arg, "--stats")) {
             if (self.question() != null) return false;
-            if (eql(arg, "--failures")) self.failures = true else self.stats = true;
+            if (std.mem.eql(u8, arg, "--failures")) self.failures = true else self.stats = true;
             return true;
         }
         const options = [_][]const u8{ "--budget", "--find", "--grep", "--limit", "--context" };
