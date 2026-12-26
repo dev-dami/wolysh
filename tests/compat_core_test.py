@@ -673,6 +673,8 @@ class SmallStackTests(unittest.TestCase):
         return subprocess.run(
             [str(SHELL), "--no-config", "-c", command], preexec_fn=limit,
             stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=10,
+            # The environment is on the stack too, so its size must not vary.
+            env={"PATH": os.environ["PATH"][:1024]},
         )
 
     def test_ordinary_commands_run(self):
@@ -729,7 +731,8 @@ class SmallStackTests(unittest.TestCase):
             with self.subTest(command=command):
                 result = self.run_small(command, 32)
                 self.assertIn(result.returncode, (0, 1), result.stderr)
-                self.assertIn(result.stderr, ("", self.REFUSED))
+                # The loop goes on after a refusal, so each round may report one.
+                self.assertEqual(result.stderr.replace(self.REFUSED, ""), "")
                 self.assertGreater(result.returncode + len(result.stdout), 0)
 
     def test_a_lowered_limit_is_noticed(self):
