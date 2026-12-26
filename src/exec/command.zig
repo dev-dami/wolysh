@@ -28,6 +28,11 @@ pub const Target = union(enum) {
     function: *Shell.Function,
     source,
     eval,
+    /// `return`, `break` or `continue` that the parser did not see as one,
+    /// such as the result of an expansion.
+    control,
+    /// `command` or `builtin`, which run any of the above but a function.
+    wrapper: *const builtins.Builtin,
     builtin: *const builtins.Builtin,
 };
 
@@ -37,9 +42,18 @@ pub const Target = union(enum) {
 pub fn resolve(sh: *Shell, name: []const u8) ?Target {
     // A function shadows a builtin of the same name (`cd() { builtin cd "$@"; }`).
     if (sh.funcs.get(name)) |function| return .{ .function = function };
+    return resolveBuiltin(name);
+}
+
+fn resolveBuiltin(name: []const u8) ?Target {
     if (std.mem.eql(u8, name, "source") or std.mem.eql(u8, name, ".")) return .source;
     if (std.mem.eql(u8, name, "eval")) return .eval;
-    return .{ .builtin = builtins.lookup(name) orelse return null };
+    const builtin = builtins.lookup(name) orelse {
+        for ([_][]const u8{ "return", "break", "continue" }) |word| if (std.mem.eql(u8, name, word)) return .control;
+        return null;
+    };
+    if (std.mem.eql(u8, name, "command") or std.mem.eql(u8, name, "builtin")) return .{ .wrapper = builtin };
+    return .{ .builtin = builtin };
 }
 
 /// The file on the function path that would define `name`, which `resolve`
@@ -216,15 +230,45 @@ pub fn runTarget(sh: *Shell, target: Target, argv: []const []const u8, runtime: 
         .function => |function| runtime.run_function(sh, argv[0], function, argv),
         .source => builtinSource(sh, argv, runtime.run_source),
         .eval => builtinEval(sh, argv, runtime.run_source),
-        .builtin => |builtin| builtin.run(.{
-            .sh = sh,
-            .argv = argv,
-            .stdin = sh.default_in,
-            .stdout = sh.default_out,
-            .stderr = sh.default_err,
-            .run_source = runtime.run_source,
-        }),
+        .control => runWords(sh, argv, runtime.run_source),
+        .wrapper => |builtin| runWrapped(sh, builtin, argv, runtime),
+        .builtin => |builtin| runBuiltin(sh, builtin, argv, runtime),
     };
+}
+
+inline fn runBuiltin(sh: *Shell, builtin: *const builtins.Builtin, argv: []const []const u8, runtime: *const Runtime) u8 {
+    return builtin.run(.{
+        .sh = sh,
+        .argv = argv,
+        .stdin = sh.default_in,
+        .stdout = sh.default_out,
+        .stderr = sh.default_err,
+        .run_source = runtime.run_source,
+    });
+}
+
+/// `command eval ...`, `builtin source ...`: the words that run shell code are
+/// not in the table of builtins, so they are looked for here first.
+noinline fn runWrapped(sh: *Shell, outer: *const builtins.Builtin, argv: []const []const u8, runtime: *const Runtime) u8 {
+    var builtin = outer;
+    var words = argv;
+    while (true) {
+        var rest = words[1..];
+        const is_command = std.mem.eql(u8, words[0], "command");
+        while (rest.len != 0 and is_command and std.mem.eql(u8, rest[0], "-p")) rest = rest[1..];
+        if (rest.len != 0 and std.mem.eql(u8, rest[0], "--")) rest = rest[1..];
+        if (rest.len == 0) break;
+        const target = resolveBuiltin(rest[0]) orelse break;
+        switch (target) {
+            .wrapper => |inner| {
+                builtin = inner;
+                words = rest;
+            },
+            .source, .eval, .control => return runTarget(sh, target, rest, runtime),
+            .function, .builtin => break,
+        }
+    }
+    return runBuiltin(sh, builtin, words, runtime);
 }
 
 pub fn commandNotFoundMessage(sh: *Shell, arena: std.mem.Allocator, name: []const u8) Error![]const u8 {
@@ -338,6 +382,11 @@ noinline fn builtinEval(sh: *Shell, argv: []const []const u8, run_source: RunSou
             return 2;
         }
     }
+    return runWords(sh, args, run_source);
+}
+
+/// Runs `args`, joined by spaces, as shell code.
+noinline fn runWords(sh: *Shell, args: []const []const u8, run_source: RunSource) u8 {
     if (args.len == 0) return 0;
     const arena = sh.scratch();
     var joined: std.ArrayList(u8) = .empty;

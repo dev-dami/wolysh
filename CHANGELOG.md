@@ -35,6 +35,13 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ### Fixed
 
+- A variable that a function or builtin assigns under a prefix assignment
+  (`x=1 f`, `x=1 eval 'x=2'`) no longer outlives the call when it was unset
+  before it, as in Bash.
+- `declare -g` in a function sets the global also when a `local` or a prefix
+  assignment of that name hides it. The value was lost before.
+- `command` and `builtin` run `eval`, `source`, `.`, `return`, `break` and
+  `continue`. They reported "command not found" and "not a shell builtin".
 - `universal NAME=value` no longer fails with "the store is locked by another
   shell" when many shells save at once and one is passed over for more than 8
   seconds. It keeps waiting while the store is still being rewritten, up to 60

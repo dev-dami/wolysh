@@ -12,6 +12,7 @@ const Ctx = @import("../exec/builtin.zig").Ctx;
 const shellmod = @import("../shell/shell.zig");
 const value = @import("../base/value.zig");
 const arrays = @import("../shell/arrays.zig");
+const shadow = @import("../shell/shell/shadow.zig");
 const compound = @import("../base/compound.zig");
 const sort = @import("../base/sort.zig");
 
@@ -107,7 +108,8 @@ fn run(ctx: Ctx, is_local: bool) u8 {
 
     var status: u8 = 0;
     for (names) |arg| {
-        declareOne(ctx, arg, opts, is_local) catch |err| {
+        const done = if (opts.global) declareGlobal(ctx, arg, opts, is_local) else declareOne(ctx, arg, opts, is_local);
+        done catch |err| {
             status = failed(ctx, arg, err);
         };
     }
@@ -145,6 +147,17 @@ fn parseSpec(arg: []const u8) Spec {
     }
     if (list) spec.assigned = spec.assigned.?[1 .. spec.assigned.?.len - 1];
     return spec;
+}
+
+/// `declare -g` in a function sets the global, not the `local` or the
+/// `x=1 f` that hides it, as Bash does.
+fn declareGlobal(ctx: Ctx, arg: []const u8, opts: Options, is_local: bool) !void {
+    const sh = ctx.sh;
+    const name = parseSpec(arg).name;
+    const global = if (sh.isNameref(name)) null else try shadow.Global.enter(sh, sh.scratch(), name);
+    const done = declareOne(ctx, arg, opts, is_local);
+    if (global) |under| try under.leave(sh, name);
+    return done;
 }
 
 fn declareOne(ctx: Ctx, arg: []const u8, opts: Options, is_local: bool) !void {

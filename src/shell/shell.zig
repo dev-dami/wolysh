@@ -19,6 +19,7 @@ const autoload = @import("autoload.zig");
 const special_vars = @import("special_vars.zig");
 const options_mod = @import("shell/options.zig");
 const vars = @import("shell/vars.zig");
+const shadow = @import("shell/shadow.zig");
 const env = @import("shell/env.zig");
 const funcs = @import("shell/funcs.zig");
 const traps = @import("shell/traps.zig");
@@ -95,6 +96,8 @@ pub const Shell = struct {
     nameref_count: u32 = 0,
     /// Saved bindings for nested `local` scopes, outermost frame first.
     scopes: std.ArrayList(Scope) = .empty,
+    /// The prefix assignments (`x=1 f`) of the commands now running.
+    prefixes: ?*shadow.Prefix = null,
     /// Trap handler source per trap id: `exit_trap`, the signal numbers, then
     /// the DEBUG, ERR and RETURN pseudo-signals. An empty handler ignores.
     traps: [trap_count]?[]const u8 = [_]?[]const u8{null} ** trap_count,
@@ -474,6 +477,7 @@ pub const Shell = struct {
     pub const bindNative = vars.bindNative;
     pub const storeVar = vars.storeVar;
     pub const unsetVar = vars.unsetVar;
+    pub const dropVar = vars.dropVar;
     pub const getAttrs = vars.getAttrs;
     pub const setAttrs = vars.setAttrs;
 
