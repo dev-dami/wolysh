@@ -70,6 +70,41 @@ class CoreCompatTests(unittest.TestCase):
             "WSH_CORE_INHERITED=changed; /bin/sh -c 'echo $WSH_CORE_INHERITED'", "changed\n", env=env
         )
 
+    def test_a_variable_set_in_a_call_with_a_prefix_assignment_goes_with_it(self):
+        # Bash 5.2 output. A prefix assignment makes a variable of the call's
+        # own: what the call assigns to it is gone once the call returns.
+        for command, expected in [
+            ('f() { x=2; echo $x; }; x=1 f; echo "[$x]"', "2\n[]\n"),
+            ('f() { x=2; }; x=0; x=1 f; echo "[$x]"', "[0]\n"),
+            ('f() { x=2; }; export x=0; x=1 f; echo "[$x]"; env | grep ^x=', "[0]\nx=0\n"),
+            ('f() { x=2; }; x=1 f; echo "[$x]"; env | grep ^x=; echo ${x-unset}', "[]\nunset\n"),
+            ('f() { x=2; env | grep ^x=; }; x=1 f; env | grep ^x=; echo "[$x]"', "x=2\n[]\n"),
+            ('f() { x=2; }; declare -i y; x=1 f; echo "[$x]"', "[]\n"),
+            ('f() { x=2; g; echo "f $x"; }; g() { x=3; echo "g $x"; }; x=1 f; echo "[$x]"', "g 3\nf 3\n[]\n"),
+            ('f() { x=2 g; echo "f $x"; }; g() { x=3; echo "g $x"; }; x=1 f; echo "[$x]"', "g 3\nf 1\n[]\n"),
+            ('f() { x=2 g; echo "f $x"; }; g() { x=3; echo "g $x"; }; x=0; x=1 f; echo "[$x]"', "g 3\nf 1\n[0]\n"),
+            ('x=1 eval "x=2"; echo "[$x]"', "[]\n"),
+            ('x=0; x=1 eval "x=2"; echo "[$x]"', "[0]\n"),
+            ('f() { x=2; }; x=1 f; x=3 f; echo "[$x]"', "[]\n"),
+            ('f() { x+=2; echo $x; }; x=1 f; echo "[$x]"', "12\n[]\n"),
+            ('f() { read x <<< 7; }; x=1 f; echo "[$x]"', "[]\n"),
+            ('f() { for x in a b; do :; done; }; x=1 f; echo "[$x]"', "[]\n"),
+            ('f() { x=2; return 3; }; x=1 f; echo "[$x] $?"', "[] 3\n"),
+            ('f() { y=2; x=3; }; x=1 y=1 f; echo "[$x][$y]"', "[][]\n"),
+            ('f() { echo "in [$x]"; x=2; }; x=1 f; f; echo "[$x]"', "in [1]\nin []\n[2]\n"),
+            ('f() { x=2; }; x=1 f; declare -p x 2>&1 | grep -c "not found"', "1\n"),
+            ('f() { x=1 g; echo "in [$x]"; }; g() { x=2; }; f; echo "[$x]"', "in []\n[]\n"),
+            ('f() { x=1 g; echo "in [$x]"; }; g() { x=2; }; x=0; f; echo "[$x]"', "in [0]\n[0]\n"),
+            ('f() { local x=9; x=1 g; echo "in [$x]"; }; g() { x=2; }; f; echo "[$x]"', "in [9]\n[]\n"),
+            ('f() { x[1]=2; echo ${x[@]}; }; x=1 f; echo "[${x[@]}]"', "1 2\n[]\n"),
+            ('f() { x=2; }; x= f; echo "[$x]-${x-u}"', "[]-u\n"),
+            ('f() { local x; x=5; echo "in $x"; }; x=1 f; echo "[$x]"', "in 5\n[]\n"),
+            ('f() { unset x; echo "in [$x]"; }; x=1 f; echo "[$x]"', "in []\n[]\n"),
+            ('f() { x=2; }; x=1 f | cat; echo "[$x]"', "[]\n"),
+        ]:
+            with self.subTest(command=command):
+                self.assert_output(command, expected)
+
     def test_unset_removes_variable_and_environment_entry(self):
         self.assert_output('x=1; unset x; echo "[$x]"', "[]\n")
         self.assert_output(

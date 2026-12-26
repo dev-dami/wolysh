@@ -50,6 +50,8 @@ pub const State = struct {
         if (self.saved.len != 0) self.restoreEach();
     }
 
+    /// A variable the call created is dropped with the assignment, as the
+    /// call's own scope is in Bash: `x=1 f` leaves nothing of an `x=2` in `f`.
     noinline fn restoreEach(self: State) void {
         var index = self.saved.len;
         while (index > 0) {
@@ -60,7 +62,11 @@ pub const State = struct {
             } else {
                 _ = self.sh.unsetEnv(entry.name);
             }
-            if (entry.variable) |previous| self.sh.setVar(entry.name, previous) catch {};
+            if (entry.variable) |previous| {
+                self.sh.setVar(entry.name, previous) catch {};
+            } else {
+                self.sh.dropVar(self.sh.deref(entry.name));
+            }
         }
     }
 };
@@ -76,19 +82,7 @@ pub fn enter(sh: *Shell, arena: std.mem.Allocator, assigns: []const ast.PrefixAs
 noinline fn enterEach(sh: *Shell, arena: std.mem.Allocator, assigns: []const ast.PrefixAssign) Error!State {
     var saved: std.ArrayList(Saved) = .empty;
     // A failure part-way through must not leave half the assignments applied.
-    errdefer {
-        var index = saved.items.len;
-        while (index > 0) {
-            index -= 1;
-            const entry = saved.items[index];
-            if (entry.value) |value| {
-                sh.setEnv(entry.name, value) catch {};
-            } else {
-                _ = sh.unsetEnv(entry.name);
-            }
-            if (entry.variable) |previous| sh.setVar(entry.name, previous) catch {};
-        }
-    }
+    errdefer (State{ .sh = sh, .saved = saved.items }).restoreEach();
     for (assigns) |assignment| {
         if (sh.isReadonly(assignment.name)) {
             expand_mod.printError(sh, "wsh: {s}: readonly variable\n", .{assignment.name});

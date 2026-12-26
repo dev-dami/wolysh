@@ -35,6 +35,9 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ### Fixed
 
+- A variable that a function or builtin assigns under a prefix assignment
+  (`x=1 f`, `x=1 eval 'x=2'`) no longer outlives the call when it was unset
+  before it, as in Bash.
 - `universal NAME=value` no longer fails with "the store is locked by another
   shell" when many shells save at once and one is passed over for more than 8
   seconds. It keeps waiting while the store is still being rewritten, up to 60

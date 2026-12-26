@@ -143,6 +143,14 @@ pub fn unsetVar(self: *Shell, name_in: []const u8) bool {
     return false;
 }
 
+/// Forgets the stored value of exactly `name`, keeping its attributes and its
+/// environment entry.
+pub fn dropVar(self: *Shell, name: []const u8) void {
+    const kv = self.vars.fetchRemove(name) orelse return;
+    self.gpa.free(kv.key);
+    freeValue(self.gpa, kv.value);
+}
+
 pub fn getAttrs(self: *const Shell, name: []const u8) Attrs {
     return self.attrs.get(name) orelse .{};
 }
@@ -217,9 +225,8 @@ pub fn endScope(self: *Shell) void {
         self.setAttrs(saved.name, .{}) catch {};
         if (saved.was_set) {
             self.setVar(saved.name, saved.previous) catch {};
-        } else if (self.vars.fetchRemove(saved.name)) |kv| {
-            self.gpa.free(kv.key);
-            freeValue(self.gpa, kv.value);
+        } else {
+            self.dropVar(saved.name);
         }
         self.setAttrs(saved.name, saved.attrs) catch {};
         if (saved.env_previous) |text| {

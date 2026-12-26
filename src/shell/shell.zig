@@ -466,6 +466,7 @@ pub const Shell = struct {
     pub const bindNative = vars.bindNative;
     pub const storeVar = vars.storeVar;
     pub const unsetVar = vars.unsetVar;
+    pub const dropVar = vars.dropVar;
     pub const getAttrs = vars.getAttrs;
     pub const setAttrs = vars.setAttrs;
 
