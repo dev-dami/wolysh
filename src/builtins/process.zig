@@ -5,8 +5,10 @@ const os = @import("../base/os.zig");
 const linux = os.linux;
 const builtins = @import("../exec/builtin.zig");
 const options = @import("options.zig");
+const stack = @import("../base/stack.zig");
 const sys = @import("../base/sys.zig");
 
+const common = @import("common.zig");
 const Ctx = builtins.Ctx;
 
 // --- ulimit ------------------------------------------------------------------
@@ -138,6 +140,7 @@ fn setLimit(ctx: Ctx, limit: *const Limit, text: []const u8, hard: bool, soft: b
     if (hard or !soft) current.max = wanted;
     if (soft or !hard) current.cur = wanted;
     const rc = linux.prlimit(0, resource, &current, null);
+    if (resource == .STACK) stack.limitChanged();
     if (linux.errno(rc) != .SUCCESS) {
         ctx.errFmt("wsh: ulimit: {s}: cannot modify limit: {s}\n", .{ limit.description, errorText(linux.errno(rc)) });
         return false;
@@ -156,22 +159,14 @@ pub fn ulimit(ctx: Ctx) u8 {
     while (true) {
         switch (parser.next()) {
             .end => break,
-            .invalid, .missing => |c| {
-                ctx.errFmt("wsh: ulimit: -{c}: invalid option\n", .{c});
-                ctx.err(ulimit_usage);
-                return 2;
-            },
+            .invalid, .missing => |c| return common.badOption(ctx, "ulimit", c, ulimit_usage),
             .option => |c| switch (c) {
                 'H' => hard = true,
                 'S' => soft = true,
                 'a' => all = true,
                 else => {
                     // macOS has fewer limits than the options name.
-                    const limit = findLimit(c) orelse {
-                        ctx.errFmt("wsh: ulimit: -{c}: invalid option\n", .{c});
-                        ctx.err(ulimit_usage);
-                        return 2;
-                    };
+                    const limit = findLimit(c) orelse return common.badOption(ctx, "ulimit", c, ulimit_usage);
                     selected.append(ctx.sh.gpa, limit) catch return 1;
                 },
             },
@@ -322,11 +317,7 @@ pub fn umask(ctx: Ctx) u8 {
     while (true) {
         switch (parser.next()) {
             .end => break,
-            .invalid, .missing => |c| {
-                ctx.errFmt("wsh: umask: -{c}: invalid option\n", .{c});
-                ctx.err("wsh: umask: usage: umask [-p] [-S] [mode]\n");
-                return 2;
-            },
+            .invalid, .missing => |c| return common.badOption(ctx, "umask", c, "wsh: umask: usage: umask [-p] [-S] [mode]\n"),
             .option => |c| switch (c) {
                 'S' => symbolic = true,
                 'p' => reusable = true,
@@ -377,11 +368,7 @@ pub fn suspendBuiltin(ctx: Ctx) u8 {
     while (true) {
         switch (parser.next()) {
             .end => break,
-            .invalid, .missing => |c| {
-                ctx.errFmt("wsh: suspend: -{c}: invalid option\n", .{c});
-                ctx.err("wsh: suspend: usage: suspend [-f]\n");
-                return 2;
-            },
+            .invalid, .missing => |c| return common.badOption(ctx, "suspend", c, "wsh: suspend: usage: suspend [-f]\n"),
             .option => force = true,
         }
     }

@@ -230,8 +230,72 @@ pub fn renderFrame(self: *Editor, prompt_text: []const u8, text: []const u8, cur
     self.updateWidth();
     if (self.command_frame_active and self.width != self.drawn_width) self.climbAfterResize();
     self.frame.writer.end = 0;
+    self.out.writer.end = 0;
     const width = self.width;
 
+    const end = composeLines(self, prompt_text, text, cursor, decoration);
+
+    var walk: Walk = .init(self, prompt_text, text, cursor);
+    defer walk.deinit();
+    while (walk.offset < cursor and walk.next()) {}
+    const cursor_cell = walk.cell();
+
+    const view = chooseView(self, end, cursor_cell, decoration);
+    const screen_rows = @max(self.height, 1);
+    var end_row = view.last - view.first + view.menu_rows;
+    const cursor_row = cursor_cell.row - view.first;
+    const cursor_at: Pos = .{ .row = cursor_row, .col = cursor_cell.col };
+    const diffed = drawBody(self, view, end.row, cursor_at, end_row, screen_rows);
+    self.drawn_width = width;
+    self.drawn_height = self.height;
+    self.drawn_window = !(view.first == 0 and view.last == end.row);
+
+    // Rows are counted from the top of what was drawn from here on.
+    self.drawn_cursor = cursor_at;
+    if (!diffed) {
+        self.out.writer.writeAll("\r") catch {};
+        var scratch: [64]u8 = undefined;
+        if (end_row > cursor_row) {
+            const sequence = std.fmt.bufPrint(&scratch, "\x1b[{d}A", .{end_row - cursor_row}) catch "";
+            self.out.writer.writeAll(sequence) catch {};
+        } else if (cursor_row > end_row) {
+            const sequence = std.fmt.bufPrint(&scratch, "\x1b[{d}B", .{cursor_row - end_row}) catch "";
+            self.out.writer.writeAll(sequence) catch {};
+        }
+        if (cursor_cell.col > 0) {
+            const sequence = std.fmt.bufPrint(&scratch, "\x1b[{d}C", .{cursor_cell.col}) catch "";
+            self.out.writer.writeAll(sequence) catch {};
+        }
+    }
+
+    // One write per frame, not one per cursor move.
+    self.write(self.out.writer.buffered());
+
+    // A whole frame taller than the screen scrolled its top away: the
+    // next redraw can only climb to the top row of the screen.
+    var top_row = cursor_row;
+    if (end_row >= screen_rows) {
+        top_row = (screen_rows - 1) -| (end_row - cursor_row);
+        end_row = top_row + (end_row - cursor_row);
+    }
+    self.command_frame_active = true;
+    self.command_cursor_row = top_row;
+    self.command_end_row = end_row;
+}
+
+/// Which rows of the frame are on screen, and how many menu rows follow them.
+const View = struct {
+    first: usize,
+    last: usize,
+    menu_rows: usize,
+    /// Where the menu rows start in `frame`: the command ends here.
+    command_len: usize,
+};
+
+/// Writes the prompt and every line of `text` into `frame`, highlighted and
+/// with the hint after the last one. Returns the cell the frame ends in.
+fn composeLines(self: *Editor, prompt_text: []const u8, text: []const u8, cursor: usize, decoration: Decoration) Pos {
+    const width = self.width;
     var continuation: std.Io.Writer.Allocating = .init(self.sh.gpa);
     defer continuation.deinit();
 
@@ -284,18 +348,16 @@ pub fn renderFrame(self: *Editor, prompt_text: []const u8, text: []const u8, cur
         if (room) self.frame.writer.writeAll("\r\n") catch {};
         self.end_fresh = room;
         end = if (room) pos.settled(width) else pos;
-        if (line_end == text.len) break;
+        if (line_end == text.len) return end;
         self.frame.writer.writeAll("\r\n") catch {};
         nesting.feed(line);
         line_pos = .{ .row = end.row + 1 };
         line_start = line_end + 1;
     }
+}
 
-    var walk: Walk = .init(self, prompt_text, text, cursor);
-    defer walk.deinit();
-    while (walk.offset < cursor and walk.next()) {}
-    const cursor_cell = walk.cell();
-
+/// Picks the rows of the frame to show and appends the menu rows below them.
+fn chooseView(self: *Editor, end: Pos, cursor_cell: Pos, decoration: Decoration) View {
     // A final frame (hints off: the line was submitted or cancelled) is
     // drawn whole, so all of it reaches the scrollback.
     const screen_rows = @max(self.height, 1);
@@ -324,10 +386,15 @@ pub fn renderFrame(self: *Editor, prompt_text: []const u8, text: []const u8, cur
     var menu_rows: usize = 0;
     if (menu_open) menu_rows = self.writeMenuRows(last - first + 1);
     self.end_fresh = self.end_fresh and last == end.row and menu_rows == 0;
+    return .{ .first = first, .last = last, .menu_rows = menu_rows, .command_len = command_len };
+}
 
-    const whole = first == 0 and last == end.row and menu_rows == 0;
-    var end_row = last - first + menu_rows;
-    const cursor_row = cursor_cell.row - first;
+/// Puts the frame into `out`: only what changed when the frame on screen and
+/// this one are alike, else the whole of it. True when it was a difference.
+fn drawBody(self: *Editor, view: View, end_row_of_text: usize, cursor_at: Pos, end_row: usize, screen_rows: usize) bool {
+    const width = self.width;
+    const command_len = view.command_len;
+    const whole = view.first == 0 and view.last == end_row_of_text and view.menu_rows == 0;
     // Typing usually changes only the cells at the end of the line, so
     // when the frame on screen and this one are both whole, short, and
     // drawn at the same size, write just the difference.
@@ -337,8 +404,8 @@ pub fn renderFrame(self: *Editor, prompt_text: []const u8, text: []const u8, cur
         end_row < screen_rows and self.command_cursor_row == self.drawn_cursor.row)
     {
         self.body.writer.end = 0;
-        diffed = diffFrames(&self.body.writer, self.prev_frame.items, self.frame.writer.buffered()[0..command_len], self.drawn_cursor, .{ .row = cursor_row, .col = cursor_cell.col }, width);
-        if (diffed) self.write(self.body.writer.buffered());
+        diffed = diffFrames(&self.body.writer, self.prev_frame.items, self.frame.writer.buffered()[0..command_len], self.drawn_cursor, cursor_at, width);
+        if (diffed) self.out.writer.writeAll(self.body.writer.buffered()) catch {};
     }
     self.prev_valid = false;
     if (whole and self.hints and end_row < screen_rows) {
@@ -346,57 +413,25 @@ pub fn renderFrame(self: *Editor, prompt_text: []const u8, text: []const u8, cur
         self.prev_frame.appendSlice(self.sh.gpa, self.frame.writer.buffered()[0..command_len]) catch {};
         self.prev_valid = self.prev_frame.items.len == command_len;
     }
+    if (diffed) return true;
 
-    if (!diffed) {
-        self.write("\r");
-        if (self.command_frame_active and self.command_cursor_row > 0) {
-            var up: [64]u8 = undefined;
-            const sequence = std.fmt.bufPrint(&up, "\x1b[{d}A", .{self.command_cursor_row}) catch "";
-            self.write(sequence);
-        }
-        self.write("\x1b[J");
-        if (first == 0 and last == end.row) {
-            self.write(self.frame.writer.buffered());
-        } else {
-            const frame = self.frame.writer.buffered();
-            self.body.writer.end = 0;
-            writeRows(&self.body.writer, frame[0..command_len], width, first, last);
-            tryWrite(&self.body.writer, frame[command_len..]);
-            self.write(self.body.writer.buffered());
-        }
+    self.out.writer.writeAll("\r") catch {};
+    if (self.command_frame_active and self.command_cursor_row > 0) {
+        var up: [64]u8 = undefined;
+        const sequence = std.fmt.bufPrint(&up, "\x1b[{d}A", .{self.command_cursor_row}) catch "";
+        self.out.writer.writeAll(sequence) catch {};
     }
-    self.drawn_width = width;
-    self.drawn_height = self.height;
-    self.drawn_window = !(first == 0 and last == end.row);
-
-    // Rows are counted from the top of what was drawn from here on.
-    self.drawn_cursor = .{ .row = cursor_row, .col = cursor_cell.col };
-    if (!diffed) {
-        self.write("\r");
-        var scratch: [64]u8 = undefined;
-        if (end_row > cursor_row) {
-            const sequence = std.fmt.bufPrint(&scratch, "\x1b[{d}A", .{end_row - cursor_row}) catch "";
-            self.write(sequence);
-        } else if (cursor_row > end_row) {
-            const sequence = std.fmt.bufPrint(&scratch, "\x1b[{d}B", .{cursor_row - end_row}) catch "";
-            self.write(sequence);
-        }
-        if (cursor_cell.col > 0) {
-            const sequence = std.fmt.bufPrint(&scratch, "\x1b[{d}C", .{cursor_cell.col}) catch "";
-            self.write(sequence);
-        }
+    self.out.writer.writeAll("\x1b[J") catch {};
+    if (view.first == 0 and view.last == end_row_of_text) {
+        self.out.writer.writeAll(self.frame.writer.buffered()) catch {};
+    } else {
+        const frame = self.frame.writer.buffered();
+        self.body.writer.end = 0;
+        writeRows(&self.body.writer, frame[0..command_len], width, view.first, view.last);
+        tryWrite(&self.body.writer, frame[command_len..]);
+        self.out.writer.writeAll(self.body.writer.buffered()) catch {};
     }
-
-    // A whole frame taller than the screen scrolled its top away: the
-    // next redraw can only climb to the top row of the screen.
-    var top_row = cursor_row;
-    if (end_row >= screen_rows) {
-        top_row = (screen_rows - 1) -| (end_row - cursor_row);
-        end_row = top_row + (end_row - cursor_row);
-    }
-    self.command_frame_active = true;
-    self.command_cursor_row = top_row;
-    self.command_end_row = end_row;
+    return false;
 }
 
 /// The width changed since the frame was drawn. A terminal that reflows

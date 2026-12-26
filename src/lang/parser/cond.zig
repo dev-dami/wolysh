@@ -60,12 +60,13 @@ pub fn parseCondTerm(self: *Parser) Error!*ast.Cond {
 }
 
 pub fn parseCondPrimary(self: *Parser) Error!*ast.Cond {
+    try self.enter();
+    defer self.leave();
     switch (self.tok.tag) {
         .lparen => {
             self.advance();
             const inner = try self.parseCondOr();
-            if (self.tok.tag != .rparen) return self.fail("expected ')' in the conditional expression");
-            self.advance();
+            try self.expect(.rparen, "expected ')' in the conditional expression");
             return inner;
         },
         .word => if (self.atCondEnd()) return self.fail("expected an operand in the conditional expression"),

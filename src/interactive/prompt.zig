@@ -146,6 +146,64 @@ fn appendTime(arena: std.mem.Allocator, out: *std.ArrayList(u8), sh: *Shell, spe
     try appendQuoted(arena, out, allocating.writer.buffered());
 }
 
+/// `\W`: the last part of the working directory, `~` and `/` whole.
+fn workingDirName(sh: *Shell, arena: std.mem.Allocator) ![]const u8 {
+    const short = try sh.shortenHome(arena, sh.cwd);
+    if (std.mem.eql(u8, short, "~") or std.mem.eql(u8, short, "/")) return short;
+    return std.fs.path.basename(short);
+}
+
+/// `\v`: the version up to its second dot.
+fn shortVersion() []const u8 {
+    const version = build_options.version;
+    const second_dot = if (std.mem.indexOfScalar(u8, version, '.')) |dot|
+        std.mem.indexOfScalarPos(u8, version, dot + 1, '.') orelse version.len
+    else
+        version.len;
+    return version[0..second_dot];
+}
+
+fn runningJobs(sh: *Shell) usize {
+    var running: usize = 0;
+    for (sh.jobs.jobs.items) |job| {
+        if (job.state != .done) running += 1;
+    }
+    return running;
+}
+
+/// `\D{format}` at `text[at]`, the `D`; returns the index of the last byte
+/// used. Without braces the escape stays as written.
+fn appendStrftime(sh: *Shell, arena: std.mem.Allocator, out: *std.ArrayList(u8), text: []const u8, at: usize) !usize {
+    const close = if (at + 1 < text.len and text[at + 1] == '{')
+        std.mem.indexOfScalarPos(u8, text, at + 2, '}')
+    else
+        null;
+    const end = close orelse {
+        try out.appendSlice(arena, "\\D");
+        return at;
+    };
+    const spec = text[at + 2 .. end];
+    try appendTime(arena, out, sh, if (spec.len == 0) "%X" else spec);
+    return end;
+}
+
+/// `\nnn` at `text[at]`, the first digit; returns the index of the last
+/// digit. An escape that decodes to NUL stays as written.
+fn appendOctal(arena: std.mem.Allocator, out: *std.ArrayList(u8), text: []const u8, at: usize) !usize {
+    var value: u32 = 0;
+    var digits: usize = 0;
+    while (digits < 3 and at + digits < text.len and text[at + digits] >= '0' and text[at + digits] <= '7') : (digits += 1) {
+        value = value * 8 + (text[at + digits] - '0');
+    }
+    if (value == 0) {
+        try out.append(arena, '\\');
+        try out.appendSlice(arena, text[at .. at + digits]);
+    } else {
+        try out.append(arena, @truncate(value));
+    }
+    return at + digits - 1;
+}
+
 pub fn decode(sh: *Shell, arena: std.mem.Allocator, out: *std.ArrayList(u8), text: []const u8) !void {
     var i: usize = 0;
     while (i < text.len) : (i += 1) {
@@ -173,31 +231,11 @@ pub fn decode(sh: *Shell, arena: std.mem.Allocator, out: *std.ArrayList(u8), tex
             },
             'H' => try appendQuoted(arena, out, sh.hostname),
             'w' => try appendQuoted(arena, out, try sh.shortenHome(arena, sh.cwd)),
-            'W' => {
-                const short = try sh.shortenHome(arena, sh.cwd);
-                const base = if (std.mem.eql(u8, short, "~") or std.mem.eql(u8, short, "/"))
-                    short
-                else
-                    std.fs.path.basename(short);
-                try appendQuoted(arena, out, base);
-            },
+            'W' => try appendQuoted(arena, out, try workingDirName(sh, arena)),
             's' => try appendQuoted(arena, out, if (sh.script_name.len != 0) std.fs.path.basename(sh.script_name) else "wsh"),
-            'v' => {
-                const version = build_options.version;
-                const second_dot = if (std.mem.indexOfScalar(u8, version, '.')) |dot|
-                    std.mem.indexOfScalarPos(u8, version, dot + 1, '.') orelse version.len
-                else
-                    version.len;
-                try out.appendSlice(arena, version[0..second_dot]);
-            },
+            'v' => try out.appendSlice(arena, shortVersion()),
             'V' => try out.appendSlice(arena, build_options.version),
-            'j' => {
-                var running: usize = 0;
-                for (sh.jobs.jobs.items) |job| {
-                    if (job.state != .done) running += 1;
-                }
-                try out.print(arena, "{d}", .{running});
-            },
+            'j' => try out.print(arena, "{d}", .{runningJobs(sh)}),
             'l' => try appendQuoted(arena, out, try ttyName(arena)),
             '!' => try out.print(arena, "{d}", .{sh.hist.count() + 1}),
             '#' => try out.print(arena, "{d}", .{command_number}),
@@ -206,33 +244,8 @@ pub fn decode(sh: *Shell, arena: std.mem.Allocator, out: *std.ArrayList(u8), tex
             'T' => try appendTime(arena, out, sh, "%I:%M:%S"),
             '@' => try appendTime(arena, out, sh, "%I:%M %p"),
             'A' => try appendTime(arena, out, sh, "%H:%M"),
-            'D' => {
-                const close = if (i + 1 < text.len and text[i + 1] == '{')
-                    std.mem.indexOfScalarPos(u8, text, i + 2, '}')
-                else
-                    null;
-                if (close) |end| {
-                    const spec = text[i + 2 .. end];
-                    try appendTime(arena, out, sh, if (spec.len == 0) "%X" else spec);
-                    i = end;
-                } else {
-                    try out.appendSlice(arena, "\\D");
-                }
-            },
-            '0'...'7' => {
-                var value: u32 = 0;
-                var digits: usize = 0;
-                while (digits < 3 and i + digits < text.len and text[i + digits] >= '0' and text[i + digits] <= '7') : (digits += 1) {
-                    value = value * 8 + (text[i + digits] - '0');
-                }
-                if (value == 0) {
-                    try out.append(arena, '\\');
-                    try out.appendSlice(arena, text[i .. i + digits]);
-                } else {
-                    try out.append(arena, @truncate(value));
-                }
-                i += digits - 1;
-            },
+            'D' => i = try appendStrftime(sh, arena, out, text, i),
+            '0'...'7' => i = try appendOctal(arena, out, text, i),
             else => {
                 try out.append(arena, '\\');
                 try out.append(arena, escape);

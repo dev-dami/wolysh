@@ -162,7 +162,7 @@ fn memberPackages(arena: Allocator, list: *std.ArrayList(Watched), root: []const
                 const path = try std.fmt.allocPrint(arena, "{s}/{s}", .{ base, entry.name });
                 if (try memberPackage(arena, list, root, path)) |named| try found.append(arena, named);
             }
-            sortNamed(found.items);
+            sortNamed(arena, found.items);
             try out.appendSlice(arena, found.items);
         } else if (try memberPackage(arena, list, root, member.name)) |named| {
             try out.append(arena, named);

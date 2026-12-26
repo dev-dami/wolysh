@@ -38,37 +38,38 @@ the terminal answers the questions a shell asks it, because fish waits for the
 answers. Every run there gets an empty home directory, so fish and wolysh also
 create their state files. Before anything is timed, each shell must show that it
 does each job. Times on the Mac runner vary more from run to run, so read a gap
-under about 20% there as close.
+under about 20% there as close. Bold is the fastest, and any
+other within 10% of it.
 
-Linux x86_64 (4 vCPUs): wolysh 0.9.0, fish 4.9.3, Bash 5.2.21, zsh 5.9.
-Milliseconds, median of 41 runs on a GitHub Actions runner, 2026-12-23
+Linux x86_64 (4 vCPUs): wolysh at commit 400cc17 (after 0.9.0), fish 4.10.0, Bash 5.2.21, zsh 5.9.
+Milliseconds, median of 41 runs on a GitHub Actions runner, 2026-12-26
 ([samples](results-shells-linux-x86_64.json)).
 
 | Job | wolysh | fish | Bash | zsh |
 | --- | ---: | ---: | ---: | ---: |
-| `startup` | **0.5** | 1.6 | 0.9 | 1.1 |
-| `first_command` | 8.6 | 12 | **2.4** | 3.1 |
-| `loop` | **23** | 74 | 42 | 44 |
-| `functions` | **19** | 46 | 24 | 83 |
-| `glob` | **31** | 48 | 34 | 38 |
-| `substitution` | 33 | **9.0** | 62 | 51 |
-| `pipelines` | **31** | 33 | 37 | 42 |
-| `commands` | 41 | **37** | 49 | 57 |
+| `startup` | **0.5** | 2.1 | 1.2 | 1.5 |
+| `first_command` | **2.1** | 14 | 2.8 | 3.5 |
+| `loop` | **11** | 78 | 46 | 62 |
+| `functions` | **6.8** | 48 | 26 | 121 |
+| `glob` | **33** | 60 | 41 | 46 |
+| `substitution` | **1.1** | 12 | 83 | 68 |
+| `pipelines` | **36** | 42 | 47 | 53 |
+| `commands` | **46** | 52 | 65 | 74 |
 
-macOS 15, Apple silicon: wolysh 0.9.0, fish 4.9.3, Bash 5.3.20, zsh 5.9.2.
-Milliseconds, median of 41 runs on a GitHub Actions runner, 2026-12-23
+macOS 15, Apple silicon: wolysh at commit 400cc17 (after 0.9.0), fish 4.9.3, Bash 5.3.20, zsh 5.9.2.
+Milliseconds, median of 41 runs on a GitHub Actions runner, 2026-12-26
 ([samples](results-shells-macos-arm64.json)).
 
 | Job | wolysh | fish | Bash | zsh |
 | --- | ---: | ---: | ---: | ---: |
-| `startup` | **6.6** | 10 | 14 | 9.9 |
-| `first_command` | **11** | 27 | **11** | 15 |
-| `loop` | **40** | 107 | 77 | 79 |
-| `functions` | **30** | 64 | 56 | 110 |
-| `glob` | **47** | 83 | 86 | 91 |
-| `substitution` | 135 | **16** | 186 | 165 |
-| `pipelines` | 152 | **130** | 154 | 176 |
-| `commands` | 321 | **257** | 365 | 330 |
+| `startup` | **3.1** | 5.3 | 7.1 | 5.0 |
+| `first_command` | **3.8** | 19 | 7.5 | 11 |
+| `loop` | **14** | 64 | 48 | 47 |
+| `functions` | **9.8** | 41 | 33 | 60 |
+| `glob` | **32** | 56 | 64 | 68 |
+| `substitution` | **3.4** | 10 | 108 | 86 |
+| `pipelines` | **65** | **68** | 86 | 90 |
+| `commands` | **154** | **155** | 215 | 209 |
 
 The [Benchmarks workflow](../.github/workflows/benchmarks.yml) runs this on
 clean Linux and macOS machines. To refresh the charts, take both results from

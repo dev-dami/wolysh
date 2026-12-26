@@ -72,6 +72,21 @@ pub fn showHistoryEntry(self: *Editor, index: usize) void {
     self.setLine(self.sh.hist.get(index));
 }
 
+/// Draws the search frame for `query` and the matched history line; returns
+/// where in the match the query starts, null when the label cannot be built.
+fn drawSearch(self: *Editor, label: *std.ArrayList(u8), query: []const u8, match_text: []const u8) ?usize {
+    label.clearRetainingCapacity();
+    const coloured = highlight.colorEnabled(self.sh);
+    label.print(self.sh.gpa, "{s}(reverse-i-search){s}`{s}': ", .{
+        if (coloured) highlight.yellow else "",
+        if (coloured) highlight.reset else "",
+        query,
+    }) catch return null;
+    const at = if (query.len == 0) 0 else std.mem.indexOf(u8, match_text, query) orelse 0;
+    self.renderFrame(label.items, match_text, at, .plain);
+    return at;
+}
+
 pub fn reverseSearch(self: *Editor) void {
     var query: std.ArrayList(u8) = .empty;
     defer query.deinit(self.sh.gpa);
@@ -82,16 +97,7 @@ pub fn reverseSearch(self: *Editor) void {
 
     while (true) {
         const match_text = if (match_index) |index| self.sh.hist.get(index) else "";
-        label.clearRetainingCapacity();
-        const coloured = highlight.colorEnabled(self.sh);
-        label.print(self.sh.gpa, "{s}(reverse-i-search){s}`{s}': ", .{
-            if (coloured) highlight.yellow else "",
-            if (coloured) highlight.reset else "",
-            query.items,
-        }) catch return;
-        const at = if (query.items.len == 0) 0 else std.mem.indexOf(u8, match_text, query.items) orelse 0;
-        self.renderFrame(label.items, match_text, at, .plain);
-
+        const at = drawSearch(self, &label, query.items, match_text) orelse return;
         const key = self.readKey();
         switch (key) {
             .byte => |b| switch (b) {

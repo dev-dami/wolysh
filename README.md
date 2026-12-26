@@ -81,16 +81,15 @@ zig build -Doptimize=ReleaseFast --prefix "$HOME/.local"
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/benchmarks-linux-dark.svg">
-  <img src="assets/benchmarks-linux-light.svg" alt="Bar charts of eight jobs in four shells on Linux, in milliseconds, in the order wolysh, fish, Bash, zsh: start and exit 0.5, 1.6, 0.9, 1.1; open a terminal and run a command 8.6, 12, 2.4, 3.1; a 20,000-step loop 23, 74, 42, 44; 10,000 function calls 19, 46, 24, 83; match 5,000 files 10 times 31, 48, 34, 38; 200 command substitutions 33, 9.0, 62, 51; 40 two-program pipelines 31, 33, 37, 42; start 100 programs 41, 37, 49, 57">
+  <img src="assets/benchmarks-linux-light.svg" alt="Bar charts of eight jobs in four shells on Linux, in milliseconds, in the order wolysh, fish, Bash, zsh: start and exit 0.5, 2.1, 1.2, 1.5; open a terminal and run a command 2.1, 14, 2.8, 3.5; a 20,000-step loop 11, 78, 46, 62; 10,000 function calls 6.8, 48, 26, 121; match 5,000 files 10 times 33, 60, 41, 46; 200 command substitutions 1.1, 12, 83, 68; 40 two-program pipelines 36, 42, 47, 53; start 100 programs 46, 52, 65, 74">
 </picture>
 
 Eight jobs all four shells can do, each written in that shell's own syntax.
-wolysh is quickest at five on Linux and four on a Mac.
+wolysh is quickest at all eight on Linux. This is the code in this repository,
+which is newer than release 0.9.0.
 
-fish wins command substitution, because it runs `$(echo hi)` without starting a
-process. It also starts programs quicker and, on a Mac, runs pipelines quicker.
-Bash and zsh reach your first command sooner on Linux: 2.4 and 3.1 ms, against
-8.6. On a Mac, wolysh and Bash tie there.
+On a Mac it is quickest at six. The other two are close: fish starts programs
+just as fast, and pipelines are 5% apart.
 
 <details>
 <summary><b>The same jobs on a Mac</b> (Apple silicon)</summary>
@@ -98,7 +97,7 @@ Bash and zsh reach your first command sooner on Linux: 2.4 and 3.1 ms, against
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/benchmarks-macos-dark.svg">
-  <img src="assets/benchmarks-macos-light.svg" alt="Bar charts of eight jobs in four shells on a Mac, in milliseconds, in the order wolysh, fish, Bash, zsh: start and exit 6.6, 10, 14, 9.9; open a terminal and run a command 11, 27, 11, 15; a 20,000-step loop 40, 107, 77, 79; 10,000 function calls 30, 64, 56, 110; match 5,000 files 10 times 47, 83, 86, 91; 200 command substitutions 135, 16, 186, 165; 40 two-program pipelines 152, 130, 154, 176; start 100 programs 321, 257, 365, 330">
+  <img src="assets/benchmarks-macos-light.svg" alt="Bar charts of eight jobs in four shells on a Mac, in milliseconds, in the order wolysh, fish, Bash, zsh: start and exit 3.1, 5.3, 7.1, 5.0; open a terminal and run a command 3.8, 19, 7.5, 11; a 20,000-step loop 14, 64, 48, 47; 10,000 function calls 9.8, 41, 33, 60; match 5,000 files 10 times 32, 56, 64, 68; 200 command substitutions 3.4, 10, 108, 86; 40 two-program pipelines 65, 68, 86, 90; start 100 programs 154, 155, 215, 209">
 </picture>
 
 </details>

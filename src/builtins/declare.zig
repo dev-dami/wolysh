@@ -12,7 +12,9 @@ const Ctx = @import("../exec/builtin.zig").Ctx;
 const shellmod = @import("../shell/shell.zig");
 const value = @import("../base/value.zig");
 const arrays = @import("../shell/arrays.zig");
+const shadow = @import("../shell/shell/shadow.zig");
 const compound = @import("../base/compound.zig");
+const sort = @import("../base/sort.zig");
 
 const Shell = shellmod.Shell;
 const Value = value.Value;
@@ -106,7 +108,8 @@ fn run(ctx: Ctx, is_local: bool) u8 {
 
     var status: u8 = 0;
     for (names) |arg| {
-        declareOne(ctx, arg, opts, is_local) catch |err| {
+        const done = if (opts.global) declareGlobal(ctx, arg, opts, is_local) else declareOne(ctx, arg, opts, is_local);
+        done catch |err| {
             status = failed(ctx, arg, err);
         };
     }
@@ -146,9 +149,19 @@ fn parseSpec(arg: []const u8) Spec {
     return spec;
 }
 
+/// `declare -g` in a function sets the global, not the `local` or the
+/// `x=1 f` that hides it, as Bash does.
+fn declareGlobal(ctx: Ctx, arg: []const u8, opts: Options, is_local: bool) !void {
+    const sh = ctx.sh;
+    const name = parseSpec(arg).name;
+    const global = if (sh.isNameref(name)) null else try shadow.Global.enter(sh, sh.scratch(), name);
+    const done = declareOne(ctx, arg, opts, is_local);
+    if (global) |under| try under.leave(sh, name);
+    return done;
+}
+
 fn declareOne(ctx: Ctx, arg: []const u8, opts: Options, is_local: bool) !void {
     const sh = ctx.sh;
-    const arena = sh.scratch();
     const spec = parseSpec(arg);
     if (!validName(spec.name) or (spec.list and spec.subscript != null)) {
         ctx.errFmt("wsh: {s}: `{s}': not a valid identifier\n", .{ ctx.argv[0], arg[@intFromBool(spec.list)..] });
@@ -172,7 +185,38 @@ fn declareOne(ctx: Ctx, arg: []const u8, opts: Options, is_local: bool) !void {
         return;
     }
 
-    // Type conversions, which bash allows only towards an indexed array.
+    try convertType(ctx, name, opts);
+
+    var attrs = sh.getAttrs(name);
+    if (opts.integer) |on| attrs.integer = on;
+    if (opts.lower) |on| attrs.lower = on;
+    if (opts.upper) |on| attrs.upper = on;
+    if (opts.lower == true) attrs.upper = false;
+    if (opts.upper == true) attrs.lower = false;
+    try sh.setAttrs(name, attrs);
+
+    if (spec.assigned) |text| {
+        try assignValue(sh, spec, opts, attrs, text);
+    } else if (sh.vars.get(name) == null and sh.getEnv(name) == null) {
+        // Declared but unset, which `declare -p` still reports.
+        try sh.setVar(name, .none);
+    }
+
+    if (opts.exported) |on| {
+        if (!on) {
+            _ = sh.unsetEnv(name);
+        } else if (current(sh, name)) |v| {
+            if (v != .none) try sh.setEnv(name, try v.renderAlloc(sh.scratch()));
+        }
+    }
+    if (opts.readonly) try sh.markReadonly(name);
+}
+
+/// `-a` and `-A` turn a scalar into an array holding it as element 0, which
+/// bash allows only towards an indexed array.
+fn convertType(ctx: Ctx, name: []const u8, opts: Options) !void {
+    const sh = ctx.sh;
+    const arena = sh.scratch();
     const existing = sh.vars.get(name);
     if (opts.assoc) {
         if (existing) |v| {
@@ -199,42 +243,26 @@ fn declareOne(ctx: Ctx, arg: []const u8, opts: Options, is_local: bool) !void {
             try sh.setVar(name, .{ .list = items });
         }
     }
+}
 
-    var attrs = sh.getAttrs(name);
-    if (opts.integer) |on| attrs.integer = on;
-    if (opts.lower) |on| attrs.lower = on;
-    if (opts.upper) |on| attrs.upper = on;
-    if (opts.lower == true) attrs.upper = false;
-    if (opts.upper == true) attrs.lower = false;
-    try sh.setAttrs(name, attrs);
-
-    if (spec.assigned) |text| {
-        const stored = sh.vars.get(name);
-        const is_array = if (stored) |v| v == .list or v == .map else false;
-        if (spec.list) {
-            const kind: arrays.Kind = if (opts.assoc) .assoc else if (opts.indexed) .indexed else .auto;
-            try arrays.assignCompound(sh, arena, name, text, spec.append, kind);
-        } else if (spec.subscript) |subscript| {
-            try arrays.assignElement(sh, arena, name, subscript, text, spec.append);
-        } else if (is_array) {
-            try arrays.assignElement(sh, arena, name, "0", text, spec.append);
-        } else {
-            const old: ?Value = if (spec.append) current(sh, name) else null;
-            try sh.setVar(name, try arrays.combine(sh, arena, attrs, old, text, spec.append));
-        }
-    } else if (sh.vars.get(name) == null and sh.getEnv(name) == null) {
-        // Declared but unset, which `declare -p` still reports.
-        try sh.setVar(name, .none);
+/// The `=value` part: a compound `(a b)`, one element `name[i]=v`, element 0
+/// of an array, or a plain scalar.
+fn assignValue(sh: *Shell, spec: Spec, opts: Options, attrs: Shell.Attrs, text: []const u8) !void {
+    const arena = sh.scratch();
+    const name = spec.name;
+    const stored = sh.vars.get(name);
+    const is_array = if (stored) |v| v == .list or v == .map else false;
+    if (spec.list) {
+        const kind: arrays.Kind = if (opts.assoc) .assoc else if (opts.indexed) .indexed else .auto;
+        try arrays.assignCompound(sh, arena, name, text, spec.append, kind);
+    } else if (spec.subscript) |subscript| {
+        try arrays.assignElement(sh, arena, name, subscript, text, spec.append);
+    } else if (is_array) {
+        try arrays.assignElement(sh, arena, name, "0", text, spec.append);
+    } else {
+        const old: ?Value = if (spec.append) current(sh, name) else null;
+        try sh.setVar(name, try arrays.combine(sh, arena, attrs, old, text, spec.append));
     }
-
-    if (opts.exported) |on| {
-        if (!on) {
-            _ = sh.unsetEnv(name);
-        } else if (current(sh, name)) |v| {
-            if (v != .none) try sh.setEnv(name, try v.renderAlloc(arena));
-        }
-    }
-    if (opts.readonly) try sh.markReadonly(name);
 }
 
 /// `declare -n name[=target]` makes `name` another name for `target`;
@@ -357,7 +385,7 @@ fn printVariables(ctx: Ctx, names: []const []const u8, opts: Options) u8 {
     while (env.next()) |entry| {
         if (!sh.vars.contains(entry.key_ptr.*)) all.append(arena, entry.key_ptr.*) catch return 1;
     }
-    std.mem.sort([]const u8, all.items, {}, lessThan);
+    sort.strings(all.items);
     for (all.items) |name| {
         if (opts.filters() and !matches(sh, name, opts)) continue;
         const line = (arrays.describe(sh, arena, name) catch return 1) orelse continue;
@@ -388,7 +416,7 @@ fn printFunctions(ctx: Ctx, names: []const []const u8, names_only: bool) u8 {
         var all: std.ArrayList([]const u8) = .empty;
         var it = sh.funcs.iterator();
         while (it.next()) |entry| all.append(sh.scratch(), entry.key_ptr.*) catch return 1;
-        std.mem.sort([]const u8, all.items, {}, lessThan);
+        sort.strings(all.items);
         for (all.items) |name| printFunction(ctx, name, names_only);
         return 0;
     }
@@ -411,10 +439,6 @@ fn printFunction(ctx: Ctx, name: []const u8, names_only: bool) void {
     const source = ctx.sh.getFunc(name) orelse return;
     ctx.out(source);
     if (source.len == 0 or source[source.len - 1] != '\n') ctx.out("\n");
-}
-
-fn lessThan(_: void, a: []const u8, b: []const u8) bool {
-    return std.mem.lessThan(u8, a, b);
 }
 
 const testing = std.testing;

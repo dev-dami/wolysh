@@ -70,6 +70,102 @@ class CoreCompatTests(unittest.TestCase):
             "WSH_CORE_INHERITED=changed; /bin/sh -c 'echo $WSH_CORE_INHERITED'", "changed\n", env=env
         )
 
+    def test_declare_g_sets_the_global_under_a_local_or_a_prefix_assignment(self):
+        # Bash 5.2 output.
+        for command, expected in [
+            ('x=0; x=1 eval "declare -g x=3"; echo "[$x]"', '[3]\n'),
+            ('x=1 eval "declare -g x=3"; echo "[$x]"', '[3]\n'),
+            ('f(){ local x=1; declare -g x=3; }; f; echo "[$x]"', '[3]\n'),
+            ('f(){ local x=1; declare -g x=3; echo $x; }; x=0; f; echo "[$x]"', '1\n[3]\n'),
+            ('f(){ g; echo f $x; }; g(){ local x=1; declare -g x=3; }; x=0; f; echo "[$x]"', 'f 3\n[3]\n'),
+            ('f(){ g; }; g(){ declare -g x=3; }; x=1 y=2 f; echo "[$x][$y]"', '[3][]\n'),
+            ('f(){ declare -ga x=(a b); }; x=1 f; echo "[${x[*]}]"', '[a b]\n'),
+            ('f(){ declare -gi x=3+4; }; x=1 f; echo "[$x]"', '[7]\n'),
+            ('f(){ local x=1; g; echo $x; }; g(){ local x=2; declare -g x=3; echo $x; }; x=0; f; echo "[$x]"', '2\n1\n[3]\n'),
+            ('f(){ local x=1; x=2 g; echo $x; }; g(){ declare -g x=3; echo $x; }; x=0; x=9 f; echo "[$x]"', '2\n1\n[3]\n'),
+            ('f(){ local -i x=1; declare -g x=3+4; x=2+2; echo $x; }; f; echo "[$x]"; x=1+1; echo $x', '4\n[3+4]\n1+1\n'),
+            ('f(){ local x=1; declare -gi x=3+4; x=2+2; echo $x; }; f; echo "[$x]"; x=1+1; echo $x', '2+2\n[7]\n2\n'),
+            ('f(){ local x=1; declare -gA x=([a]=1 [b]=2); echo $x; }; f; echo "${x[a]}${x[b]}"', '1\n12\n'),
+            ('f(){ local x=1; declare -g x; echo $x; }; x=7; f; echo "[$x]"', '1\n[7]\n'),
+            ('f(){ local x=1; declare -g x+=b; }; x=a; f; echo "[$x]"', '[ab]\n'),
+            ('f(){ local IFS=:; declare -g IFS=,; }; f; a="1,2"; echo $a', '1 2\n'),
+            ('f(){ declare -g y=5; }; f; echo $y', '5\n'),
+            ('f(){ local a=(1 2); declare -g a=(3 4 5); echo ${a[@]}; }; f; echo ${a[@]}', '1 2\n3 4 5\n'),
+        ]:
+            with self.subTest(command=command):
+                self.assert_output(command, expected)
+
+    def test_command_and_builtin_run_the_words_that_run_shell_code(self):
+        # Bash 5.2 output.
+        for command, expected in [
+            ('x=1 command eval \'echo $x\'; echo "[$x]"', '1\n[]\n'),
+            ('command eval "echo hi"', 'hi\n'),
+            ('command . /dev/null; echo $?', '0\n'),
+            ('f(){ command return 3; echo no; }; f; echo $?', '3\n'),
+            ('f(){ builtin return 3; echo no; }; f; echo $?', '3\n'),
+            ('for i in 1 2; do command break; done; echo $i', '1\n'),
+            ('for i in 1 2 3; do for j in 1 2; do builtin break 2; done; done; echo $i$j', '11\n'),
+            ('for i in 1 2; do builtin continue; echo no; done; echo $i', '2\n'),
+            ('r=return; f(){ $r 4; echo no; }; f; echo $?', '4\n'),
+            ('eval(){ echo mine; }; builtin eval "echo hi"; command eval "echo hey"; eval x', 'hi\nhey\nmine\n'),
+            ('b=builtin; $b eval "echo hi"', 'hi\n'),
+            ('builtin command eval "echo hi"', 'hi\n'),
+            ('command builtin source /dev/null; echo $?', '0\n'),
+            ('builtin -- echo hi', 'hi\n'),
+            ('builtin; echo $?', '0\n'),
+            ('command; echo $?', '0\n'),
+            ('command -p eval "echo p"', 'p\n'),
+            ('command -- eval "echo p"', 'p\n'),
+            ("builtin eval 'x=5'; echo $x", '5\n'),
+            ('echo a | command eval \'read v; echo "got $v"\'', 'got a\n'),
+            ("command eval 'echo out' >/dev/null; echo done", 'done\n'),
+            ('set -e; command eval false; echo no', ''),
+            ('set -e; command eval false || echo caught', 'caught\n'),
+            ('command(){ echo f "$@"; }; command eval 1', 'f eval 1\n'),
+            ('command -p command -p echo hi', 'hi\n'),
+            ('command exit 5', ''),
+            ("v=$(command eval 'echo sub'); echo $v", 'sub\n'),
+        ]:
+            with self.subTest(command=command):
+                done = subprocess.run([str(SHELL), "--no-config", "-c", command], capture_output=True, text=True,
+                                      stdin=subprocess.DEVNULL, timeout=10)
+                self.assertEqual(done.stdout, expected, done.stderr)
+
+    def test_a_variable_set_in_a_call_with_a_prefix_assignment_goes_with_it(self):
+        # Bash 5.2 output. A prefix assignment makes a variable of the call's
+        # own: what the call assigns to it is gone once the call returns.
+        for command, expected in [
+            ('f() { x=2; echo $x; }; x=1 f; echo "[$x]"', "2\n[]\n"),
+            ('f() { x=2; }; x=0; x=1 f; echo "[$x]"', "[0]\n"),
+            ('f() { x=2; }; export x=0; x=1 f; echo "[$x]"; env | grep ^x=', "[0]\nx=0\n"),
+            ('f() { x=2; }; x=1 f; echo "[$x]"; env | grep ^x=; echo ${x-unset}', "[]\nunset\n"),
+            ('f() { x=2; env | grep ^x=; }; x=1 f; env | grep ^x=; echo "[$x]"', "x=2\n[]\n"),
+            ('f() { x=2; }; declare -i y; x=1 f; echo "[$x]"', "[]\n"),
+            ('f() { x=2; g; echo "f $x"; }; g() { x=3; echo "g $x"; }; x=1 f; echo "[$x]"', "g 3\nf 3\n[]\n"),
+            ('f() { x=2 g; echo "f $x"; }; g() { x=3; echo "g $x"; }; x=1 f; echo "[$x]"', "g 3\nf 1\n[]\n"),
+            ('f() { x=2 g; echo "f $x"; }; g() { x=3; echo "g $x"; }; x=0; x=1 f; echo "[$x]"', "g 3\nf 1\n[0]\n"),
+            ('x=1 eval "x=2"; echo "[$x]"', "[]\n"),
+            ('x=0; x=1 eval "x=2"; echo "[$x]"', "[0]\n"),
+            ('f() { x=2; }; x=1 f; x=3 f; echo "[$x]"', "[]\n"),
+            ('f() { x+=2; echo $x; }; x=1 f; echo "[$x]"', "12\n[]\n"),
+            ('f() { read x <<< 7; }; x=1 f; echo "[$x]"', "[]\n"),
+            ('f() { for x in a b; do :; done; }; x=1 f; echo "[$x]"', "[]\n"),
+            ('f() { x=2; return 3; }; x=1 f; echo "[$x] $?"', "[] 3\n"),
+            ('f() { y=2; x=3; }; x=1 y=1 f; echo "[$x][$y]"', "[][]\n"),
+            ('f() { echo "in [$x]"; x=2; }; x=1 f; f; echo "[$x]"', "in [1]\nin []\n[2]\n"),
+            ('f() { x=2; }; x=1 f; declare -p x 2>&1 | grep -c "not found"', "1\n"),
+            ('f() { x=1 g; echo "in [$x]"; }; g() { x=2; }; f; echo "[$x]"', "in []\n[]\n"),
+            ('f() { x=1 g; echo "in [$x]"; }; g() { x=2; }; x=0; f; echo "[$x]"', "in [0]\n[0]\n"),
+            ('f() { local x=9; x=1 g; echo "in [$x]"; }; g() { x=2; }; f; echo "[$x]"', "in [9]\n[]\n"),
+            ('f() { x[1]=2; echo ${x[@]}; }; x=1 f; echo "[${x[@]}]"', "1 2\n[]\n"),
+            ('f() { x=2; }; x= f; echo "[$x]-${x-u}"', "[]-u\n"),
+            ('f() { local x; x=5; echo "in $x"; }; x=1 f; echo "[$x]"', "in 5\n[]\n"),
+            ('f() { unset x; echo "in [$x]"; }; x=1 f; echo "[$x]"', "in []\n[]\n"),
+            ('f() { x=2; }; x=1 f | cat; echo "[$x]"', "[]\n"),
+        ]:
+            with self.subTest(command=command):
+                self.assert_output(command, expected)
+
     def test_unset_removes_variable_and_environment_entry(self):
         self.assert_output('x=1; unset x; echo "[$x]"', "[]\n")
         self.assert_output(
@@ -91,8 +187,88 @@ class CoreCompatTests(unittest.TestCase):
         result = run_shell("unset -z x")
         self.assertEqual(result.returncode, 2)
 
+    def test_deep_nesting_is_a_syntax_error_not_a_crash(self):
+        # Bash has no such limit, but a shell that overflows its stack on
+        # hostile input is worse; real scripts nest a few dozen levels at most.
+        for opening, closing in (("(", ""), ("{ ", ""), ("if a; then ", ""), ("while a; do ", ""), ("case a in a) ", ""), ("f() { ", "")):
+            result = run_shell(opening * 10000 + closing)
+            self.assertEqual(result.returncode, 2, opening)
+            self.assertIn(b"nested too deeply", result.stderr)
+        for expression in ("(" * 20000, "-" * 20000 + "1", "not " * 20000 + "1"):
+            result = run_shell("let x = " + expression)
+            self.assertEqual(result.returncode, 2, expression[:4])
+        result = run_shell("echo " + "${a:-" * 15000 + "x" + "}" * 15000)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn(b"nested too deeply", result.stderr)
+        self.assert_output("echo " + "${a:-" * 50 + "x" + "}" * 50, "x\n")
+        # A long elif chain is a list, not nesting.
+        chain = "if false; then :; " + "".join(f"elif [ $x = {i} ]; then echo {i}; " for i in range(300)) + "fi"
+        self.assert_output("x=299; " + chain, "299\n")
+
+    def test_long_elif_chain_runs_like_bash(self):
+        # The chain is walked in a loop, so thousands of branches cost no stack.
+        # Bash's own parser stops near 2,500 branches, so only 2,000 are compared
+        # with it; wsh must also take the last of 20,000.
+        def chain(n):
+            return "x=%d\nif [ $x = a ]; then echo no\n%s else echo none\nfi\necho done\n" % (
+                n - 1,
+                "".join(f"elif [ $x = {i} ]; then echo took {i}\n" for i in range(n)),
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = pathlib.Path(tmp) / "chain.sh"
+            for n, compare in ((2000, True), (20000, False)):
+                path.write_text(chain(n))
+                got = subprocess.run([str(SHELL), "--no-config", str(path)], capture_output=True, timeout=60, check=False)
+                want = f"took {n - 1}\ndone\n".encode()
+                if compare:
+                    bash = subprocess.run(["bash", str(path)], capture_output=True, timeout=60, check=False)
+                    self.assertEqual(bash.stdout, want)
+                self.assertEqual((got.returncode, got.stdout), (0, want), got.stderr[:200])
+
+    def test_elif_keeps_line_traps_and_errexit_like_bash(self):
+        scripts = (
+            # $LINENO and $BASH_COMMAND inside elif conditions and bodies.
+            "if false; then :\nelif echo \"c $LINENO\"; false\nthen :\nelif echo \"d $LINENO\"\nthen echo \"b $LINENO $BASH_COMMAND\"\nfi",
+            # DEBUG fires for the condition commands, not for the `if` itself.
+            "trap 'echo debug $LINENO $BASH_COMMAND' DEBUG\nif false\nthen :\nelif true\nthen :\nelif false\nthen :\nfi",
+            # ERR does not fire for a failing condition, but does for a failing body.
+            "trap 'echo err $LINENO' ERR\nif false; then :\nelif false; then :\nelif true; then false\nfi\necho after",
+            # errexit ignores a failing condition and stops at a failing body.
+            "set -e\nif false; then :\nelif false; then :\nelif true; then echo in; false; echo no\nfi\necho no",
+            # A hand-written `else if` keeps its own statement.
+            "trap 'echo debug $LINENO' DEBUG\nif false; then :\nelse\n if true; then :; fi\nfi",
+            "if false; then :; elif false; then :; else echo else $LINENO; fi",
+            "if false; then :; elif ! true; then :; fi; echo $?",
+        )
+        for script in scripts:
+            want = subprocess.run(["bash", "-c", script], capture_output=True, timeout=10, check=False)
+            got = run_shell(script)
+            self.assertEqual((got.returncode, got.stdout), (want.returncode, want.stdout), script)
+
     def test_function_can_unset_itself_while_running(self):
         self.assert_output("fn once() { unset -f once; echo still running }; once; once || echo gone", "still running\ngone\n")
+
+    def test_repeated_function_calls_match_bash(self):
+        for script in (
+            # Redefinition from inside the body, seen by the next call only.
+            "f() { f() { echo new $1; }; echo old $1; }; f 1; f 2; f 3",
+            "f() { unset -f f; f() { echo b; }; f; echo a; }; f; f",
+            "f() {\n echo $LINENO\n echo $LINENO\n}\nf; f",
+            "f() {\n echo $LINENO\n}\nf\n\n\nf() {\n echo $LINENO\n}\nf",
+            "f() { [ $1 = 0 ] || { f $(($1 - 1)); echo $1; }; }; f 3; f 2",
+            # The RETURN trap runs after the body has unset the function.
+            "set -T; f() { trap 'echo ret $1' RETURN; unset -f f; echo body; }; f x",
+            "f() { echo hi; }; f; export -f f; bash -c f; unset -f f; bash -c 'f 2>/dev/null; echo $?'",
+            "f() { cat <<E\n$1\nE\n}; f a; f b",
+            "f() { for i in 1 2; do [ $i = 2 ] && return 3; done; }; f; echo $?; f; echo $?",
+        ):
+            with self.subTest(script=script):
+                bash = subprocess.run(["bash", "-c", script], capture_output=True, timeout=10, check=False)
+                self.assert_output(script, bash.stdout.decode())
+
+    def test_declare_f_prints_the_source_after_a_call(self):
+        self.assert_output("f() { echo hi; }; declare -f f; f; declare -f f", "f() { echo hi; }\nhi\nf() { echo hi; }\n")
 
     def test_large_variable_does_not_break_external_commands(self):
         result = run_shell("big=$(head -c 300000 /dev/zero | tr '\\0' a); /bin/echo ok; echo ${#big}")
@@ -436,6 +612,132 @@ class CoreCompatTests(unittest.TestCase):
                 self.assertEqual(result.stdout, b"1\n")
                 self.assertEqual(result.stderr.decode(), f"wsh: not a number: '{operand}'\n")
         self.assert_output("let total = 0; for n in 1 2 3 { let total = total + n }; echo $total", "6\n")
+
+    # --- command substitution without a process --------------------------------
+
+    def test_substitutions_of_printing_builtins_match_bash(self):
+        # Those that only print run in the shell itself; the rest must not.
+        setup = "v='a  b'; star='*'; n=1; set -- one 'two  three'; "
+        for command in (
+            'x=$(echo hi); echo "[$x]$?"',
+            'x=$(false); echo "$?"; x=$(false || echo "$?"); echo "$x"',
+            'x=$(true && echo a; false && echo b || printf c); echo "$x$?"',
+            'x=$(printf "a\\n\\n\\n"); echo "[$x]"',
+            'echo $(echo "$v" $v ${v}) "$(echo "$2" $2 $# "$star")"',
+            "x=$(printf '%s|%03d' \"$v\" $n); echo \"$x\"",
+            'cd /; echo "$(pwd)" $(pwd -P)',
+            'x=$(echo $star); [ "$x" != "*" ] && echo listed',
+            'x=$(printf -v n 5; echo "$n"); echo "$x $n"',
+            'x=$(echo ${new=1}); echo "$x[$new]"',
+            'x=$(n=9; echo "$n"; exit 4); echo "$x $? $n"',
+            'x=$(cd /; pwd); [ "$PWD" = / ] || echo "$x"',
+            'echo() { printf "f:%s" "$1"; }; x=$(echo hi); echo "$x"',
+            'set -u; x=$(echo "$nope" 2>/dev/null); echo "after[$x]"',
+            'set -e; x=$(false; echo on); echo "$x"',
+            'set -e; x=$(echo a; false); echo unreached',
+            'set -e; shopt -s inherit_errexit; x=$(false; echo on); echo unreached',
+            'set -E; trap "printf E" ERR; x=$(false; echo a); echo "$x"',
+            'trap "printf D" DEBUG; x=$(echo a; echo b); trap - DEBUG; echo "$x"',
+            'false | true; x=$(echo a); echo "${PIPESTATUS[@]}"',
+            'declare -A m; declare -n r="arr[n=7]"; arr=(x); x=$(echo $r); echo "$n"',
+            'RANDOM=5; a=$RANDOM; RANDOM=5; x=$(echo $RANDOM); [ $a = $RANDOM ] && echo same',
+            'x=$(printf "%d" zz 2>/dev/null); echo "$x $?"',
+            'x=$(echo "$(echo "$(echo deep)")"); echo $x',
+            'exec 1>&-; x=$(echo quiet); echo "$x" >&2',
+        ):
+            with self.subTest(command=command):
+                expected = subprocess.run(
+                    ["bash", "-c", setup + command], cwd=ROOT, capture_output=True, timeout=10
+                )
+                result = run_shell(setup + command)
+                self.assertEqual(
+                    (result.stdout, result.returncode), (expected.stdout, expected.returncode)
+                )
+                if "exec" in command:
+                    self.assertEqual(result.stderr, expected.stderr)
+
+
+class SmallStackTests(unittest.TestCase):
+    """The shell starts and runs ordinary commands under `ulimit -s 64`, as
+    Bash does: no large buffer may live on the stack."""
+
+    CHAIN = "f() { [ $1 -gt 0 ] && f $(($1-1)) || echo end; }; f %d"
+    REFUSED = "wsh: maximum function call depth reached\n"
+
+    def run_small(self, command, kib=64):
+        import resource
+
+        def limit():
+            resource.setrlimit(resource.RLIMIT_STACK, (kib * 1024, kib * 1024))
+
+        return subprocess.run(
+            [str(SHELL), "--no-config", "-c", command], preexec_fn=limit,
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=10,
+            # The environment is on the stack too, so its size must not vary.
+            env={"PATH": os.environ["PATH"][:1024]},
+        )
+
+    def test_ordinary_commands_run(self):
+        for command, expected in [
+            (":", ""),
+            ("for i in 1 2 3; do :; done; echo loop", "loop\n"),
+            ("f() { echo called; }; f", "called\n"),
+            ("echo $(echo sub)", "sub\n"),
+            ("f() { echo $1; }; f arg", "arg\n"),
+            ("f() { if [ $1 = x ]; then echo yes; fi; }; f x", "yes\n"),
+            ("echo $(/bin/echo forked)", "forked\n"),
+            ("echo a | cat", "a\n"),
+            ("/bin/echo external", "external\n"),
+        ]:
+            with self.subTest(command=command):
+                result = self.run_small(command)
+                self.assertEqual((result.returncode, result.stdout), (0, expected), result.stderr)
+
+    def test_a_hundred_calls_fit_in_a_megabyte(self):
+        result = self.run_small(self.CHAIN % 100, 1024)
+        self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "end\n", ""))
+
+    def test_the_call_limit_is_reached_under_the_usual_stack(self):
+        result = self.run_small(self.CHAIN % 255, 8192)
+        self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "end\n", ""))
+        result = self.run_small("f() { f; }; f; echo $?", 8192)
+        self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "1\n", self.REFUSED))
+
+    def test_nesting_past_a_small_stack_is_refused(self):
+        for kib in (64, 256, 1024):
+            for command in [
+                "f() { f; }; f; echo $?",
+                # Refused in the test of the `if`, the innermost call is 0.
+                "f() { if :; then for i in 1; do { f; }; done; fi; }; f; echo 1",
+                "f() { eval f; }; f; echo $?",
+                "x='eval \"$x\"'; eval \"$x\"; echo $?",
+            ]:
+                with self.subTest(kib=kib, command=command):
+                    result = self.run_small(command, kib)
+                    self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "1\n", self.REFUSED))
+
+    def test_a_command_substitution_runs_under_a_small_stack(self):
+        for command in [
+            "f() { echo hi; }; x=$(f); echo $x",
+            "f() { echo hi; }; echo $(f)",
+            "f() { echo hi; }; x=$(f | cat); echo $x",
+        ]:
+            with self.subTest(command=command):
+                result = self.run_small(command)
+                self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "hi\n", ""))
+
+    def test_a_very_small_stack_runs_or_refuses_cleanly(self):
+        for command in ["f() { echo $1; }; f 2", "for i in 1 2; do echo $i; done"]:
+            with self.subTest(command=command):
+                result = self.run_small(command, 32)
+                self.assertIn(result.returncode, (0, 1), result.stderr)
+                # The loop goes on after a refusal, so each round may report one.
+                self.assertEqual(result.stderr.replace(self.REFUSED, ""), "")
+                self.assertGreater(result.returncode + len(result.stdout), 0)
+
+    def test_a_lowered_limit_is_noticed(self):
+        result = self.run_small("f() { f; }; :; ulimit -s 256; f; echo $?", 8192)
+        self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "1\n", self.REFUSED))
 
 
 class Session:

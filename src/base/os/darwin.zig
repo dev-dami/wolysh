@@ -477,6 +477,9 @@ pub fn sigprocmask(how: u32, set: ?*const sigset_t, old: ?*sigset_t) usize {
 pub fn sigemptyset() sigset_t {
     return 0;
 }
+pub fn sigfillset() sigset_t {
+    return std.math.maxInt(sigset_t);
+}
 pub fn sigaddset(set: *sigset_t, sig: SIG) void {
     set.* |= @as(sigset_t, 1) << @intCast(@intFromEnum(sig) - 1);
 }

@@ -1,12 +1,15 @@
 #!/usr/bin/env python3
 """`set`, strict mode (errexit, pipefail, xtrace), traps and `exit`, checked
 against bash wherever both shells accept the same script."""
+import ctypes
 import os
 import pathlib
 import pty
+import re
 import select
 import shutil
 import signal
+import struct
 import subprocess
 import tempfile
 import time
@@ -315,6 +318,105 @@ class TrapTests(BashComparison):
         theirs = subprocess.run([BASH, "-c", f"trap '' CHLD; exec \"$0\" -c \"$1\"", BASH, inner],
                                 capture_output=True, timeout=10, check=False)
         self.assertEqual(ours.stdout, theirs.stdout)
+
+    def run_ignoring(self, shell, script, names="HUP INT QUIT USR1 PIPE TERM CHLD TSTP TTIN TTOU"):
+        return subprocess.run([BASH, "-c", f"trap '' {names}; exec \"$@\"", "x", *shell, "-c", script],
+                              stdin=subprocess.DEVNULL, capture_output=True, timeout=20, check=False)
+
+    def test_programs_keep_the_signals_the_shell_inherited_as_ignored(self):
+        # `nohup wsh script`: every way of starting a program passes them on.
+        look = "grep SigIgn /proc/self/status"
+        for script in (f"{look}; :", look, f"({look}; :)", f"{look} | cat", f"{look} & wait", f"x=$({look}); echo $x",
+                       f"exec {look}", f"trap - INT USR1 CHLD; {look}; :", f"trap 'echo hi' INT TERM USR1; {look}; :",
+                       f"trap 'echo hi' INT; ({look}; (exit 4); echo $?)"):
+            with self.subTest(script=script):
+                ours = self.run_ignoring([str(SHELL), "--no-config"], script)
+                self.assertEqual(ours.stdout, self.run_ignoring([BASH], script).stdout)
+
+    def test_a_script_cannot_trap_a_signal_it_inherited_as_ignored(self):
+        for script in ("trap 'echo hi' INT; trap -p; kill -INT $$; echo end", "trap '' INT; trap - INT; trap -p", "(trap 'echo hi' INT; sh -c 'kill -INT $PPID'; echo end)"):
+            with self.subTest(script=script):
+                ours = self.run_ignoring([str(SHELL), "--no-config"], script, "INT")
+                self.assertEqual(ours.stdout, self.run_ignoring([BASH], script, "INT").stdout)
+
+        # Bash itself dies here, though its programs still ignore the signal.
+        ours = self.run_ignoring([str(SHELL), "--no-config"], "trap - INT; trap -p; kill -INT $$; echo end", "INT")
+        self.assertEqual(ours.stdout, b"trap -- '' SIGINT\nend\n")
+
+    def test_a_program_survives_a_signal_the_shell_inherited_as_ignored(self):
+        # The same without /proc.
+        for name in ("HUP", "INT", "PIPE", "TERM", "TTOU"):
+            with self.subTest(signal=name):
+                done = self.run_ignoring([str(SHELL), "--no-config"], f"sh -c 'kill -{name} $$; echo survived'; :", name)
+                self.assertEqual(done.stdout, b"survived\n")
+
+    def interactive(self, shell, lines, ignored=()):
+        """What `shell -i` prints on a terminal for `lines`, typed one at a time."""
+        pid, terminal = pty.fork()
+        if pid == 0:
+            for name in ignored:
+                signal.signal(name, signal.SIG_IGN)
+            os.execvpe(shell[0], [*shell, "-i"], {**os.environ, "TERM": "dumb", "PS1": "$ "})
+        output = b""
+        try:
+            for number, line in enumerate([*lines, ""]):
+                # The typed text shows `$((`, so only the output has the mark.
+                os.write(terminal, f"{line}\recho mark$(({number}+100))\r".encode())
+                deadline = time.monotonic() + 15
+                while b"mark%d" % (number + 100) not in output:
+                    self.assertLess(time.monotonic(), deadline, output)
+                    if select.select([terminal], [], [], 0.1)[0]:
+                        output += os.read(terminal, 65536)
+        finally:
+            os.kill(pid, signal.SIGKILL)
+            os.close(terminal)
+            os.waitpid(pid, 0)
+        return output
+
+    def test_an_interactive_shell_passes_on_all_but_the_stop_signals(self):
+        # Its programs must be able to stop, so Bash resets those three.
+        ignored = (signal.SIGHUP, signal.SIGINT, signal.SIGQUIT, signal.SIGUSR1, signal.SIGPIPE, signal.SIGTERM,
+                   signal.SIGTSTP, signal.SIGTTIN, signal.SIGTTOU)
+        # Bash lists the signals that were ignored when it started.
+        look = f"{BASH} --norc --noprofile -c trap"
+        for lines in ([look], [f"({look}; :)"], ["trap - INT USR1", look], ["trap 'echo hi' INT USR1", look, f"({look}; :)"]):
+            with self.subTest(lines=lines):
+                masks = [re.findall(rb"trap -- '' (\w+)", self.interactive(shell, lines, ignored))
+                         for shell in ([str(SHELL), "--no-config"], [BASH, "--norc", "--noprofile"])]
+                self.assertTrue(masks[0])
+                self.assertEqual(masks[0], masks[1])
+
+    def test_a_background_exec_failure_is_reported_under_tostop(self):
+        with tempfile.TemporaryDirectory() as workdir:
+            script = pathlib.Path(workdir) / "bad"
+            script.write_text("#!/no/such/interpreter\n")
+            script.chmod(0o755)
+            output = self.interactive([str(SHELL), "--no-config"], ["stty tostop", f"{script} &", "wait"])
+        self.assertIn(b"bad interpreter", output)
+
+    @unittest.skipUnless(os.uname().sysname == "Linux" and os.uname().machine == "x86_64", "x86_64 seccomp filter")
+    def test_programs_start_where_sharing_memory_is_refused(self):
+        # A sandbox may refuse clone(CLONE_VM) and allow fork.
+        def refuse_shared_memory():
+            code = b"".join(struct.pack("HBBI", *step) for step in (
+                (0x20, 0, 0, 0),  # the system call number
+                (0x15, 0, 3, 56),  # clone, or allow
+                (0x20, 0, 0, 16),  # its flags
+                (0x45, 0, 1, 0x100),  # CLONE_VM, or allow
+                (0x06, 0, 0, 0x50001),  # EPERM
+                (0x06, 0, 0, 0x7FFF0000),  # allow
+            ))
+            steps = ctypes.create_string_buffer(code)
+            program = ctypes.create_string_buffer(struct.pack("HxxxxxxQ", 6, ctypes.addressof(steps)))
+            libc = ctypes.CDLL(None)
+            if libc.prctl(38, 1, 0, 0, 0) or libc.prctl(22, 2, program, 0, 0):
+                os._exit(99)
+
+        done = subprocess.run([str(SHELL), "--no-config", "-c", "/bin/echo a | /bin/cat; /bin/echo b; :"],
+                              preexec_fn=refuse_shared_memory, capture_output=True, timeout=10, check=False)
+        if done.returncode == 99:
+            self.skipTest("no seccomp here")
+        self.assertEqual((done.stdout, done.stderr), (b"a\nb\n", b""))
 
     def test_an_interactive_shell_survives_a_failed_exec_with_chld_ignored(self):
         # Bash itself loses the status here; wsh keeps reading statuses.

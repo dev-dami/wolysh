@@ -234,7 +234,7 @@ pub fn enterSubshell(sh: *Shell) void {
         };
         if (handler.len == 0) continue;
         dropTrap(sh, sig);
-        proc.installHandler(@enumFromInt(sig), linux.SIG.DFL);
+        proc.installHandler(@enumFromInt(sig), proc.untrappedHandler(@enumFromInt(sig)));
     }
     fatal_caught = 0;
     dropTrap(sh, Shell.exit_trap);

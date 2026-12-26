@@ -27,6 +27,7 @@ const atomic_file = @import("../base/atomic_file.zig");
 const history = @import("history.zig");
 const timed_lock = @import("../base/timed_lock.zig");
 const strict = @import("strict.zig");
+const sort = @import("../base/sort.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -87,7 +88,7 @@ fn unescape(arena: Allocator, text: []const u8) Allocator.Error![]const u8 {
     return out.items;
 }
 
-fn lessThan(_: void, a: Entry, b: Entry) bool {
+fn lessThan(a: Entry, b: Entry) bool {
     return std.mem.lessThan(u8, a.name, b.name);
 }
 
@@ -120,7 +121,7 @@ pub fn parse(arena: Allocator, data: []const u8) Allocator.Error![]Entry {
 
 /// The file's text for `entries`, sorted by name.
 pub fn serialize(arena: Allocator, entries: []Entry) Allocator.Error![]const u8 {
-    std.mem.sort(Entry, entries, {}, lessThan);
+    sort.stable(Entry, arena, entries, lessThan);
     var out: std.ArrayList(u8) = .empty;
     try out.appendSlice(arena, "# wsh universal variables: FLAG<TAB>NAME<TAB>VALUE. Edit with `universal`.\n");
     for (entries) |e| {
@@ -326,13 +327,17 @@ fn readFailure(err: ReadError) StoreError {
 var lock_fd: i32 = -1;
 var lock_depth: u32 = 0;
 
-/// How long a writer waits for another shell's lock before giving up, so a
-/// stuck holder cannot hang this shell. The wait is in the kernel (see
-/// `timed_lock.zig`), so the waiter is woken on unlock instead of racing a
-/// shell that releases and re-takes the lock in a burst of writes. The bound
-/// is generous for the same reason: a burst of fsynced writes on a loaded
-/// machine holds the lock for a long time in total.
+/// How long a writer waits for another shell's lock before it asks whether
+/// anyone is getting through, so a stuck holder cannot hang this shell. The
+/// wait is in the kernel (see `timed_lock.zig`), so the waiter is woken on
+/// unlock instead of racing a shell that releases and re-takes the lock in a
+/// burst of writes. Even so, with many shells saving at once on a busy disk a
+/// waiter can be passed over for longer than this. So when the wait ends and
+/// the store file has changed meanwhile (every save replaces it), others are
+/// making progress and the wait starts again; it gives up only after a whole
+/// wait with the store untouched, or after `lock_cap_ms` in all.
 const lock_wait_ms = 8000;
+const lock_cap_ms = 60_000;
 
 /// Held while the store is read, changed and written back, so concurrent
 /// shells do not lose each other's changes.
@@ -366,7 +371,7 @@ pub fn lockFailure(arena: Allocator) []const u8 {
 }
 
 /// Takes an exclusive `flock` on a lock file beside the store. Never blocks
-/// for long: when another shell holds it, it waits in the kernel up to `lock_wait_ms`,
+/// for long: when another shell holds it, it waits in the kernel (see `lock_wait_ms`),
 /// then fails with `StoreBusy` so the caller reports an error and writes
 /// nothing. Any other failure (the lock file cannot be created, a permission
 /// or read-only error, `ENOLCK`) is not contention: it fails at once with
@@ -384,8 +389,12 @@ pub fn acquire(sh: *const Shell, arena: Allocator) error{ StoreBusy, LockUnavail
     const open_err = linux.errno(rc);
     if (open_err != .SUCCESS) return lockFailed("open the lock file", open_err);
     const fd: i32 = @intCast(rc);
+    const path_z = arena.dupeZ(u8, path) catch {
+        sys.closeFd(fd);
+        return lockFailed("allocate the store path", .NOMEM);
+    };
     // Ctrl-C ends the wait at once, as it interrupts any other builtin.
-    switch (timed_lock.lockExclusive(fd, lock_wait_ms, strict.interruptRequested)) {
+    switch (timed_lock.lockWhileProgress(fd, lock_wait_ms, lock_cap_ms, strict.interruptRequested, path_z.ptr)) {
         .acquired => {
             lock_fd = fd;
             lock_depth = 1;

@@ -7,6 +7,7 @@ const clock = @import("../../base/clock.zig");
 const atomic_file = @import("../../base/atomic_file.zig");
 const state = @import("../state.zig");
 const wire = @import("../wire.zig");
+const sort = @import("../../base/sort.zig");
 
 const linux = os.linux;
 const Context = state.Context;
@@ -150,8 +151,8 @@ pub fn loadAll(arena: std.mem.Allocator, runs: [:0]const u8) []Run {
         const run = load(arena, runs, name) orelse continue;
         list.append(arena, run) catch break;
     }
-    std.mem.sort(Run, list.items, {}, struct {
-        fn lessThan(_: void, a: Run, b: Run) bool {
+    sort.stable(Run, arena, list.items, struct {
+        fn lessThan(a: Run, b: Run) bool {
             if (a.meta.started_ms != b.meta.started_ms) return a.meta.started_ms < b.meta.started_ms;
             return std.mem.lessThan(u8, a.meta.name, b.meta.name);
         }
@@ -249,10 +250,6 @@ pub fn ttlMs(ctx: Context) i64 {
     return state.envSeconds(ctx.envp, "WSH_RUN_TTL", default_ttl_s) * 1000;
 }
 
-pub fn eql(a: []const u8, b: []const u8) bool {
-    return std.mem.eql(u8, a, b);
-}
-
 pub fn usageError(ctx: Context) u8 {
     ctx.err(usage);
     return 2;
@@ -262,14 +259,14 @@ pub fn usageError(ctx: Context) u8 {
 pub fn optionValue(args: []const []const u8, index: *usize, long: []const u8) ?[]const u8 {
     const arg = args[index.*];
     if (arg.len > long.len and std.mem.startsWith(u8, arg, long) and arg[long.len] == '=') return arg[long.len + 1 ..];
-    if (!eql(arg, long)) return null;
+    if (!std.mem.eql(u8, arg, long)) return null;
     if (index.* + 1 >= args.len) return null;
     index.* += 1;
     return args[index.*];
 }
 
 pub fn isOption(arg: []const u8, long: []const u8) bool {
-    return eql(arg, long) or (std.mem.startsWith(u8, arg, long) and arg.len > long.len and arg[long.len] == '=');
+    return std.mem.eql(u8, arg, long) or (std.mem.startsWith(u8, arg, long) and arg.len > long.len and arg[long.len] == '=');
 }
 
 /// The runs directory for a read-only command. Null when nothing was ever

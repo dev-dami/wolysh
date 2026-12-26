@@ -32,6 +32,7 @@ const decodeAnsiC = scan.decodeAnsiC;
 const findClosingDouble = scan.findClosingDouble;
 const findMatching = scan.findMatching;
 const findClosingBacktick = scan.findClosingBacktick;
+const runEnd = scan.runEnd;
 const max_brace_depth = brace.max_brace_depth;
 const max_brace_values = brace.max_brace_values;
 const BraceGroup = brace.BraceGroup;
@@ -81,16 +82,61 @@ pub fn expandWord(
     out: *std.ArrayList([]const u8),
 ) Error!void {
     var ex = Expander{ .sh = sh, .arena = arena, .out = out, .mode = .command_word };
-    try ex.scan(word);
+    if (simpleWord(word)) |simple| switch (simple) {
+        .literal => |text| return out.append(arena, try arena.dupe(u8, text)),
+        .variable => |v| {
+            const p = try ex.namedParam(v.name);
+            if (v.quoted) return out.append(arena, try arena.dupe(u8, p.text));
+            try ex.emitParam(p, false);
+        },
+    } else try ex.scan(word);
     try ex.flush();
 }
 
 /// Expands a word to exactly one value: no splitting, no globbing, no escape
 /// markers left behind.
 pub fn expandLiteral(sh: *shell.Shell, arena: std.mem.Allocator, word: []const u8) Error![]const u8 {
-    var ex = Expander{ .sh = sh, .arena = arena, .mode = .literal };
+    return expandValue(sh, arena, word, false);
+}
+
+fn expandValue(sh: *shell.Shell, arena: std.mem.Allocator, word: []const u8, assignment: bool) Error![]const u8 {
+    var ex = Expander{ .sh = sh, .arena = arena, .mode = .literal, .assignment = assignment };
+    if (simpleWord(word)) |simple| switch (simple) {
+        .literal => |text| return arena.dupe(u8, text),
+        .variable => |v| return arena.dupe(u8, (try ex.namedParam(v.name)).text),
+    };
     try ex.scan(word);
-    return arena.dupe(u8, ex.buf.items);
+    return ex.buf.items;
+}
+
+const SimpleWord = union(enum) {
+    literal: []const u8,
+    variable: struct { name: []const u8, quoted: bool },
+};
+
+/// Recognises a word that is only literal text, `$name` or `"$name"`, which
+/// needs none of the brace, tilde, quote and glob passes; null for any other.
+fn simpleWord(word: []const u8) ?SimpleWord {
+    if (word.len == 0) return null;
+    const last = word.len - 1;
+    if (word[0] == '\'' and last != 0) {
+        const inner = word[1..last];
+        return if (word[last] == '\'' and runEnd(inner, 0, "'") == inner.len) .{ .literal = inner } else null;
+    }
+    const quoted = word[0] == '"' and last != 0 and word[last] == '"';
+    const inner = if (quoted) word[1..last] else word;
+    if (inner.len > 1 and inner[0] == '$') {
+        const name = bareIdentifier(inner[1..]) orelse return null;
+        return .{ .variable = .{ .name = name, .quoted = quoted } };
+    }
+    const end = if (quoted)
+        runEnd(inner, 0, "\"\\$`")
+    else
+        // An extglob group needs a `(` and a bracket expression a `]`, so
+        // `[`, `!` and `+x` are literal. So is a lone `]`, which ends a test.
+        runEnd(word, 0, "~<>\\'\"$` \t\n\r{*?(]");
+    if (end == inner.len or (!quoted and word.len == 1 and word[0] == ']')) return .{ .literal = inner };
+    return null;
 }
 
 /// Expands a word to one glob pattern for `glob.matchSegment`: quoted parts
@@ -98,7 +144,7 @@ pub fn expandLiteral(sh: *shell.Shell, arena: std.mem.Allocator, word: []const u
 pub fn expandPattern(sh: *shell.Shell, arena: std.mem.Allocator, word: []const u8) Error![]const u8 {
     var ex = Expander{ .sh = sh, .arena = arena, .mode = .pattern };
     try ex.scan(word);
-    return arena.dupe(u8, ex.buf.items);
+    return ex.buf.items;
 }
 
 /// Expands the right side of `=~` to one extended regular expression in which
@@ -106,22 +152,20 @@ pub fn expandPattern(sh: *shell.Shell, arena: std.mem.Allocator, word: []const u
 pub fn expandRegex(sh: *shell.Shell, arena: std.mem.Allocator, word: []const u8) Error![]const u8 {
     var ex = Expander{ .sh = sh, .arena = arena, .mode = .regex };
     try ex.scan(word);
-    return arena.dupe(u8, ex.buf.items);
+    return ex.buf.items;
 }
 
 /// Expands the value of a `NAME=value` assignment to one value. Like
 /// `expandLiteral`, but `~` also expands after every unquoted `:`, so
 /// `PATH=~/bin:~/.local/bin` works.
 pub fn expandAssignment(sh: *shell.Shell, arena: std.mem.Allocator, word: []const u8) Error![]const u8 {
-    var ex = Expander{ .sh = sh, .arena = arena, .mode = .literal, .assignment = true };
-    try ex.scan(word);
-    return arena.dupe(u8, ex.buf.items);
+    return expandValue(sh, arena, word, true);
 }
 
 pub fn expandHereDoc(sh: *shell.Shell, arena: std.mem.Allocator, body: []const u8) Error![]const u8 {
     var ex = Expander{ .sh = sh, .arena = arena, .mode = .literal };
-    try ex.scanHereDoc(body);
-    return arena.dupe(u8, ex.buf.items);
+    try ex.scanQuoted(body, "$`\\");
+    return ex.buf.items;
 }
 
 /// Expands a whole command's words into a flat argument list.
@@ -219,6 +263,8 @@ fn bareIdentifier(word: []const u8) ?[]const u8 {
     return word;
 }
 
+const max_param_depth = 400;
+
 pub const Expander = struct {
     sh: *shell.Shell,
     arena: std.mem.Allocator,
@@ -233,6 +279,8 @@ pub const Expander = struct {
     brace_words: usize = 0,
     /// The whole word is an assignment value: `~` expands after each `:`.
     assignment: bool = false,
+    /// How many `${...}` groups the scan is inside, against `max_param_depth`.
+    param_depth: u16 = 0,
     /// Holds integers and option letters, which have a small fixed bound.
     scratch: [256]u8 = undefined,
     flag_buf: [8]u8 = undefined,
@@ -244,7 +292,7 @@ pub const Expander = struct {
     pub const appendSplitRaw = fields_mod.appendSplitRaw;
     pub const appendExpanded = fields_mod.appendExpanded;
     pub const closeField = fields_mod.closeField;
-    pub const ifsSpec = fields_mod.ifsSpec;
+    pub const separators = fields_mod.separators;
     pub const flush = fields_mod.flush;
 
     /// Prints `wsh: <what>: <subject>` to the shell's standard error.
@@ -272,19 +320,7 @@ pub const Expander = struct {
     }
 
     pub fn scanText(self: *Expander, word: []const u8) Error!void {
-        // A bare name that names a shell variable is a reference to it. The
-        // value becomes a single field: a language-level reference should not
-        // be split on whitespace or globbed.
-        if (self.bare_vars) {
-            if (bareIdentifier(word)) |name| {
-                // Stored variables only: `print UID` stays a word.
-                if (self.sh.vars.get(name)) |v| {
-                    try self.appendQuoted(try self.renderValue(v));
-                    try self.flush();
-                    return;
-                }
-            }
-        }
+        if (self.bare_vars and try self.scanBareVar(word)) return;
 
         var i: usize = 0;
         // Where an assignment value starts (`NAME=value`, including the
@@ -297,54 +333,9 @@ pub const Expander = struct {
         while (i < word.len) {
             const c = word[i];
             switch (c) {
-                '~' => {
-                    const at_prefix = i == 0 or if (value_start) |start|
-                        i == start or (i > start and word[i - 1] == ':')
-                    else
-                        false;
-                    if (at_prefix) {
-                        if (try self.expandTilde(word, i)) |next| {
-                            i = next;
-                            continue;
-                        }
-                    }
-                    try self.appendRaw("~");
-                    i += 1;
-                },
-                '<', '>' => {
-                    if (i + 1 < word.len and word[i + 1] == '(') {
-                        const close = findMatching(word, i + 1, '(', ')') orelse return Error.UnterminatedSubstitution;
-                        const path = self.openProcsub(word[i + 2 .. close], if (c == '<') .read else .write) catch |err| switch (err) {
-                            error.OutOfMemory => return error.OutOfMemory,
-                            error.ProcessSubstitutionFailed => {
-                                self.report("cannot start process substitution", word[i .. close + 1]);
-                                return error.ExecutionFailed;
-                            },
-                        };
-                        try self.appendQuoted(path);
-                        i = close + 1;
-                    } else {
-                        try self.appendRaw(word[i .. i + 1]);
-                        i += 1;
-                    }
-                },
-                '\\' => {
-                    if (i + 1 < word.len) {
-                        if (word[i + 1] == '\n') {
-                            i += 2;
-                            continue;
-                        }
-                        if (self.mode == .regex) {
-                            try self.appendRaw(word[i .. i + 2]);
-                        } else {
-                            try self.appendQuoted(word[i + 1 .. i + 2]);
-                        }
-                        i += 2;
-                    } else {
-                        try self.appendQuoted("\\");
-                        i += 1;
-                    }
-                },
+                '~' => i = try self.scanTilde(word, i, value_start),
+                '<', '>' => i = try self.scanAngle(word, i),
+                '\\' => i = try self.scanBackslash(word, i),
                 '\'' => {
                     const end = std.mem.indexOfScalarPos(u8, word, i + 1, '\'') orelse word.len;
                     try self.appendQuoted(word[i + 1 .. end]);
@@ -368,13 +359,75 @@ pub const Expander = struct {
                     // operand, where it separates fields.
                     if (isSpaceByte(c) and self.mode == .command_word) {
                         try self.flush();
-                    } else {
-                        try self.appendRaw(word[i .. i + 1]);
+                        i += 1;
+                        continue;
                     }
-                    i += 1;
+                    const end = runEnd(word, i + 1, "~<>\\'\"$` \t\n\r");
+                    try self.appendRaw(word[i..end]);
+                    i = end;
                 },
             }
         }
+    }
+
+    /// A bare name that names a shell variable is a reference to it. The
+    /// value becomes a single field: a language-level reference should not
+    /// be split on whitespace or globbed. False when `word` is not one.
+    fn scanBareVar(self: *Expander, word: []const u8) Error!bool {
+        const name = bareIdentifier(word) orelse return false;
+        // Stored variables only: `print UID` stays a word.
+        const v = self.sh.vars.get(name) orelse return false;
+        try self.appendQuoted(try self.renderValue(v));
+        try self.flush();
+        return true;
+    }
+
+    /// A `~` at `word[i]`; returns the index to go on from.
+    fn scanTilde(self: *Expander, word: []const u8, i: usize, value_start: ?usize) Error!usize {
+        const at_prefix = i == 0 or if (value_start) |start|
+            i == start or (i > start and word[i - 1] == ':')
+        else
+            false;
+        if (at_prefix) {
+            if (try self.expandTilde(word, i)) |next| return next;
+        }
+        try self.appendRaw("~");
+        return i + 1;
+    }
+
+    /// A `<` or `>` at `word[i]`: a process substitution when `(` follows,
+    /// else the character itself.
+    fn scanAngle(self: *Expander, word: []const u8, i: usize) Error!usize {
+        if (i + 1 >= word.len or word[i + 1] != '(') {
+            try self.appendRaw(word[i .. i + 1]);
+            return i + 1;
+        }
+        const close = findMatching(word, i + 1, '(', ')') orelse return Error.UnterminatedSubstitution;
+        const path = self.openProcsub(word[i + 2 .. close], if (word[i] == '<') .read else .write) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.ProcessSubstitutionFailed => {
+                self.report("cannot start process substitution", word[i .. close + 1]);
+                return error.ExecutionFailed;
+            },
+        };
+        try self.appendQuoted(path);
+        return close + 1;
+    }
+
+    /// A backslash at `word[i]`: a line continuation vanishes, any other
+    /// escape quotes the next character (kept raw in a regex).
+    fn scanBackslash(self: *Expander, word: []const u8, i: usize) Error!usize {
+        if (i + 1 >= word.len) {
+            try self.appendQuoted("\\");
+            return i + 1;
+        }
+        if (word[i + 1] == '\n') return i + 2;
+        if (self.mode == .regex) {
+            try self.appendRaw(word[i .. i + 2]);
+        } else {
+            try self.appendQuoted(word[i + 1 .. i + 2]);
+        }
+        return i + 2;
     }
 
     /// Expands the tilde-prefix starting at `word[i]`, which runs to the next
@@ -405,53 +458,25 @@ pub const Expander = struct {
     }
 
     pub fn scanDouble(self: *Expander, content: []const u8) Error!void {
-        var i: usize = 0;
-        while (i < content.len) {
-            const c = content[i];
-            if (c == '\\' and i + 1 < content.len) {
-                switch (content[i + 1]) {
-                    '$', '"', '\\', '`' => {
-                        try self.appendQuoted(content[i + 1 .. i + 2]);
-                        i += 2;
-                    },
-                    '\n' => i += 2,
-                    else => {
-                        try self.appendQuoted("\\");
-                        i += 1;
-                    },
-                }
-                continue;
-            }
-            if (c == '$') {
-                try self.scanDollar(content, &i, true);
-                continue;
-            }
-            if (c == '`') {
-                const end = findClosingBacktick(content, i + 1);
-                try self.substitute(content[i + 1 .. end], true);
-                i = if (end < content.len) end + 1 else content.len;
-                continue;
-            }
-            try self.appendQuoted(content[i .. i + 1]);
-            i += 1;
-        }
+        return self.scanQuoted(content, "$\"\\`");
     }
 
-    fn scanHereDoc(self: *Expander, content: []const u8) Error!void {
+    /// Text in which only `$`, backticks and a backslash are special; the
+    /// backslash escapes the bytes of `escapable` and is literal before others.
+    fn scanQuoted(self: *Expander, content: []const u8, escapable: []const u8) Error!void {
         var i: usize = 0;
         while (i < content.len) {
             const c = content[i];
             if (c == '\\' and i + 1 < content.len) {
-                switch (content[i + 1]) {
-                    '$', '`', '\\' => {
-                        try self.appendQuoted(content[i + 1 .. i + 2]);
-                        i += 2;
-                    },
-                    '\n' => i += 2,
-                    else => {
-                        try self.appendQuoted("\\");
-                        i += 1;
-                    },
+                const next = content[i + 1];
+                if (std.mem.indexOfScalar(u8, escapable, next) != null) {
+                    try self.appendQuoted(content[i + 1 .. i + 2]);
+                    i += 2;
+                } else if (next == '\n') {
+                    i += 2;
+                } else {
+                    try self.appendQuoted("\\");
+                    i += 1;
                 }
                 continue;
             }
@@ -465,8 +490,9 @@ pub const Expander = struct {
                 i = if (end < content.len) end + 1 else content.len;
                 continue;
             }
-            try self.appendQuoted(content[i .. i + 1]);
-            i += 1;
+            const end = runEnd(content, i + 1, "\\$`");
+            try self.appendQuoted(content[i..end]);
+            i = end;
         }
     }
 
@@ -503,6 +529,14 @@ pub const Expander = struct {
                     i.* = s.len;
                     return Error.UnterminatedSubstitution;
                 };
+                // Operands expand by recursion, so hostile nesting must stop
+                // short of the stack.
+                if (self.param_depth >= max_param_depth) {
+                    self.report("${}", "nested too deeply");
+                    return Error.BadSubstitution;
+                }
+                self.param_depth += 1;
+                defer self.param_depth -= 1;
                 try self.expandBraced(s[start + 2 .. close], quoted);
                 i.* = close + 1;
             },
@@ -595,17 +629,14 @@ pub const Expander = struct {
         self.brace_words += 1;
         if (self.brace_words > max_brace_values) return error.BraceExpansionTooLarge;
         self.active = true;
-        try self.scanBraceWord(try self.joinWord(prefix, mid, suffix), depth + 1);
+        try self.scanBraceWord(try std.fmt.allocPrint(self.arena, "{s}{s}{s}", .{ prefix, mid, suffix }), depth + 1);
         try self.flush();
-    }
-
-    fn joinWord(self: *Expander, prefix: []const u8, mid: []const u8, suffix: []const u8) Error![]const u8 {
-        return std.fmt.allocPrint(self.arena, "{s}{s}{s}", .{ prefix, mid, suffix });
     }
 
     // --- parameters ---------------------------------------------------------
 
     pub const Param = param.Param;
+    const namedParam = param.namedParam;
     const expandSimple = param.expandSimple;
     const expandBraced = param.expandBraced;
     pub const emitParam = param.emitParam;
@@ -1348,6 +1379,84 @@ test "arrays expand by element" {
 
     sh.current_line = 12;
     try testing.expectEqualStrings("12", try expandLiteral(&sh, arena, "$LINENO"));
+}
+
+test "literal runs keep escapes, separators and patterns apart" {
+    var sh = try testShell();
+    defer sh.deinit();
+    var state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+
+    try sh.setVar("v", .{ .string = "a\\b" });
+    try sh.setVar("p", .{ .string = "sr@(c)" });
+    try expectFields(&sh, arena, "$v", &.{"a\\b"});
+    try expectFields(&sh, arena, "ab\"c d\"e\\*f", &.{"abc de*f"});
+    try expectFields(&sh, arena, "${u:-ab cd}ef", &.{ "ab", "cdef" });
+    try expectFields(&sh, arena, "sr[c]", &.{"src"});
+    try expectFields(&sh, arena, "sr?", &.{"src"});
+    try expectFields(&sh, arena, "$p", &.{"src"});
+    try expectFields(&sh, arena, "\"$p\"", &.{"sr@(c)"});
+    try testing.expectEqualStrings("a\\\"$b", try expandHereDoc(&sh, arena, "a\\\"\\$b"));
+    try testing.expectEqualStrings("a\"$b", try expandLiteral(&sh, arena, "\"a\\\"\\$b\""));
+    try testing.expectEqualStrings("\\a\\*b*", try expandPattern(&sh, arena, "\"a*\"b*"));
+}
+
+test "simple words keep every rule of the general path" {
+    var sh = try testShell();
+    defer sh.deinit();
+    var state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+
+    try sh.setEnv("HOME", "/h");
+    try sh.setVar("two", .{ .string = "a  b" });
+    try sh.setVar("star", .{ .string = "sr?" });
+    try sh.setVar("empty", .{ .string = "" });
+    try sh.setVar("arr", .{ .list = &.{ .{ .string = "x y" }, .{ .string = "z" } } });
+    try sh.bindNative("native", .{ .list = &.{ .{ .string = "x y" }, .{ .string = "z" } } });
+    try sh.setNameref("ref", "two");
+
+    // Variables: quoted is one field, unquoted is split and globbed.
+    try expectFields(&sh, arena, "$two", &.{ "a", "b" });
+    try expectFields(&sh, arena, "\"$two\"", &.{"a  b"});
+    try expectFields(&sh, arena, "$star", &.{"src"});
+    try expectFields(&sh, arena, "\"$star\"", &.{"sr?"});
+    try expectFields(&sh, arena, "$empty", &.{});
+    try expectFields(&sh, arena, "\"$empty\"", &.{""});
+    try expectFields(&sh, arena, "$missing", &.{});
+    try expectFields(&sh, arena, "\"$missing\"", &.{""});
+    try expectFields(&sh, arena, "\"$ref\"", &.{"a  b"});
+    try expectFields(&sh, arena, "\"$arr\"", &.{"x y"});
+    try expectFields(&sh, arena, "\"$native\"", &.{"x y z"});
+    try testing.expectEqualStrings("x y z", try expandLiteral(&sh, arena, "$native"));
+    sh.current_line = 7;
+    try expectFields(&sh, arena, "$LINENO", &.{"7"});
+    try sh.setVar("IFS", .{ .string = "7" });
+    try expectFields(&sh, arena, "a$LINENO", &.{"a"});
+    _ = sh.unsetVar("IFS");
+
+    // Words that look literal but are not, and the ones that are.
+    try expectFields(&sh, arena, "~", &.{"/h"});
+    try expectFields(&sh, arena, "x=~", &.{"x=/h"});
+    try expectFields(&sh, arena, "{a,b}", &.{ "a", "b" });
+    try expectFields(&sh, arena, "sr[c]", &.{"src"});
+    try expectFields(&sh, arena, "sr@(c)", &.{"src"});
+    try expectFields(&sh, arena, "\"a\"b\"", &.{"ab"});
+    try expectFields(&sh, arena, "'a'b'", &.{"ab"});
+    try expectFields(&sh, arena, "'a'\\''b'", &.{"a'b"});
+    try expectFields(&sh, arena, "\"\"", &.{""});
+    try expectFields(&sh, arena, "'~ {a,b} $two *'", &.{"~ {a,b} $two *"});
+    try expectFields(&sh, arena, "\"~ {a,b} *\"", &.{"~ {a,b} *"});
+    try expectFields(&sh, arena, "[", &.{"["});
+    try expectFields(&sh, arena, "]", &.{"]"});
+
+    sh.options.nounset = true;
+    sh.default_err = -1;
+    var fields: std.ArrayList([]const u8) = .empty;
+    try testing.expectError(error.UnboundVariable, expandWord(&sh, arena, "\"$missing\"", &fields));
+    try testing.expectError(error.UnboundVariable, expandWord(&sh, arena, "$missing", &fields));
+    try testing.expectError(error.UnboundVariable, expandAssignment(&sh, arena, "$missing"));
 }
 
 test {

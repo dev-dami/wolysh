@@ -198,7 +198,7 @@ fn supervise(stage: Stage, alive: i32, limit_ms: u64) noreturn {
         // but here it is the supervisor's handler, which exec would reset.
         if (signals.trap_ignored & signalBit(.TERM) != 0) setHandler(.TERM, linux.SIG.IGN);
         const none = std.mem.zeroes(linux.sigset_t);
-        childRun(stage, stage.stdio.in, stage.stdio.out, &.{}, null, -1, false, &none);
+        childRun(&.{ .stage = stage, .fd_in = stage.stdio.in, .fd_out = stage.stdio.out, .unblock_mask = &none });
     }
     const child: i32 = @intCast(rc);
     supervisor_child = child;

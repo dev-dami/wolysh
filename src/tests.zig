@@ -31,6 +31,9 @@ test {
     _ = @import("shell/special_vars.zig");
     _ = @import("builtins/declare.zig");
     _ = @import("base/regex.zig");
+    _ = @import("base/message.zig");
+    _ = @import("base/stack.zig");
+    _ = @import("base/sort.zig");
     _ = @import("builtins/builtins.zig");
     _ = @import("builtins/cd.zig");
     _ = @import("builtins/printf.zig");
@@ -62,6 +65,7 @@ test {
     _ = @import("builtins/shopt.zig");
     _ = @import("exec/redirect.zig");
     _ = @import("exec/procsub.zig");
+    _ = @import("exec/pure.zig");
     _ = @import("exec/exec.zig");
     _ = @import("exec/timing.zig");
     _ = @import("lang/cmdtext.zig");

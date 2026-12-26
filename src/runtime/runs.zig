@@ -13,6 +13,7 @@
 //! the meta data is still that process before it signals the group.
 //! Every other subcommand reads or signals through the files directly.
 
+const std = @import("std");
 const state = @import("state.zig");
 const common = @import("runs/common.zig");
 const start_mod = @import("runs/start.zig");
@@ -23,7 +24,6 @@ const manage = @import("runs/manage.zig");
 const Context = state.Context;
 
 const usage = common.usage;
-const eql = common.eql;
 const start = start_mod.start;
 const wait = wait_mod.wait;
 const logs = logs_mod.logs;
@@ -47,15 +47,15 @@ pub fn command(ctx: Context, argv: []const []const u8) u8 {
     }
     const sub = argv[1];
     const rest = argv[2..];
-    if (eql(sub, "--help") or eql(sub, "-h")) {
+    if (std.mem.eql(u8, sub, "--help") or std.mem.eql(u8, sub, "-h")) {
         ctx.out(usage);
         return 0;
     }
-    if (eql(sub, "status")) return status(ctx, rest);
-    if (eql(sub, "wait")) return wait(ctx, rest);
-    if (eql(sub, "logs")) return logs(ctx, rest);
-    if (eql(sub, "kill")) return kill(ctx, rest);
-    if (eql(sub, "rm")) return remove(ctx, rest);
+    if (std.mem.eql(u8, sub, "status")) return status(ctx, rest);
+    if (std.mem.eql(u8, sub, "wait")) return wait(ctx, rest);
+    if (std.mem.eql(u8, sub, "logs")) return logs(ctx, rest);
+    if (std.mem.eql(u8, sub, "kill")) return kill(ctx, rest);
+    if (std.mem.eql(u8, sub, "rm")) return remove(ctx, rest);
     if (sub.len != 0 and sub[0] == '-') return start(ctx, argv[1..]);
     ctx.errFmt("wsh: run: {s}: unknown subcommand\n", .{sub});
     ctx.err(usage);

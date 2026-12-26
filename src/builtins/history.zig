@@ -1,6 +1,7 @@
 //! `history`: list, edit and persist the command history.
 
 const std = @import("std");
+const common = @import("common.zig");
 const Ctx = @import("../exec/builtin.zig").Ctx;
 const history = @import("../shell/history.zig");
 const histexpand = @import("../shell/histexpand.zig");
@@ -50,11 +51,7 @@ pub fn run(ctx: Ctx) u8 {
             },
             'p' => print_args = true,
             's' => store_args = true,
-            else => {
-                ctx.errFmt("wsh: history: -{c}: invalid option\n", .{flag});
-                ctx.err(usage);
-                return 2;
-            },
+            else => return common.badOption(ctx, "history", flag, usage),
         };
     }
     const rest = ctx.argv[@min(index, ctx.argv.len)..];

@@ -91,9 +91,11 @@ def milliseconds(value):
 
 
 def versions_of(data):
-    return ", ".join(
-        f"{name} {re.search(r'[0-9]+([.][0-9]+)+', data['versions'][shell])[0]}" for shell, name in SHELLS.items()
-    )
+    numbers = {shell: re.search(r"[0-9]+([.][0-9]+)+", data["versions"][shell])[0] for shell in SHELLS}
+    # Built from a checkout that is newer than the release it names.
+    if data.get("commit"):
+        numbers["wsh"] = f"at commit {data['commit']} (after {numbers['wsh']})"
+    return ", ".join(f"{name} {numbers[shell]}" for shell, name in SHELLS.items())
 
 
 def chart(data, system, theme, title, plain, serif):
@@ -122,14 +124,14 @@ def chart(data, system, theme, title, plain, serif):
             own = shell == "wsh"
             face, ink = (title, c["ink"]) if own else (plain, c["soft"])
             out.append(face.draw(name, x, top + 13, 16, ink, "start"))
-            # The bold number is the fastest one, whichever shell it is.
-            best = milliseconds(median[shell]) == milliseconds(min(median.values()))
+            # Bold is the fastest, whichever shell it is, and any too close to it to call.
+            best = median[shell] <= 1.1 * min(median.values())
             face, ink = (title, c["ink"]) if best else (plain, c["soft"])
             out.append(bar(x + NAMES, top, width, c["wsh"] if own else c["rest"]))
             out.append(face.draw(milliseconds(median[shell]), x + NAMES + width + 8, top + 13, 16, ink, "start"))
     machine = f"a {data['machine']} ({data['cpu_count']} vCPUs, {'Apple silicon' if system == 'macos' else 'x86_64'})"
     for line, text in enumerate((
-        f"{versions_of(data)}. Bold is fastest.",
+        f"{versions_of(data)}. Bold is fastest, or within 10% of it.",
         f"{data['runs']} runs each on {machine}, configuration files off, start-up included.",
     )):
         out.append(serif.draw(text, MARGIN, height - 32 + 20 * line, 15, c["soft"], "start"))

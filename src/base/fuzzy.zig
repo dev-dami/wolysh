@@ -233,58 +233,90 @@ pub const Matcher = struct {
         width: usize,
         positions: ?*std.ArrayList(u32),
     ) Allocator.Error!i32 {
-        const m = pattern.len;
-        const cells = m * width;
+        const cells = pattern.len * width;
         try self.score.resize(self.allocator, cells);
         try self.run.resize(self.allocator, cells);
         try self.bonus.resize(self.allocator, width);
-        const h = self.score.items;
-        const c = self.run.items;
-        const b = self.bonus.items;
-        @memset(h, 0);
-        @memset(c, 0);
-        const first = self.first.items;
+        @memset(self.score.items, 0);
+        @memset(self.run.items, 0);
+        var grid = Grid{
+            .text = text,
+            .pattern = pattern,
+            .case_sensitive = case_sensitive,
+            .start = start,
+            .width = width,
+            .h = self.score.items,
+            .c = self.run.items,
+            .b = self.bonus.items,
+            .first = self.first.items,
+            .max_pos = start,
+        };
+        grid.fillFirstRow();
+        var row_index: usize = 1;
+        while (row_index < pattern.len) : (row_index += 1) grid.fillRow(row_index);
+        if (positions) |out| try grid.backtrace(self.allocator, out);
+        return grid.max_score;
+    }
 
-        // Row 0, and the per-column bonus.
-        var max_score: i32 = 0;
-        var max_pos: usize = start;
-        var prev_class: CharClass = if (start == 0) .white else char_classes[text[start - 1]];
-        var prev_h: i32 = 0;
-        var in_gap = false;
-        for (0..width) |off| {
-            const byte = text[start + off];
-            const class = char_classes[byte];
-            b[off] = bonusFor(prev_class, class);
-            prev_class = class;
-            if (fold(byte, case_sensitive) == pattern[0]) {
-                const s = score_match + b[off] * bonus_first_char_multiplier;
-                h[off] = s;
-                c[off] = 1;
-                if (m == 1 and s > max_score) {
-                    max_score = s;
-                    max_pos = start + off;
+    /// The matrix of `optimal`: `h` holds scores and `c` the length of the
+    /// consecutive run, one row per pattern character and one column per text
+    /// byte of the window; `b` is the bonus of each column.
+    const Grid = struct {
+        text: []const u8,
+        pattern: []const u8,
+        case_sensitive: bool,
+        start: usize,
+        width: usize,
+        h: []i32,
+        c: []u16,
+        b: []i32,
+        first: []const usize,
+        max_score: i32 = 0,
+        max_pos: usize,
+
+        /// Row 0, and the per-column bonus.
+        fn fillFirstRow(g: *Grid) void {
+            var prev_class: CharClass = if (g.start == 0) .white else char_classes[g.text[g.start - 1]];
+            var prev_h: i32 = 0;
+            var in_gap = false;
+            for (0..g.width) |off| {
+                const byte = g.text[g.start + off];
+                const class = char_classes[byte];
+                g.b[off] = bonusFor(prev_class, class);
+                prev_class = class;
+                if (fold(byte, g.case_sensitive) == g.pattern[0]) {
+                    const s = score_match + g.b[off] * bonus_first_char_multiplier;
+                    g.h[off] = s;
+                    g.c[off] = 1;
+                    if (g.pattern.len == 1 and s > g.max_score) {
+                        g.max_score = s;
+                        g.max_pos = g.start + off;
+                    }
+                    in_gap = false;
+                } else {
+                    g.h[off] = @max(prev_h + (if (in_gap) score_gap_extension else score_gap_start), 0);
+                    in_gap = true;
                 }
-                in_gap = false;
-            } else {
-                h[off] = @max(prev_h + (if (in_gap) score_gap_extension else score_gap_start), 0);
-                in_gap = true;
+                prev_h = g.h[off];
             }
-            prev_h = h[off];
         }
 
-        // The remaining rows. A cell is the best score of the pattern so far
-        // with its last character at or before this column.
-        var row_index: usize = 1;
-        while (row_index < m) : (row_index += 1) {
+        /// A row after the first. A cell is the best score of the pattern so
+        /// far with its last character at or before this column.
+        fn fillRow(g: *Grid, row_index: usize) void {
+            const width = g.width;
+            const h = g.h;
+            const c = g.c;
+            const b = g.b;
             const row = row_index * width;
-            const from = first[row_index] - start;
-            in_gap = false;
+            const from = g.first[row_index] - g.start;
+            var in_gap = false;
             h[row + from - 1] = 0;
             for (from..width) |off| {
                 const s2 = h[row + off - 1] + (if (in_gap) score_gap_extension else score_gap_start);
                 var s1: i32 = 0;
                 var consecutive: u16 = 0;
-                if (fold(text[start + off], case_sensitive) == pattern[row_index]) {
+                if (fold(g.text[g.start + off], g.case_sensitive) == g.pattern[row_index]) {
                     s1 = h[row - width + off - 1] + score_match;
                     var bonus = b[off];
                     consecutive = c[row - width + off - 1] + 1;
@@ -307,37 +339,39 @@ pub const Matcher = struct {
                 c[row + off] = consecutive;
                 in_gap = s1 < s2;
                 const s = @max(@max(s1, s2), 0);
-                if (row_index == m - 1 and s > max_score) {
-                    max_score = s;
-                    max_pos = start + off;
+                if (row_index == g.pattern.len - 1 and s > g.max_score) {
+                    g.max_score = s;
+                    g.max_pos = g.start + off;
                 }
                 h[row + off] = s;
             }
         }
 
-        if (positions) |out| {
+        /// Appends the matched columns, in order, by walking back from the best cell.
+        fn backtrace(g: *const Grid, allocator: Allocator, out: *std.ArrayList(u32)) Allocator.Error!void {
+            const width = g.width;
+            const cells = g.pattern.len * width;
             const base = out.items.len;
-            var i = m - 1;
-            var j = max_pos;
+            var i = g.pattern.len - 1;
+            var j = g.max_pos;
             var prefer_match = true;
             while (true) {
                 const row = i * width;
-                const col = j - start;
-                const s = h[row + col];
-                const diagonal = if (i > 0 and j >= first[i]) h[row - width + col - 1] else 0;
-                const left = if (j > first[i]) h[row + col - 1] else 0;
+                const col = j - g.start;
+                const s = g.h[row + col];
+                const diagonal = if (i > 0 and j >= g.first[i]) g.h[row - width + col - 1] else 0;
+                const left = if (j > g.first[i]) g.h[row + col - 1] else 0;
                 if (s > diagonal and (s > left or (s == left and prefer_match))) {
-                    try out.append(self.allocator, @intCast(j));
+                    try out.append(allocator, @intCast(j));
                     if (i == 0) break;
                     i -= 1;
                 }
-                prefer_match = c[row + col] > 1 or (row + width + col + 1 < cells and c[row + width + col + 1] > 0);
+                prefer_match = g.c[row + col] > 1 or (row + width + col + 1 < cells and g.c[row + width + col + 1] > 0);
                 j -= 1;
             }
             std.mem.reverse(u32, out.items[base..]);
         }
-        return max_score;
-    }
+    };
 
     /// fzf's "v1" algorithm for windows too large for the matrix: the
     /// earliest end of a greedy forward match, the latest start that still

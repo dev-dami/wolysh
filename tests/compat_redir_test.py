@@ -536,6 +536,93 @@ class RedirectCompatibilityTests(unittest.TestCase):
             self.assertEqual(names[:2] + names[-1:], ["autocd", "assoc_expand_once", "xpg_echo"])
 
 
+@unittest.skipIf(BASH is None, "bash is required for the comparisons")
+class FifoRedirectTests(unittest.TestCase):
+    """A FIFO named by an asynchronous command or a pipeline stage is opened
+    by the child: opening one waits for the other end, which the shell itself
+    may be the one to provide, as in Bash."""
+
+    def run_in_fifo_dir(self, command, shell_args):
+        with tempfile.TemporaryDirectory(prefix="wsh-fifo-") as directory:
+            os.mkfifo(os.path.join(directory, "p"))
+            process = subprocess.Popen(
+                shell_args + [command], cwd=directory, stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True,
+            )
+            try:
+                return process.communicate(timeout=5)[0].decode(), process.returncode
+            except subprocess.TimeoutExpired:
+                os.killpg(process.pid, signal.SIGKILL)
+                process.communicate()
+                return "HANG", None
+
+    def same_as_bash(self, script):
+        bash = self.run_in_fifo_dir(script, [BASH, "--norc", "--noprofile", "-c"])
+        wsh = self.run_in_fifo_dir(script, [str(SHELL), "--no-config", "-c"])
+        self.assertNotEqual(wsh[0], "HANG", f"wsh hangs on: {script}")
+        self.assertEqual(wsh, bash, f"differs from bash for: {script}")
+
+    def test_background_output_to_a_fifo(self):
+        self.same_as_bash("/bin/echo x > p & cat p; wait")
+        self.same_as_bash("echo b > p & cat p; wait")
+        self.same_as_bash("{ echo z; } > p & cat p; wait")
+        self.same_as_bash("echo c >>p & cat p; wait")
+
+    def test_background_input_from_a_fifo(self):
+        self.same_as_bash("cat < p & echo y > p; wait")
+        self.same_as_bash("while read l; do echo \"got $l\"; done <p & echo h >p; wait")
+        self.same_as_bash("/bin/cat <p & echo l >p; wait $!; echo $?")
+
+    def test_pipeline_stage_with_a_fifo(self):
+        self.same_as_bash("cat <p | cat & echo q >p; wait")
+        self.same_as_bash("echo a > p | cat p")
+        self.same_as_bash("cat < p | echo r > p")
+
+    def test_background_redirection_alone(self):
+        self.same_as_bash("false; >p & cat p; wait $!; echo done $?")
+
+    def test_background_fifo_with_noclobber_and_descriptors(self):
+        self.same_as_bash("set -C; /bin/echo e >p & cat p; wait")
+        self.same_as_bash("cat 3<p <&3 & echo g >p; wait")
+        self.same_as_bash("/bin/echo s >p 2>&1 & cat p; wait")
+
+    def test_background_fifo_job_can_be_killed_while_waiting(self):
+        self.same_as_bash("/bin/cat <p & kill $!; wait $!; echo $?")
+
+    def test_assignment_in_the_background_stays_out_of_the_shell(self):
+        self.same_as_bash('x=1 & wait; echo "[${x-unset}]"')
+
+    def test_stage_with_only_redirections_still_runs(self):
+        self.same_as_bash(">f | cat; ls f")
+        self.same_as_bash("echo hi | >g; ls g")
+        self.same_as_bash('y=2 | cat; echo "[${y-unset}]"')
+
+    def test_stage_with_only_assignments_keeps_its_substitution_status(self):
+        self.same_as_bash('x=$(exit 3) | true; echo "${PIPESTATUS[*]}"')
+        self.same_as_bash("true | x=$(exit 4); echo $?")
+        self.same_as_bash("set -o pipefail; x=$(exit 5) | cat; echo $?")
+        self.same_as_bash("x=$(exit 6) & wait $!; echo $?")
+        self.same_as_bash("x=1 | cat; echo $?")
+
+    def test_stage_whose_redirection_fails_does_not_end_the_pipeline(self):
+        # The message starts with the shell's own name, so it is left out. The
+        # stage before a failed one writes nothing: whether a write gets
+        # SIGPIPE there is a race, in Bash too.
+        for script in [
+            '>nodir/f | cat; echo "${PIPESTATUS[*]}"',
+            'echo a >nodir/f | cat; echo "${PIPESTATUS[*]}"',
+            'cat <nodir/f | wc -c; echo "${PIPESTATUS[*]}"',
+            ': | cat >nodir/f | cat; echo "${PIPESTATUS[*]}"',
+            ': | cat >nodir/f; echo "${PIPESTATUS[*]}"',
+            ': | cat <nodir/f | wc -c; echo "${PIPESTATUS[*]}"',
+        ]:
+            with self.subTest(script=script):
+                self.same_as_bash("exec 2>/dev/null; " + script)
+
+    def test_regular_file_is_still_opened_by_the_shell(self):
+        self.same_as_bash("echo hi > out & wait; cat out")
+
+
 class Session:
     """A wsh running on a pty (the helper from tests/pty_test.py)."""
 

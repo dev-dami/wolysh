@@ -53,6 +53,7 @@ pub fn removePrefix(arena: std.mem.Allocator, text: []const u8, pattern: []const
     const m = try Matcher.init(arena, pattern);
     if (m.literal) |lit| return if (std.mem.startsWith(u8, text, lit)) text[lit.len..] else text;
     const t = try mapSlashes(arena, text);
+    if (starThenLiteral(pattern)) |lit| return prefixToLiteral(arena, text, t, lit, longest);
     var n: usize = 0;
     while (n <= t.len) : (n += 1) {
         const i = if (longest) t.len - n else n;
@@ -66,10 +67,69 @@ pub fn removeSuffix(arena: std.mem.Allocator, text: []const u8, pattern: []const
     const m = try Matcher.init(arena, pattern);
     if (m.literal) |lit| return if (std.mem.endsWith(u8, text, lit)) text[0 .. text.len - lit.len] else text;
     const t = try mapSlashes(arena, text);
+    if (literalThenStar(pattern)) |lit| return suffixFromLiteral(arena, text, t, lit, longest);
     var n: usize = 0;
     while (n <= t.len) : (n += 1) {
         const i = if (longest) n else t.len - n;
         if (boundary(t, i) and m.matches(t[i..])) return text[0..i];
+    }
+    return text;
+}
+
+/// Bytes that make a pattern more than a literal; `(` covers extended
+/// patterns, whose openers (`+`, `@`, `!`) are plain without it.
+fn plainLiteral(s: []const u8) bool {
+    return s.len > 0 and std.mem.indexOfAny(u8, s, "\\*?[(") == null and std.unicode.utf8ValidateSlice(s);
+}
+
+/// `*literal`, as in `${x##*.}`.
+fn starThenLiteral(pattern: []const u8) ?[]const u8 {
+    if (pattern.len < 2 or pattern[0] != '*' or !plainLiteral(pattern[1..])) return null;
+    return pattern[1..];
+}
+
+/// `literal*`, as in `${x%.*}`.
+fn literalThenStar(pattern: []const u8) ?[]const u8 {
+    if (pattern.len < 2 or pattern[pattern.len - 1] != '*' or !plainLiteral(pattern[0 .. pattern.len - 1])) return null;
+    return pattern[0 .. pattern.len - 1];
+}
+
+/// What the general loop in `removePrefix` finds for `*lit`, without trying
+/// every length. `*` crosses the mapped `/` (NUL), so any occurrence of the
+/// literal counts.
+fn prefixToLiteral(arena: std.mem.Allocator, text: []const u8, t: []const u8, lit: []const u8, longest: bool) ![]const u8 {
+    const l = try mapSlashes(arena, lit);
+    if (longest) {
+        var hi = t.len;
+        while (std.mem.lastIndexOf(u8, t[0..hi], l)) |i| {
+            if (boundary(t, i + l.len)) return text[i + l.len ..];
+            hi = i + l.len - 1;
+        }
+    } else {
+        var from: usize = 0;
+        while (std.mem.indexOfPos(u8, t, from, l)) |i| {
+            if (boundary(t, i + l.len)) return text[i + l.len ..];
+            from = i + 1;
+        }
+    }
+    return text;
+}
+
+/// The same for `lit*` in `removeSuffix`.
+fn suffixFromLiteral(arena: std.mem.Allocator, text: []const u8, t: []const u8, lit: []const u8, longest: bool) ![]const u8 {
+    const l = try mapSlashes(arena, lit);
+    if (longest) {
+        var from: usize = 0;
+        while (std.mem.indexOfPos(u8, t, from, l)) |i| {
+            if (boundary(t, i)) return text[0..i];
+            from = i + 1;
+        }
+    } else {
+        var hi = t.len;
+        while (std.mem.lastIndexOf(u8, t[0..hi], l)) |i| {
+            if (boundary(t, i)) return text[0..i];
+            hi = i + l.len - 1;
+        }
     }
     return text;
 }
@@ -439,11 +499,61 @@ test "prefix and suffix removal" {
     try testing.expectEqualStrings("héllo", try removePrefix(a, "héllo", "x*", true));
 }
 
+test "star and literal patterns agree with the general loop" {
+    var state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer state.deinit();
+    const a = state.allocator();
+    const texts = [_][]const u8{ "", ".", "..", "a.b.c", "/a/b.c/d.e", "x.tar.gz", "hello", "dir.d/file", "a/b", "é.é", "ab.ab.ab", "/", "//", "a//b", "aaa" };
+    const lits = [_][]const u8{ ".", "a", "ab", "/", "//", ".tar", "é", "b/", "/d", "zz", "a.b" };
+    var buf: [16]u8 = undefined;
+    for (texts) |text| {
+        for (lits) |lit| {
+            for ([_]bool{ false, true }) |longest| {
+                const star_first = try std.fmt.bufPrint(&buf, "*{s}", .{lit});
+                const want_p = try generalPrefix(a, text, star_first, longest);
+                try testing.expectEqualStrings(want_p, try removePrefix(a, text, star_first, longest));
+                const star_last = try std.fmt.bufPrint(&buf, "{s}*", .{lit});
+                const want_s = try generalSuffix(a, text, star_last, longest);
+                try testing.expectEqualStrings(want_s, try removeSuffix(a, text, star_last, longest));
+            }
+        }
+    }
+    // Metacharacters beside the star keep the general path.
+    try testing.expectEqualStrings("b", try removePrefix(a, "a.b", "*[.]", false));
+    try testing.expectEqualStrings("c", try removePrefix(a, "a.b.c", "*\\.", true));
+}
+
+/// `removePrefix` as it was before the star-and-literal shortcut.
+fn generalPrefix(arena: std.mem.Allocator, text: []const u8, pattern: []const u8, longest: bool) ![]const u8 {
+    const t = try mapSlashes(arena, text);
+    const p = try mapSlashes(arena, pattern);
+    var n: usize = 0;
+    while (n <= t.len) : (n += 1) {
+        const i = if (longest) t.len - n else n;
+        if (boundary(t, i) and glob.matchSegment(p, t[0..i])) return text[i..];
+    }
+    return text;
+}
+
+fn generalSuffix(arena: std.mem.Allocator, text: []const u8, pattern: []const u8, longest: bool) ![]const u8 {
+    const t = try mapSlashes(arena, text);
+    const p = try mapSlashes(arena, pattern);
+    var n: usize = 0;
+    while (n <= t.len) : (n += 1) {
+        const i = if (longest) n else t.len - n;
+        if (boundary(t, i) and glob.matchSegment(p, t[i..])) return text[0..i];
+    }
+    return text;
+}
+
 test "replacement" {
     var state = std.heap.ArenaAllocator.init(testing.allocator);
     defer state.deinit();
     const a = state.allocator();
     try testing.expectEqualStrings("aXXbXc", try replace(a, "aXbXc", "X", "&&", .first));
+    try testing.expectEqualStrings("a-b-c-", try replace(a, "aXbXcX", "X", "-", .all));
+    try testing.expectEqualStrings("é-é", try replace(a, "éxé", "x", "-", .all));
+    try testing.expectEqualStrings("aaa", try replace(a, "aaa", "b", "-", .all));
     try testing.expectEqualStrings("a-b-c", try replace(a, "aXbXc", "X", "-", .all));
     try testing.expectEqualStrings("a&b&c", try replace(a, "aXbXc", "X", "\\&", .all));
     try testing.expectEqualStrings("Pabc", try replace(a, "abc", "", "P", .prefix));

@@ -20,30 +20,55 @@ pub const Error = expand_mod.Error || std.Io.Writer.Error || error{ CommandNotFo
 
 pub const Runtime = struct {
     run_source: RunSource,
-    run_function: *const fn (*Shell, []const u8, []const u8, []const []const u8) u8,
+    run_function: *const fn (*Shell, []const u8, *Shell.Function, []const []const u8) u8,
 };
 
-pub fn isInternal(sh: *Shell, name: []const u8) bool {
-    return isExecBuiltin(name) or builtins.isBuiltin(name) or sh.getFunc(name) != null;
+/// What a command name runs inside the shell.
+pub const Target = union(enum) {
+    function: *Shell.Function,
+    source,
+    eval,
+    /// `return`, `break` or `continue` that the parser did not see as one,
+    /// such as the result of an expansion.
+    control,
+    /// `command` or `builtin`, which run any of the above but a function.
+    wrapper: *const builtins.Builtin,
+    builtin: *const builtins.Builtin,
+};
+
+/// Finds the function or builtin called `name`; null leaves it to autoloading
+/// and `PATH`. The answer is only good until shell code runs again, which may
+/// define or unset the function.
+pub fn resolve(sh: *Shell, name: []const u8) ?Target {
+    // A function shadows a builtin of the same name (`cd() { builtin cd "$@"; }`).
+    if (sh.funcs.get(name)) |function| return .{ .function = function };
+    return resolveBuiltin(name);
 }
 
-fn autoloadPath(sh: *Shell, name: []const u8) ?[]const u8 {
-    if (std.mem.indexOfScalar(u8, name, '/') != null or isInternal(sh, name)) return null;
+fn resolveBuiltin(name: []const u8) ?Target {
+    if (std.mem.eql(u8, name, "source") or std.mem.eql(u8, name, ".")) return .source;
+    if (std.mem.eql(u8, name, "eval")) return .eval;
+    const builtin = builtins.lookup(name) orelse {
+        for ([_][]const u8{ "return", "break", "continue" }) |word| if (std.mem.eql(u8, name, word)) return .control;
+        return null;
+    };
+    if (std.mem.eql(u8, name, "command") or std.mem.eql(u8, name, "builtin")) return .{ .wrapper = builtin };
+    return .{ .builtin = builtin };
+}
+
+/// The file on the function path that would define `name`, which `resolve`
+/// did not find.
+pub fn autoloadPath(sh: *Shell, name: []const u8) ?[]const u8 {
+    if (std.mem.indexOfScalar(u8, name, '/') != null) return null;
     if (sh.options.expand_aliases and sh.getAlias(name) != null) return null;
     return autoload.find(sh, sh.scratch(), name);
 }
 
-/// Whether `name` would be autoloaded, without sourcing anything.
-pub fn isAutoloadable(sh: *Shell, name: []const u8) bool {
-    return autoloadPath(sh, name) != null;
-}
-
-/// Sources `NAME.wsh` from the function path when `name` is not a function,
-/// builtin or alias, so the lookup that follows finds the function it
-/// defines. A file that does not define `name` is not sourced again, and the
-/// lookup then falls through to `PATH`. `$?` is left as it was.
-pub fn autoloadFunction(sh: *Shell, name: []const u8, run_source: RunSource) void {
-    const path = autoloadPath(sh, name) orelse return;
+/// Sources `path`, which `autoloadPath` gave for `name`, so that `resolve`
+/// finds the function it defines. A file that does not define `name` is not
+/// sourced again, and the lookup then falls through to `PATH`. `$?` is left
+/// as it was.
+pub fn autoloadFunction(sh: *Shell, name: []const u8, path: []const u8, run_source: RunSource) void {
     autoload.markTried(sh, name);
     const saved = sh.last_status;
     _ = builtinSource(sh, &.{ "source", path }, run_source);
@@ -192,30 +217,58 @@ fn reportSyntaxError(sh: *Shell, parser: *const parser_mod.Parser) void {
     sys.writeStr(sh.default_err, text);
 }
 
-pub fn dispatch(sh: *Shell, argv: []const []const u8, runtime: Runtime) u8 {
+pub fn dispatch(sh: *Shell, argv: []const []const u8, runtime: *const Runtime) u8 {
     if (argv.len == 0) return 0;
-    const name = argv[0];
-
-    // A function shadows a builtin of the same name (`cd() { builtin cd "$@"; }`).
-    if (sh.getFunc(name)) |source| return runtime.run_function(sh, name, source, argv);
-
-    if (std.mem.eql(u8, name, "source") or std.mem.eql(u8, name, ".")) return builtinSource(sh, argv, runtime.run_source);
-    if (std.mem.eql(u8, name, "eval")) return builtinEval(sh, argv, runtime.run_source);
-
-    if (builtins.lookup(name)) |builtin| {
-        const ctx = builtins.Ctx{
-            .sh = sh,
-            .argv = argv,
-            .stdin = sh.default_in,
-            .stdout = sh.default_out,
-            .stderr = sh.default_err,
-            .run_source = runtime.run_source,
-        };
-        return builtin.run(ctx);
-    }
-
-    reportCommandNotFound(sh, sh.scratch(), name);
+    if (resolve(sh, argv[0])) |target| return runTarget(sh, target, argv, runtime);
+    reportCommandNotFound(sh, sh.scratch(), argv[0]);
     return 127;
+}
+
+/// Runs what `resolve` found for `argv[0]`.
+pub fn runTarget(sh: *Shell, target: Target, argv: []const []const u8, runtime: *const Runtime) u8 {
+    return switch (target) {
+        .function => |function| runtime.run_function(sh, argv[0], function, argv),
+        .source => builtinSource(sh, argv, runtime.run_source),
+        .eval => builtinEval(sh, argv, runtime.run_source),
+        .control => runWords(sh, argv, runtime.run_source),
+        .wrapper => |builtin| runWrapped(sh, builtin, argv, runtime),
+        .builtin => |builtin| runBuiltin(sh, builtin, argv, runtime),
+    };
+}
+
+inline fn runBuiltin(sh: *Shell, builtin: *const builtins.Builtin, argv: []const []const u8, runtime: *const Runtime) u8 {
+    return builtin.run(.{
+        .sh = sh,
+        .argv = argv,
+        .stdin = sh.default_in,
+        .stdout = sh.default_out,
+        .stderr = sh.default_err,
+        .run_source = runtime.run_source,
+    });
+}
+
+/// `command eval ...`, `builtin source ...`: the words that run shell code are
+/// not in the table of builtins, so they are looked for here first.
+noinline fn runWrapped(sh: *Shell, outer: *const builtins.Builtin, argv: []const []const u8, runtime: *const Runtime) u8 {
+    var builtin = outer;
+    var words = argv;
+    while (true) {
+        var rest = words[1..];
+        const is_command = std.mem.eql(u8, words[0], "command");
+        while (rest.len != 0 and is_command and std.mem.eql(u8, rest[0], "-p")) rest = rest[1..];
+        if (rest.len != 0 and std.mem.eql(u8, rest[0], "--")) rest = rest[1..];
+        if (rest.len == 0) break;
+        const target = resolveBuiltin(rest[0]) orelse break;
+        switch (target) {
+            .wrapper => |inner| {
+                builtin = inner;
+                words = rest;
+            },
+            .source, .eval, .control => return runTarget(sh, target, rest, runtime),
+            .function, .builtin => break,
+        }
+    }
+    return runBuiltin(sh, builtin, words, runtime);
 }
 
 pub fn commandNotFoundMessage(sh: *Shell, arena: std.mem.Allocator, name: []const u8) Error![]const u8 {
@@ -245,13 +298,7 @@ pub fn commandNotFoundMessage(sh: *Shell, arena: std.mem.Allocator, name: []cons
     return try message.toOwnedSlice(arena);
 }
 
-fn isExecBuiltin(name: []const u8) bool {
-    return std.mem.eql(u8, name, "source") or
-        std.mem.eql(u8, name, "eval") or
-        std.mem.eql(u8, name, ".");
-}
-
-fn builtinSource(sh: *Shell, argv: []const []const u8, run_source: RunSource) u8 {
+noinline fn builtinSource(sh: *Shell, argv: []const []const u8, run_source: RunSource) u8 {
     if (argv.len < 2) {
         sys.writeStr(sh.default_err, "wsh: source: filename argument required\n");
         return 2;
@@ -319,7 +366,7 @@ fn sourceError(sh: *Shell, name: []const u8, reason: []const u8) u8 {
     return 1;
 }
 
-fn builtinEval(sh: *Shell, argv: []const []const u8, run_source: RunSource) u8 {
+noinline fn builtinEval(sh: *Shell, argv: []const []const u8, run_source: RunSource) u8 {
     // Like Bash, `eval` takes no options but skips one leading `--` and
     // rejects any other leading `-word` (a lone `-` is an ordinary word).
     var args = argv[1..];
@@ -335,6 +382,11 @@ fn builtinEval(sh: *Shell, argv: []const []const u8, run_source: RunSource) u8 {
             return 2;
         }
     }
+    return runWords(sh, args, run_source);
+}
+
+/// Runs `args`, joined by spaces, as shell code.
+noinline fn runWords(sh: *Shell, args: []const []const u8, run_source: RunSource) u8 {
     if (args.len == 0) return 0;
     const arena = sh.scratch();
     var joined: std.ArrayList(u8) = .empty;
@@ -347,7 +399,7 @@ fn builtinEval(sh: *Shell, argv: []const []const u8, run_source: RunSource) u8 {
     return run_source(sh, joined.items);
 }
 
-fn reportCommandNotFound(sh: *Shell, arena: std.mem.Allocator, name: []const u8) void {
+noinline fn reportCommandNotFound(sh: *Shell, arena: std.mem.Allocator, name: []const u8) void {
     const message = commandNotFoundMessage(sh, arena, name) catch return;
     sys.writeStr(sh.default_err, message);
 }

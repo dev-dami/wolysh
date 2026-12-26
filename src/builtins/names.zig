@@ -86,21 +86,17 @@ fn unsetFunction(ctx: Ctx, name: []const u8) bool {
         ctx.errFmt("wsh: unset: {s}: cannot unset: readonly function\n", .{name});
         return false;
     }
-    ctx.sh.unexportFunc(name);
-    if (ctx.sh.funcs.fetchRemove(name)) |kv| {
-        ctx.sh.gpa.free(kv.key);
-        ctx.sh.gpa.free(kv.value);
-    }
+    ctx.sh.unsetFunc(name);
     return true;
 }
 
-pub fn builtinAlias(ctx: Ctx) u8 {
-    if (ctx.argv.len >= 2 and std.mem.eql(u8, ctx.argv[1], "-p")) {
+pub fn builtinAlias(ctx_in: Ctx) u8 {
+    var ctx = ctx_in;
+    // Each leading `-p` lists the aliases again, as Bash does.
+    while (ctx.argv.len >= 2 and std.mem.eql(u8, ctx.argv[1], "-p")) {
         if (exports_builtin.listAliases(ctx) != 0) return 1;
         if (ctx.argv.len == 2) return 0;
-        var rest = ctx;
-        rest.argv = ctx.argv[1..];
-        return builtinAlias(rest);
+        ctx.argv = ctx.argv[1..];
     }
     if (ctx.argv.len == 1) {
         var it = ctx.sh.aliases.iterator();

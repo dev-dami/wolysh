@@ -27,6 +27,18 @@ pub fn isIdentChar(c: u8) bool {
     return std.ascii.isAlphanumeric(c) or c == '_';
 }
 
+/// Where the run of bytes outside `stops` that starts at `from` ends.
+pub fn runEnd(s: []const u8, from: usize, comptime stops: []const u8) usize {
+    const stop = comptime table: {
+        var t = [_]bool{false} ** 256;
+        for (stops) |c| t[c] = true;
+        break :table t;
+    };
+    var i = from;
+    while (i < s.len and !stop[s[i]]) i += 1;
+    return i;
+}
+
 /// The first `target` outside quotes, escapes, substitutions and parentheses.
 pub fn findTopLevel(s: []const u8, target: u8) ?usize {
     var depth: usize = 0;

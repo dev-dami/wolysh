@@ -160,109 +160,131 @@ pub fn find(sh: *const Shell, buf: []const u8, cursor: usize) ?Match {
     if (cursor > buf.len) return null;
     // The cursor must be at the end of a word, not inside one.
     if (cursor < buf.len and !isBlank(buf[cursor]) and !isOperator(buf[cursor])) return null;
-    const text = buf[0..cursor];
+    var scan: Scan = .{ .sh = sh, .text = buf[0..cursor] };
+    while (scan.i < scan.text.len) {
+        if (!scan.step()) break;
+    }
+    return scan.found;
+}
 
-    var i: usize = 0;
-    var command = true;
-    // Set after a redirection operator: the next word is its target, which is
-    // never a command and does not change command position (`> out cmd` is
-    // parsed by Bash as a redirection followed by the command `cmd`).
-    var redir_target = false;
-    // Here-documents opened on the current line. Their bodies start after the
-    // next newline and run to a line equal to the delimiter, and nothing in a
-    // body is a command, as in Bash.
-    var docs: [max_docs]HereDoc = undefined;
-    var ndocs: usize = 0;
-    var heredoc_op: ?bool = null; // set while the next word is a delimiter; true for `<<-`
-    // Open `(` groups, so a `)` that ends a group inside a word can restore
-    // the command position of that word. Plain `( ... )` subshells restore
-    // nothing.
-    var stack: [max_depth]Group = undefined;
-    var depth: usize = 0;
-    // What the `(` at `i` opens, when the text before it already decided.
-    var next_group: Group.Kind = .subshell;
-    // Where the last group inside a word ended. Text right there continues
-    // that word (`X=$(pwd)@(x)`, `$(pwd)#x`): it is neither a new word nor a
-    // comment, as in Bash.
-    var word_end: usize = std.math.maxInt(usize);
-    // Where the last assignment word stopped, for `X=<(cmd)`.
-    var assign_end: usize = std.math.maxInt(usize);
-    while (i < text.len) {
-        const c = text[i];
-        const inside: Group.Kind = if (depth > 0) stack[depth - 1].kind else .subshell;
-        const literal = inside == .glob or inside == .array;
+/// The state of reading a command line up to the cursor, token by token.
+const Scan = struct {
+    sh: *const Shell,
+    text: []const u8,
+    i: usize = 0,
+    command: bool = true,
+    /// Set after a redirection operator: the next word is its target, which is
+    /// never a command and does not change command position (`> out cmd` is
+    /// parsed by Bash as a redirection followed by the command `cmd`).
+    redir_target: bool = false,
+    /// Here-documents opened on the current line. Their bodies start after the
+    /// next newline and run to a line equal to the delimiter, and nothing in a
+    /// body is a command, as in Bash.
+    docs: [max_docs]HereDoc = undefined,
+    ndocs: usize = 0,
+    /// Set while the next word is a delimiter; true for `<<-`.
+    heredoc_op: ?bool = null,
+    /// Open `(` groups, so a `)` that ends a group inside a word can restore
+    /// the command position of that word. Plain `( ... )` subshells restore
+    /// nothing.
+    stack: [max_depth]Group = undefined,
+    depth: usize = 0,
+    /// What the `(` at `i` opens, when the text before it already decided.
+    next_group: Group.Kind = .subshell,
+    /// Where the last group inside a word ended. Text right there continues
+    /// that word (`X=$(pwd)@(x)`, `$(pwd)#x`): it is neither a new word nor a
+    /// comment, as in Bash.
+    word_end: usize = std.math.maxInt(usize),
+    /// Where the last assignment word stopped, for `X=<(cmd)`.
+    assign_end: usize = std.math.maxInt(usize),
+    /// The abbreviation at the end of the text, once found.
+    found: ?Match = null,
+
+    /// Reads one token. False when the answer is settled: `found` holds it.
+    fn step(self: *Scan) bool {
+        const c = self.text[self.i];
+        const inside: Group.Kind = if (self.depth > 0) self.stack[self.depth - 1].kind else .subshell;
         if (isBlank(c)) {
-            i += 1;
-            continue;
-        }
-        if (inside == .glob and isOperator(c) and c != '(' and c != ')') {
-            i += 1;
-            continue;
-        }
-        if (isRedirectStart(text, i)) {
-            // `<`, `>`, `&>` and friends start a redirection, whose target is
-            // not a command.
-            if (c == '&') i += 1;
-            const op_start = i;
-            while (i < text.len and (text[i] == '<' or text[i] == '>' or text[i] == '&' or text[i] == '|')) : (i += 1) {
-                // `>&` and `>|` belong to the operator, but `>` after `&`
-                // already did.
-            }
-            heredoc_op = null;
-            if (std.mem.eql(u8, text[op_start..i], "<<")) {
-                heredoc_op = false;
-                if (i < text.len and text[i] == '-') {
-                    heredoc_op = true;
-                    i += 1;
-                }
-            }
-            const op = text[op_start..i];
-            if (c != '&' and op.len == 1 and i < text.len and text[i] == '(') {
-                // `<(` and `>(` are a word of their own, so what follows is an
-                // argument, unless they are the target of a redirection
-                // (`> >(tee log) cmd`) or continue a word (`X=<(cmd)`).
-                next_group = .subst;
-                const attached = op_start == assign_end or op_start == word_end;
-                command = command and (redir_target or attached);
-            }
-            redir_target = true;
-            continue;
-        }
-        if (c == '#' and i != word_end and inside != .glob) {
+            self.i += 1;
+        } else if (inside == .glob and isOperator(c) and c != '(' and c != ')') {
+            self.i += 1;
+        } else if (isRedirectStart(self.text, self.i)) {
+            self.redirection(c);
+        } else if (c == '#' and self.i != self.word_end and inside != .glob) {
             // A `#` at the start of a word begins a comment that runs to the
             // newline, which still ends the command. A `#` inside a word
             // (`a#b`) or in quotes never gets here.
-            while (i < text.len and text[i] != '\n') i += 1;
-            continue;
+            while (self.i < self.text.len and self.text[self.i] != '\n') self.i += 1;
+        } else if (isOperator(c)) {
+            return self.operator(c, inside);
+        } else {
+            return self.readWord();
         }
-        if (isOperator(c)) {
-            i += 1;
-            if (c == '(') {
-                const kind = if (next_group == .subshell and literal) inside else next_group;
-                // Nested too deep to know what an operator means.
-                if (depth == max_depth) return null;
-                stack[depth] = .{ .kind = kind, .command = command };
-                depth += 1;
-                command = kind == .subshell or kind == .subst;
-            } else if (c == ')' and depth > 0) {
-                depth -= 1;
-                command = true;
-                if (stack[depth].kind != .subshell) {
-                    command = stack[depth].command;
-                    word_end = i;
-                }
-            } else command = !literal;
-            next_group = .subshell;
-            redir_target = false;
-            heredoc_op = null;
-            if (c == '\n' and ndocs > 0) {
-                i = skipBodies(text, i, docs[0..ndocs]);
-                ndocs = 0;
+        return true;
+    }
+
+    /// `<`, `>`, `&>` and friends start a redirection, whose target is not a
+    /// command.
+    fn redirection(self: *Scan, c: u8) void {
+        const text = self.text;
+        if (c == '&') self.i += 1;
+        const op_start = self.i;
+        // `>&` and `>|` belong to the operator, but `>` after `&` already did.
+        while (self.i < text.len and (text[self.i] == '<' or text[self.i] == '>' or text[self.i] == '&' or text[self.i] == '|')) self.i += 1;
+        self.heredoc_op = null;
+        if (std.mem.eql(u8, text[op_start..self.i], "<<")) {
+            self.heredoc_op = false;
+            if (self.i < text.len and text[self.i] == '-') {
+                self.heredoc_op = true;
+                self.i += 1;
             }
-            continue;
         }
-        const start = i;
+        const op = text[op_start..self.i];
+        if (c != '&' and op.len == 1 and self.i < text.len and text[self.i] == '(') {
+            // `<(` and `>(` are a word of their own, so what follows is an
+            // argument, unless they are the target of a redirection
+            // (`> >(tee log) cmd`) or continue a word (`X=<(cmd)`).
+            self.next_group = .subst;
+            const attached = op_start == self.assign_end or op_start == self.word_end;
+            self.command = self.command and (self.redir_target or attached);
+        }
+        self.redir_target = true;
+    }
+
+    fn operator(self: *Scan, c: u8, inside: Group.Kind) bool {
+        self.i += 1;
+        const literal = inside == .glob or inside == .array;
+        if (c == '(') {
+            const kind = if (self.next_group == .subshell and literal) inside else self.next_group;
+            // Nested too deep to know what an operator means.
+            if (self.depth == max_depth) return false;
+            self.stack[self.depth] = .{ .kind = kind, .command = self.command };
+            self.depth += 1;
+            self.command = kind == .subshell or kind == .subst;
+        } else if (c == ')' and self.depth > 0) {
+            self.depth -= 1;
+            self.command = true;
+            if (self.stack[self.depth].kind != .subshell) {
+                self.command = self.stack[self.depth].command;
+                self.word_end = self.i;
+            }
+        } else self.command = !literal;
+        self.next_group = .subshell;
+        self.redir_target = false;
+        self.heredoc_op = null;
+        if (c == '\n' and self.ndocs > 0) {
+            self.i = skipBodies(self.text, self.i, self.docs[0..self.ndocs]);
+            self.ndocs = 0;
+        }
+        return true;
+    }
+
+    /// Reads a word and settles what it means for the command position.
+    fn readWord(self: *Scan) bool {
+        const text = self.text;
+        const start = self.i;
         var quoted = false;
+        var i = start;
         while (i < text.len) {
             if (isBlank(text[i]) or isOperator(text[i])) break;
             switch (text[i]) {
@@ -287,49 +309,50 @@ pub fn find(sh: *const Shell, buf: []const u8, cursor: usize) ?Match {
             i += 1;
         }
         if (i > text.len) i = text.len;
+        self.i = i;
         const word = text[start..i];
-        const continues = start == word_end;
-        next_group = .subshell;
+        const continues = start == self.word_end;
+        self.next_group = .subshell;
         if (i < text.len and text[i] == '(') {
             const last = word[word.len - 1];
             if (last == '$' and !(word.len >= 2 and word[word.len - 2] == '\\')) {
-                next_group = .subst;
+                self.next_group = .subst;
             } else if (isExtglobOpener(last)) {
-                next_group = .glob;
+                self.next_group = .glob;
             } else if (last == '=' and !continues and isAssignment(word)) {
-                next_group = .array;
+                self.next_group = .array;
             }
         }
-        if (redir_target) {
-            if (i == text.len) return null;
-            redir_target = false;
-            if (heredoc_op) |dash| {
-                if (ndocs < max_docs) {
-                    docs[ndocs].raw = word;
-                    docs[ndocs].dash = dash;
-                    ndocs += 1;
+        if (self.redir_target) {
+            if (i == text.len) return false;
+            self.redir_target = false;
+            if (self.heredoc_op) |dash| {
+                if (self.ndocs < max_docs) {
+                    self.docs[self.ndocs] = .{ .raw = word, .dash = dash };
+                    self.ndocs += 1;
                 }
-                heredoc_op = null;
+                self.heredoc_op = null;
             }
-            continue;
+            return true;
         }
         // A file descriptor number in front of a redirection (`2> err`).
-        if (!quoted and i < text.len and (text[i] == '<' or text[i] == '>') and allDigits(word)) continue;
+        if (!quoted and i < text.len and (text[i] == '<' or text[i] == '>') and allDigits(word)) return true;
         if (i == text.len) {
-            if (!command or quoted or continues) return null;
-            const expansion = sh.getAbbr(word) orelse return null;
-            return .{ .start = start, .end = i, .expansion = expansion };
+            if (!self.command or quoted or continues) return false;
+            const expansion = self.sh.getAbbr(word) orelse return false;
+            self.found = .{ .start = start, .end = i, .expansion = expansion };
+            return false;
         }
         // The first part of the word already settled its role.
-        if (continues) continue;
+        if (continues) return true;
         // `X="a b"` is an assignment, but a quoted keyword is a plain word, and
         // so is the `!` of `!(x)`.
-        const keeps = if (quoted or next_group == .glob) isAssignment(word) else keepsCommandPosition(word);
-        if (isAssignment(word)) assign_end = i;
-        command = command and keeps;
+        const keeps = if (quoted or self.next_group == .glob) isAssignment(word) else keepsCommandPosition(word);
+        if (isAssignment(word)) self.assign_end = i;
+        self.command = self.command and keeps;
+        return true;
     }
-    return null;
-}
+};
 
 fn findEnd(sh: *const Shell, buf: []const u8) ?Match {
     return find(sh, buf, buf.len);

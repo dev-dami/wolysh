@@ -81,6 +81,7 @@ pub fn watchChildren(enable: bool) void {
         act.handler = .{ .handler = onChild };
         act.flags |= linux.SA.RESTART;
         _ = linux.sigaction(.CHLD, &act, null);
+        proc.noteHandler(.CHLD, onChild);
         return;
     }
     child_changed.store(false, .monotonic);
@@ -112,6 +113,12 @@ pub fn wakePending() bool {
     if (wake_fd < 0) return false;
     var fds = [_]linux.pollfd{.{ .fd = wake_fd, .events = linux.POLL.IN, .revents = 0 }};
     return linux.poll(&fds, 1, 0) == 1;
+}
+
+/// True when `fd` already has input to read, so a read would not wait.
+pub fn inputWaiting(fd: i32) bool {
+    var fds = [_]linux.pollfd{.{ .fd = fd, .events = linux.POLL.IN, .revents = 0 }};
+    return linux.poll(&fds, 1, 0) == 1 and fds[0].revents & linux.POLL.IN != 0;
 }
 
 /// Reads one byte, reporting EINTR instead of retrying it. SIGHUP, SIGWINCH

@@ -8,6 +8,11 @@ const shell = @import("shell.zig");
 const expand = @import("expand.zig");
 const value = @import("../base/value.zig");
 const arrays = @import("arrays.zig");
+const scan = @import("arith/scan.zig");
+
+const isIdentStart = scan.isIdentStart;
+const isIdentChar = scan.isIdentChar;
+const expansionEnd = scan.expansionEnd;
 
 pub const Error = error{
     InvalidArithmetic,
@@ -19,6 +24,12 @@ pub const Error = error{
 /// dropped. Empty input is 0. On failure `errorMessage` says why.
 pub fn evaluate(sh: *shell.Shell, arena: std.mem.Allocator, src: []const u8) Error!i64 {
     message_len = 0;
+    if (sh.expansion_depth >= shell.max_expansion_depth) {
+        setMessage("{s}: expression nested too deeply", .{std.mem.trim(u8, src[0..@min(src.len, 40)], " \t\r\n")});
+        return error.InvalidArithmetic;
+    }
+    sh.expansion_depth += 1;
+    defer sh.expansion_depth -= 1;
     const text = try expandText(sh, arena, src);
     return evaluateExpanded(sh, arena, text);
 }
@@ -66,14 +77,6 @@ fn isSpaceByte(c: u8) bool {
     return c == ' ' or c == '\t' or c == '\n' or c == '\r';
 }
 
-fn isIdentStart(c: u8) bool {
-    return std.ascii.isAlphabetic(c) or c == '_';
-}
-
-fn isIdentChar(c: u8) bool {
-    return std.ascii.isAlphanumeric(c) or c == '_';
-}
-
 /// Replaces `$` expansions and command substitutions with their values and
 /// drops double quotes, leaving everything else for the evaluator.
 pub fn expandText(sh: *shell.Shell, arena: std.mem.Allocator, src: []const u8) Error![]const u8 {
@@ -109,64 +112,6 @@ pub fn expandText(sh: *shell.Shell, arena: std.mem.Allocator, src: []const u8) E
         }
     }
     return out.items;
-}
-
-/// End of the expansion or backtick substitution starting at `i`, or null when
-/// its closing delimiter is missing. A `$` that starts nothing ends at `i + 1`.
-fn expansionEnd(s: []const u8, i: usize) ?usize {
-    if (s[i] == '`') {
-        var j = i + 1;
-        while (j < s.len) : (j += 1) {
-            if (s[j] == '\\') {
-                j += 1;
-            } else if (s[j] == '`') {
-                return j + 1;
-            }
-        }
-        return null;
-    }
-    if (i + 1 >= s.len) return i + 1;
-    const c = s[i + 1];
-    if (c == '{' or c == '(') {
-        const close = matchingClose(s, i + 1) orelse return null;
-        return close + 1;
-    }
-    if (isIdentStart(c)) {
-        var j = i + 2;
-        while (j < s.len and isIdentChar(s[j])) j += 1;
-        return j;
-    }
-    if (std.ascii.isDigit(c) or std.mem.indexOfScalar(u8, "?$!#@*-", c) != null) return i + 2;
-    return i + 1;
-}
-
-/// Index of the delimiter closing the `(` or `{` at `open`, skipping quoted
-/// text and nested pairs.
-fn matchingClose(s: []const u8, open: usize) ?usize {
-    const open_c = s[open];
-    const close_c: u8 = if (open_c == '(') ')' else '}';
-    var depth: usize = 0;
-    var i = open;
-    while (i < s.len) : (i += 1) {
-        const c = s[i];
-        if (c == '\\') {
-            i += 1;
-        } else if (c == '\'') {
-            i = std.mem.indexOfScalarPos(u8, s, i + 1, '\'') orelse return null;
-        } else if (c == '"') {
-            i += 1;
-            while (i < s.len and s[i] != '"') : (i += 1) {
-                if (s[i] == '\\') i += 1;
-            }
-            if (i >= s.len) return null;
-        } else if (c == open_c) {
-            depth += 1;
-        } else if (c == close_c) {
-            depth -= 1;
-            if (depth == 0) return i;
-        }
-    }
-    return null;
 }
 
 const Kind = enum {
@@ -267,14 +212,6 @@ const Arith = struct {
     /// quote the text from here.
     last_start: usize = 0,
 
-    const State = struct {
-        pos: usize,
-        cur: Token,
-        prev: Kind,
-        after_prefix: bool,
-        last_start: usize,
-    };
-
     fn run(self: *Arith) Error!i64 {
         if (self.depth > max_depth) return self.fail("expression recursion level exceeded");
         try self.advance();
@@ -296,18 +233,6 @@ const Arith = struct {
     fn enter(self: *Arith) Error!void {
         self.depth += 1;
         if (self.depth > max_depth) return self.fail("expression recursion level exceeded");
-    }
-
-    fn save(self: *const Arith) State {
-        return .{ .pos = self.pos, .cur = self.cur, .prev = self.prev, .after_prefix = self.after_prefix, .last_start = self.last_start };
-    }
-
-    fn restore(self: *Arith, state: State) void {
-        self.pos = state.pos;
-        self.cur = state.cur;
-        self.prev = state.prev;
-        self.after_prefix = state.after_prefix;
-        self.last_start = state.last_start;
     }
 
     fn text(self: *const Arith, tok: Token) []const u8 {
@@ -350,7 +275,12 @@ const Arith = struct {
             self.pos = j;
             return .{ .kind = .ident, .start = i, .end = j };
         }
+        return self.lexOperator(i, after_prefix);
+    }
 
+    fn lexOperator(self: *Arith, i: usize, after_prefix: bool) Error!Token {
+        const s = self.src;
+        const c = s[i];
         const c1: u8 = if (i + 1 < s.len) s[i + 1] else 0;
         const c2: u8 = if (i + 2 < s.len) s[i + 2] else 0;
         var tok = Token{ .start = i };
@@ -425,36 +355,34 @@ const Arith = struct {
                     tok.kind = single;
                 }
             },
-            '+', '-' => {
-                const single: Kind = if (c == '+') .add else .sub;
-                if (c1 == c) {
-                    if (after_prefix) {
-                        self.pos = i;
-                        return self.fail(if (c == '+') "++: assignment requires lvalue" else "--: assignment requires lvalue");
-                    }
-                    if (self.prev == .ident) {
-                        tok.kind = if (c == '+') .post_inc else .post_dec;
-                        width = 2;
-                    } else if (identFollows(s, i + 2)) {
-                        tok.kind = if (c == '+') .pre_inc else .pre_dec;
-                        width = 2;
-                    } else {
-                        // `++5` is two unary pluses, as in bash.
-                        tok.kind = single;
-                    }
-                } else if (c1 == '=') {
-                    tok.kind = .op_assign;
-                    tok.op = single;
-                    width = 2;
-                } else {
-                    tok.kind = single;
-                }
-            },
+            '+', '-' => width = try self.lexPlusMinus(&tok, i, c1, after_prefix),
             else => tok.kind = .invalid,
         }
         tok.end = i + width;
         self.pos = tok.end;
         return tok;
+    }
+
+    /// `+`, `-`, `++`, `--`, `+=` and `-=`. Sets the kind and returns the width.
+    fn lexPlusMinus(self: *Arith, tok: *Token, i: usize, c1: u8, after_prefix: bool) Error!usize {
+        const plus = self.src[i] == '+';
+        const single: Kind = if (plus) .add else .sub;
+        tok.kind = single;
+        if (c1 == '=') {
+            tok.kind = .op_assign;
+            tok.op = single;
+            return 2;
+        }
+        if (c1 != self.src[i]) return 1;
+        if (after_prefix) {
+            self.pos = i;
+            return self.fail(if (plus) "++: assignment requires lvalue" else "--: assignment requires lvalue");
+        }
+        // `++5` is two unary pluses, as in bash.
+        const post = self.prev == .ident;
+        if (!post and !identFollows(self.src, i + 2)) return 1;
+        tok.kind = if (post) (if (plus) .post_inc else .post_dec) else (if (plus) .pre_inc else .pre_dec);
+        return 2;
     }
 
     /// The `]` closing the subscript opened at `open`.
@@ -526,8 +454,7 @@ const Arith = struct {
     fn assignment(self: *Arith) Error!i64 {
         try self.enter();
         defer self.depth -= 1;
-        if (self.cur.kind == .ident) {
-            const state = self.save();
+        if (self.cur.kind == .ident and self.assignFollows()) {
             const name = self.text(self.cur);
             try self.advance();
             switch (self.cur.kind) {
@@ -546,7 +473,7 @@ const Arith = struct {
                     try self.store(name, v);
                     return v;
                 },
-                else => self.restore(state),
+                else => unreachable,
             }
         }
         const v = try self.conditional();
@@ -554,6 +481,24 @@ const Arith = struct {
             return self.fail("attempted assignment to non-variable");
         }
         return v;
+    }
+
+    /// Whether the token after the current name is `=` or `op=`, read from
+    /// the text so that a name that is not assigned is not lexed twice.
+    fn assignFollows(self: *const Arith) bool {
+        const s = self.src;
+        var i = self.pos;
+        while (i < s.len and isSpaceByte(s[i])) i += 1;
+        if (i >= s.len) return false;
+        const c = s[i];
+        const c1: u8 = if (i + 1 < s.len) s[i + 1] else 0;
+        const c2: u8 = if (i + 2 < s.len) s[i + 2] else 0;
+        return switch (c) {
+            '=' => c1 != '=',
+            '<', '>' => c1 == c and c2 == '=',
+            '&', '|', '*', '/', '%', '^', '+', '-' => c1 == '=',
+            else => false,
+        };
     }
 
     fn conditional(self: *Arith) Error!i64 {
@@ -776,6 +721,15 @@ const Arith = struct {
     }
 
     fn nested(self: *Arith, src: []const u8) Error!i64 {
+        // Short plain decimal text (a loop counter) is its own value. A
+        // leading zero means octal and a `#` a base, so those go to the lexer.
+        if (src.len > 0 and src.len <= 18 and src[0] != '0' and self.depth < max_depth) {
+            var v: i64 = 0;
+            for (src) |ch| {
+                if (ch < '0' or ch > '9') break;
+                v = v * 10 + (ch - '0');
+            } else return v;
+        }
         var sub = Arith{ .sh = self.sh, .arena = self.arena, .src = src, .depth = self.depth + 1 };
         return sub.run();
     }
@@ -1087,4 +1041,41 @@ test "deep nesting fails cleanly" {
     @memset(negations[0..depth], '!');
     negations[depth] = '1';
     try testing.expectError(error.InvalidArithmetic, evaluate(&sh, arena, negations));
+}
+
+test "a name is told from an assignment by the text after it" {
+    var sh = try shell.Shell.initBare(testing.allocator);
+    defer sh.deinit();
+    var state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+
+    try sh.setVar("a", .{ .string = "6" });
+    try expectValue(&sh, arena, "a == 6", 1);
+    try expectValue(&sh, arena, "a <= 6", 1);
+    try expectValue(&sh, arena, "a >= 7", 0);
+    try expectValue(&sh, arena, "a != 6", 0);
+    try expectValue(&sh, arena, "a ** 2", 36);
+    try expectValue(&sh, arena, "a && 2", 1);
+    try expectValue(&sh, arena, "a<<1", 12);
+    try expectValue(&sh, arena, "a = 3", 3);
+    try expectValue(&sh, arena, "a   +=  4", 7);
+    try expectValue(&sh, arena, "a<<=1", 14);
+    try expectValue(&sh, arena, "a>>= 2", 3);
+    try expectValue(&sh, arena, "a**2", 9);
+    try testing.expectError(error.InvalidArithmetic, evaluate(&sh, arena, "a ** = 2"));
+
+    // Plain decimal text in a variable is read directly; octal, bases and
+    // text that is not a bare number keep their meaning.
+    try sh.setVar("n", .{ .string = "123" });
+    try sh.setVar("z", .{ .string = "0" });
+    try sh.setVar("o", .{ .string = "017" });
+    try sh.setVar("h", .{ .string = "16#ff" });
+    try sh.setVar("e", .{ .string = "4*5" });
+    try sh.setVar("big", .{ .string = "1234567890123456789" });
+    try expectValue(&sh, arena, "n + z", 123);
+    try expectValue(&sh, arena, "o", 15);
+    try expectValue(&sh, arena, "h", 255);
+    try expectValue(&sh, arena, "e", 20);
+    try expectValue(&sh, arena, "big", 1234567890123456789);
 }

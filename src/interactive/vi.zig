@@ -143,13 +143,20 @@ fn command(ed: *Editor, c: u8) Outcome {
         return .handled;
     }
 
-    const n = st.takeCount();
+    if (normalCommand(ed, c, st.takeCount())) clampCursor(ed);
+    return .handled;
+}
+
+/// A normal-mode key that is not a line key or an operator's motion. False
+/// when it only armed something for the next key, and moved nothing.
+fn normalCommand(ed: *Editor, c: u8, n: usize) bool {
+    const st = &ed.vi;
     const len = ed.buf.items.len;
     switch (c) {
         'd', 'c', 'y' => {
             st.operator = c;
             st.operator_count = n;
-            return .handled;
+            return false;
         },
         'i' => enterInsert(ed),
         'a' => {
@@ -182,7 +189,7 @@ fn command(ed: *Editor, c: u8) Outcome {
         'r' => {
             st.replace_pending = true;
             st.count = n;
-            return .handled;
+            return false;
         },
         '~' => toggleCase(ed, n),
         'p' => put(ed, n, true),
@@ -208,7 +215,7 @@ fn command(ed: *Editor, c: u8) Outcome {
         '/', '?' => {
             st.searching = c;
             st.query.clearRetainingCapacity();
-            return .handled;
+            return false;
         },
         'n' => search(ed, st.last_search, n),
         'N' => search(ed, if (st.last_search == '/') '?' else '/', n),
@@ -216,8 +223,7 @@ fn command(ed: *Editor, c: u8) Outcome {
             ed.cursor = m.target;
         },
     }
-    clampCursor(ed);
-    return .handled;
+    return true;
 }
 
 /// In normal mode the cursor sits on a character, never after the last one.

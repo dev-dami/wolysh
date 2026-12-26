@@ -103,10 +103,6 @@ pub const Recognizer = struct {
         };
     }
 
-    fn detect(self: *Recognizer, framework: Framework) void {
-        self.frameworks.insert(framework);
-    }
-
     noinline fn dupe(self: *Recognizer, s: []const u8) []const u8 {
         return self.arena.dupe(u8, utf8Prefix(trim(s), max_field)) catch self.noMemory("");
     }
@@ -123,7 +119,7 @@ pub const Recognizer = struct {
 
     /// Records a failure, or returns the one already recorded under `name`.
     noinline fn add(self: *Recognizer, framework: Framework, name_text: []const u8, line: u64) ?u32 {
-        self.detect(framework);
+        self.frameworks.insert(framework);
         const name = utf8Prefix(trim(name_text), max_field);
         if (self.by_name.get(name)) |index| return index;
         if (self.list.items.len >= max_failures) {
@@ -151,7 +147,7 @@ pub const Recognizer = struct {
                         const owned = self.arena.dupe(u8, name) catch return self.noMemory(@as(?u32, index));
                         self.list.items[index].name = owned;
                         self.by_name.put(self.arena, owned, index) catch return self.noMemory(@as(?u32, index));
-                        self.detect(framework);
+                        self.frameworks.insert(framework);
                         return index;
                     }
                     from = at + separator.len;
@@ -174,7 +170,7 @@ pub const Recognizer = struct {
     }
 
     noinline fn addCounts(self: *Recognizer, framework: Framework, counts: Counts) void {
-        self.detect(framework);
+        self.frameworks.insert(framework);
         if (counts.passed) |n| self.counts.passed = (self.counts.passed orelse 0) + n;
         if (counts.failed) |n| self.counts.failed = (self.counts.failed orelse 0) + n;
         if (counts.skipped) |n| self.counts.skipped = (self.counts.skipped orelse 0) + n;
@@ -269,7 +265,7 @@ pub const Recognizer = struct {
     fn cargo(self: *Recognizer, number: u64, line: []const u8, t: []const u8) bool {
         switch (t[0]) {
             'r' => if (startsWith(t, "running ") and (endsWith(t, " tests") or endsWith(t, " test"))) {
-                self.detect(.cargo);
+                self.frameworks.insert(.cargo);
                 return true;
             },
             't' => {
@@ -280,7 +276,7 @@ pub const Recognizer = struct {
                 }
                 if (startsWith(line, "test ")) {
                     if (endsWith(line, " ... ok") or endsWith(line, " ... ignored")) {
-                        self.detect(.cargo);
+                        self.frameworks.insert(.cargo);
                         return true;
                     }
                     const at = find(line, " ... ") orelse return false;
@@ -288,7 +284,7 @@ pub const Recognizer = struct {
                     if (startsWith(outcome, "FAILED")) {
                         _ = self.add(.cargo, line[5..at], number);
                     } else if (startsWith(outcome, "ok") or startsWith(outcome, "ignored") or startsWith(outcome, "bench")) {
-                        self.detect(.cargo);
+                        self.frameworks.insert(.cargo);
                     } else return false;
                     return true;
                 }
@@ -344,7 +340,7 @@ pub const Recognizer = struct {
         if (startsWith(t, "collected ") or startsWith(t, "collecting ") or
             startsWith(line, "PASSED ") or startsWith(line, "SKIPPED "))
         {
-            self.detect(.pytest);
+            self.frameworks.insert(.pytest);
             return true;
         }
         // Verbose and progress lines end with a percentage.
@@ -358,7 +354,7 @@ pub const Recognizer = struct {
                 }
             }
             if (find(t, ".py") != null) {
-                self.detect(.pytest);
+                self.frameworks.insert(.pytest);
                 return true;
             }
             return false;
@@ -381,7 +377,7 @@ pub const Recognizer = struct {
             else => if (line.len == t.len or !self.frameworks.contains(.go)) return false,
         }
         if (startsWith(t, "=== RUN ")) {
-            self.detect(.go);
+            self.frameworks.insert(.go);
             self.go_current = self.dupe(t["=== RUN ".len..]);
             return true;
         }
@@ -409,7 +405,7 @@ pub const Recognizer = struct {
             return true;
         }
         if (startsWith(line, "ok  \t") or startsWith(line, "FAIL\t")) {
-            self.detect(.go);
+            self.frameworks.insert(.go);
             if (find(line, " [build failed]") orelse find(line, " [setup failed]")) |at| {
                 const index = self.add(.go, line[5..at], number);
                 self.setReason(index, line[at + 2 .. line.len - 1]);
@@ -449,7 +445,7 @@ pub const Recognizer = struct {
         }
         const vitest_seen = self.frameworks.contains(.vitest);
         if (startsWith(t, "PASS ") and looksLikePath(trimLeft(t[5..]))) {
-            self.detect(if (vitest_seen) .vitest else .jest);
+            self.frameworks.insert(if (vitest_seen) .vitest else .jest);
             return true;
         }
         if (startsWith(t, "FAIL ")) {
@@ -488,7 +484,7 @@ pub const Recognizer = struct {
             return true;
         }
         if (startsWith(t, "Test Suites:")) {
-            self.detect(.jest);
+            self.frameworks.insert(.jest);
             return true;
         }
         if (startsWith(t, "Tests ") and leadingNumber(trimLeft(t[6..])) != null) {
@@ -496,7 +492,7 @@ pub const Recognizer = struct {
             return true;
         }
         if (startsWith(t, "Test Files ") or startsWith(t, "❯ ")) {
-            self.detect(.vitest);
+            self.frameworks.insert(.vitest);
             return true;
         }
         return false;
@@ -511,7 +507,7 @@ pub const Recognizer = struct {
         }
         if (std.ascii.isDigit(t[0])) {
             if (parseZigHeader(t)) |header| {
-                self.detect(.zig);
+                self.frameworks.insert(.zig);
                 self.zig_name = null;
                 if (std.mem.eql(u8, header.rest, "OK") or std.mem.eql(u8, header.rest, "SKIP")) return true;
                 if (startsWith(header.rest, "FAIL (")) {
@@ -557,7 +553,7 @@ pub const Recognizer = struct {
         }
         // `Build Summary: 1/3 steps succeeded (1 failed); 1/3 tests passed (1 skipped, 1 failed)`
         if (startsWith(t, "Build Summary: ")) {
-            self.detect(.zig);
+            self.frameworks.insert(.zig);
             const at = find(t, " tests passed") orelse return true;
             var start = at;
             while (start > 0 and t[start - 1] != ' ' and t[start - 1] != ';') start -= 1;
@@ -586,13 +582,13 @@ pub const Recognizer = struct {
         if (endsWith(line, " ... ok") or endsWith(line, " ... expected failure") or
             (startsWith(line, "test") and find(line, " ... skipped") != null))
         {
-            self.detect(.unittest);
+            self.frameworks.insert(.unittest);
             return true;
         }
         if (startsWith(line, "Ran ") and find(line, " test") != null) {
             const end = std.mem.indexOfScalarPos(u8, line, 4, ' ') orelse return false;
             self.unittest_ran = parseNumber(line[4..end]) orelse return false;
-            self.detect(.unittest);
+            self.frameworks.insert(.unittest);
             return true;
         }
         if (self.unittest_ran) |ran| {
@@ -649,7 +645,7 @@ pub const Recognizer = struct {
     // Maven Surefire and Gradle (JUnit)
     fn junit(self: *Recognizer, number: u64, line: []const u8, body: []const u8, bracketed: bool) bool {
         if (startsWith(body, "Tests run: ")) {
-            self.detect(.junit);
+            self.frameworks.insert(.junit);
             // Per-class lines carry a time; the totals line does not.
             if (find(body, "Time elapsed") == null) {
                 const failed = keyedCount(body, "Failures: ") + keyedCount(body, "Errors: ");
@@ -680,7 +676,7 @@ pub const Recognizer = struct {
                 return true;
             }
             if (endsWith(line, " PASSED") or endsWith(line, " SKIPPED")) {
-                self.detect(.junit);
+                self.frameworks.insert(.junit);
                 return true;
             }
         }
@@ -722,7 +718,7 @@ pub const Recognizer = struct {
             return false;
         }
         if (std.mem.eql(u8, line, "Failures:")) {
-            self.detect(.rspec);
+            self.frameworks.insert(.rspec);
             self.numbered = .rspec;
             return true;
         }

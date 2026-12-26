@@ -9,6 +9,7 @@
 
 const std = @import("std");
 const linux = @import("../base/os.zig").linux;
+const message = @import("../base/message.zig");
 const sys = @import("../base/sys.zig");
 const Shell = @import("../shell/shell.zig").Shell;
 
@@ -36,13 +37,13 @@ pub const Ctx = struct {
 
     pub fn errFmt(self: Ctx, comptime fmt: []const u8, args: anytype) void {
         var buf: [512]u8 = undefined;
-        const text = std.fmt.bufPrint(&buf, fmt, args) catch return;
+        const text = message.bufPrint(&buf, fmt, args) catch return;
         self.err(text);
     }
 
     pub fn outFmt(self: Ctx, comptime fmt: []const u8, args: anytype) void {
         var buf: [1024]u8 = undefined;
-        const text = std.fmt.bufPrint(&buf, fmt, args) catch return;
+        const text = message.bufPrint(&buf, fmt, args) catch return;
         self.out(text);
     }
 };
@@ -55,18 +56,19 @@ pub const Builtin = struct {
     enabled: bool = true,
 };
 
-var table: []Builtin = &.{};
+pub const IndexOf = *const fn ([]const u8) ?usize;
 
-pub fn install(all_builtins: []Builtin) void {
+var table: []Builtin = &.{};
+/// Where a name is in `table`.
+var index_of: IndexOf = undefined;
+
+pub fn install(all_builtins: []Builtin, indexOf: IndexOf) void {
     table = all_builtins;
+    index_of = indexOf;
 }
 
 /// Every builtin, turned off or not.
-pub fn all() []const Builtin {
-    return installed();
-}
-
-fn installed() []Builtin {
+pub fn all() []Builtin {
     // Without this check every builtin would be a "command not found". Not
     // `@panic`, whose stack-trace printer would add 200 KB to the binary.
     if (table.len == 0) {
@@ -77,10 +79,8 @@ fn installed() []Builtin {
 }
 
 fn find(name: []const u8) ?*Builtin {
-    for (installed()) |*b| {
-        if (std.mem.eql(u8, b.name, name)) return b;
-    }
-    return null;
+    const builtins = all();
+    return &builtins[index_of(name) orelse return null];
 }
 
 /// The builtin called `name` unless `enable -n` turned it off.

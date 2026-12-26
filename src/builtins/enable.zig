@@ -7,6 +7,7 @@ const std = @import("std");
 const builtins = @import("../exec/builtin.zig");
 const options = @import("options.zig");
 
+const common = @import("common.zig");
 const Ctx = builtins.Ctx;
 
 const usage = "wsh: enable: usage: enable [-a] [-dnps] [-f filename] [name ...]\n";
@@ -34,11 +35,7 @@ pub fn run(ctx: Ctx) u8 {
     while (true) {
         switch (parser.next()) {
             .end => break,
-            .invalid, .missing => |c| {
-                ctx.errFmt("wsh: enable: -{c}: invalid option\n", .{c});
-                ctx.err(usage);
-                return 2;
-            },
+            .invalid, .missing => |c| return common.badOption(ctx, "enable", c, usage),
             .option => |c| switch (c) {
                 'a' => all = true,
                 'n' => disable = true,

@@ -126,29 +126,40 @@ pub fn wrapCompound(self: *Parser, kind: ast.Compound.Kind, start: usize, line: 
 /// `if cond { } [else ...]` or `if list; then list; [elif ...] [else list;] fi`.
 /// The current token is `if` or `elif`.
 pub fn parseIfClause(self: *Parser) Error!ast.If {
-    self.advance(); // `if` / `elif`
-    const cond = try self.parseCondition("then");
-    if (cond.native) {
-        const then = try self.parseBlock();
-        return .{ .cond = cond.value, .then = then, .else_ = try self.parseNativeElse() };
+    // An `elif` chain is read in a loop and linked back to front, so a long
+    // chain costs no parser recursion and does not count as nesting.
+    const Elif = struct { cond: ast.Condition, then: *ast.Block, start: usize, line: u32 };
+    var chain: std.ArrayList(Elif) = .empty;
+    var tail: ast.If = undefined;
+    while (true) {
+        self.advance(); // `if` / `elif`
+        const cond = try self.parseCondition("then");
+        if (cond.native) {
+            const then = try self.parseBlock();
+            tail = .{ .cond = cond.value, .then = then, .else_ = try self.parseNativeElse() };
+            break;
+        }
+        self.advance(); // `then`
+        const then = try self.parsePosixBody(&.{ "elif", "else", "fi" }, "expected 'fi' to close the 'if'");
+        if (isKeyword(self.tok, "elif")) {
+            try chain.append(self.arena, .{ .cond = cond.value, .then = then, .start = self.tok.start, .line = lineOf(self.tok) });
+            continue;
+        }
+        var else_: ?*ast.Block = null;
+        if (isKeyword(self.tok, "else")) {
+            self.advance();
+            else_ = try self.parsePosixBody(&.{"fi"}, "expected 'fi' to close the 'if'");
+        }
+        self.advance(); // `fi`, shared by the whole chain
+        tail = .{ .cond = cond.value, .then = then, .else_ = else_ };
+        break;
     }
-    self.advance(); // `then`
-    const then = try self.parsePosixBody(&.{ "elif", "else", "fi" }, "expected 'fi' to close the 'if'");
-    var else_: ?*ast.Block = null;
-    if (isKeyword(self.tok, "elif")) {
-        const start = self.tok.start;
-        const line = lineOf(self.tok);
-        // The nested clause consumes the shared `fi`.
-        const nested = try self.parseIfClause();
-        else_ = try self.wrapCompound(.{ .if_ = nested }, start, line);
-        return .{ .cond = cond.value, .then = then, .else_ = else_ };
+    while (chain.pop()) |c| {
+        // Copied first: `tail` is also the result, which Zig fills field by field.
+        const inner = tail;
+        tail = .{ .cond = c.cond, .then = c.then, .else_ = try self.wrapCompound(.{ .if_ = inner }, c.start, c.line), .else_is_elif = true };
     }
-    if (isKeyword(self.tok, "else")) {
-        self.advance();
-        else_ = try self.parsePosixBody(&.{"fi"}, "expected 'fi' to close the 'if'");
-    }
-    self.advance(); // `fi`
-    return .{ .cond = cond.value, .then = then, .else_ = else_ };
+    return tail;
 }
 
 /// `else { }` or `else if ...` after a native `if` block. The `else` may
@@ -166,6 +177,9 @@ pub fn parseNativeElse(self: *Parser) Error!?*ast.Block {
     if (isKeyword(self.tok, "if")) {
         const start = self.tok.start;
         const line = lineOf(self.tok);
+        // This link does not pass through `parseStmt`, so it counts itself.
+        try self.enter();
+        defer self.leave();
         const nested = try self.parseIfClause();
         return try self.wrapCompound(.{ .if_ = nested }, start, line);
     }

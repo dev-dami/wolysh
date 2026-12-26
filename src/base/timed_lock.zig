@@ -109,6 +109,35 @@ pub fn lockExclusive(fd: i32, wait_ms: u64, stop: ?StopCheck) Result {
     return waitWithHelper(fd, deadline, stop) orelse pollUntil(fd, deadline, stop);
 }
 
+/// What changes when someone replaces or rewrites a file: enough to tell that
+/// a lock holder is making progress.
+const FileStamp = struct { present: bool = false, ino: u64 = 0, size: u64 = 0, sec: i64 = 0, nsec: u32 = 0 };
+
+fn fileStamp(path: [*:0]const u8) FileStamp {
+    var st: linux.Statx = undefined;
+    if (linux.errno(linux.statx(linux.AT.FDCWD, path, 0, .{ .MTIME = true, .SIZE = true, .INO = true }, &st)) != .SUCCESS) return .{};
+    return .{ .present = true, .ino = st.ino, .size = st.size, .sec = st.mtime.sec, .nsec = st.mtime.nsec };
+}
+
+/// Like `lockExclusive`, but a wait of `wait_ms` that ends while the file at
+/// `watched` has changed is not final: the holders ahead are getting through,
+/// so it waits again. Only a whole wait with the file unchanged (a stuck
+/// holder), or `cap_ms` in total, gives `.timeout`. A waiter woken from a
+/// queue of shells that release and re-take the lock in bursts can be passed
+/// over for longer than any fixed `wait_ms`.
+pub fn lockWhileProgress(fd: i32, wait_ms: u64, cap_ms: u64, stop: ?StopCheck, watched: [*:0]const u8) Result {
+    const end = monotonicNs() + cap_ms * std.time.ns_per_ms;
+    var seen = fileStamp(watched);
+    while (true) {
+        const left_ms = (end -| monotonicNs()) / std.time.ns_per_ms;
+        const r = lockExclusive(fd, @min(wait_ms, left_ms), stop);
+        if (r != .timeout or left_ms <= wait_ms) return r;
+        const now = fileStamp(watched);
+        if (std.meta.eql(now, seen)) return r;
+        seen = now;
+    }
+}
+
 /// Fallback when no helper can be started (macOS, an old kernel without
 /// `CLONE_PIDFD`, a process limit) or the helper cannot close the shell's
 /// descriptors (a kernel before 5.9, which lacks `close_range`): poll with
@@ -126,13 +155,10 @@ fn pollUntil(fd: i32, deadline: u64, stop: ?StopCheck) Result {
     }
 }
 
-/// Null when the helper could not be started.
-fn waitWithHelper(fd: i32, deadline: u64, stop: ?StopCheck) ?Result {
-    // macOS has no `clone`: a child always raises SIGCHLD and shows up in
-    // `waitpid(-1)`, so the lock is polled there.
-    if (os.is_darwin) return null;
+/// Starts the helper that waits for the lock for us, with a pidfd in `pidfd`.
+/// Null when it could not be started.
+fn startHelper(fd: i32, pidfd: *i32) ?linux.pid_t {
     const arg: HelperArg = .{ .fd = fd, .parent = linux.getpid() };
-    var pidfd: i32 = -1;
     // Block every signal around the clone so the helper starts with all of
     // them blocked and no shell handler can run in it; the shell's own mask
     // is back right after, so a signal that came meanwhile is only delayed.
@@ -140,43 +166,51 @@ fn waitWithHelper(fd: i32, deadline: u64, stop: ?StopCheck) ?Result {
     var old_mask: linux.sigset_t = undefined;
     _ = linux.sigprocmask(linux.SIG.SETMASK, &all, &old_mask);
     const stack_top = @intFromPtr(&helper_stack) + helper_stack.len;
-    const rc = linux.clone(helper, stack_top, linux.CLONE.VM | linux.CLONE.PIDFD, @intFromPtr(&arg), &pidfd, 0, null);
+    const rc = linux.clone(helper, stack_top, linux.CLONE.VM | linux.CLONE.PIDFD, @intFromPtr(&arg), pidfd, 0, null);
     _ = linux.sigprocmask(linux.SIG.SETMASK, &old_mask, null);
     if (linux.errno(rc) != .SUCCESS) return null;
-    const pid: linux.pid_t = @intCast(rc);
-    defer _ = linux.close(pidfd);
+    return @intCast(rc);
+}
 
-    var exited = false;
-    var stopped = false;
-    // Signals stay blocked except inside `ppoll`, whose mask argument opens
-    // them atomically with the wait. A SIGINT that arrives between the stop
-    // check and the wait is then delivered by it (EINTR), not lost.
-    var wait_mask: linux.sigset_t = undefined;
-    _ = linux.sigprocmask(linux.SIG.SETMASK, &all, &wait_mask);
-    defer _ = linux.sigprocmask(linux.SIG.SETMASK, &wait_mask, null);
+const HelperWait = enum { exited, stopped, timeout };
+
+/// Waits for the helper behind `pidfd` to exit, a stop request or the deadline.
+fn awaitHelper(pidfd: i32, deadline: u64, stop: ?StopCheck, wait_mask: *const linux.sigset_t) HelperWait {
     while (true) {
-        if (stopRequested(stop)) {
-            stopped = true;
-            break;
-        }
+        if (stopRequested(stop)) return .stopped;
         const now = monotonicNs();
-        if (now >= deadline) break;
+        if (now >= deadline) return .timeout;
         const left = deadline - now;
         var ts: linux.timespec = .{ .sec = @intCast(left / std.time.ns_per_s), .nsec = @intCast(left % std.time.ns_per_s) };
         var fds = [_]linux.pollfd{.{ .fd = pidfd, .events = linux.POLL.IN, .revents = 0 }};
-        const prc = linux.ppoll(&fds, 1, &ts, &wait_mask);
+        const prc = linux.ppoll(&fds, 1, &ts, wait_mask);
         switch (linux.errno(prc)) {
-            .SUCCESS => if (prc > 0) {
-                exited = true;
-                break;
-            },
-            .INTR => if (stopRequested(stop)) {
-                stopped = true;
-                break;
-            },
-            else => break,
+            .SUCCESS => if (prc > 0) return .exited,
+            .INTR => if (stopRequested(stop)) return .stopped,
+            else => return .timeout,
         }
     }
+}
+
+/// Null when the helper could not be started.
+fn waitWithHelper(fd: i32, deadline: u64, stop: ?StopCheck) ?Result {
+    // macOS has no `clone`: a child always raises SIGCHLD and shows up in
+    // `waitpid(-1)`, so the lock is polled there.
+    if (os.is_darwin) return null;
+    var pidfd: i32 = -1;
+    const pid = startHelper(fd, &pidfd) orelse return null;
+    defer _ = linux.close(pidfd);
+
+    // Signals stay blocked except inside `ppoll`, whose mask argument opens
+    // them atomically with the wait. A SIGINT that arrives between the stop
+    // check and the wait is then delivered by it (EINTR), not lost.
+    const all = linux.sigfillset();
+    var wait_mask: linux.sigset_t = undefined;
+    _ = linux.sigprocmask(linux.SIG.SETMASK, &all, &wait_mask);
+    defer _ = linux.sigprocmask(linux.SIG.SETMASK, &wait_mask, null);
+    const waited = awaitHelper(pidfd, deadline, stop, &wait_mask);
+    const exited = waited == .exited;
+    const stopped = waited == .stopped;
     if (!exited) _ = linux.kill(pid, .KILL);
     var status: u32 = 0;
     while (true) switch (linux.errno(linux.wait4(pid, &status, WCLONE, null))) {
@@ -448,4 +482,86 @@ test "the polling fallback checks for an interrupt before taking the lock" {
     const other = openLockFile(path);
     defer _ = linux.close(other);
     try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.flock(other, posix.LOCK.EX | posix.LOCK.NB)));
+}
+
+/// Test holder: takes the lock, rewrites `store` (temp file and rename, as the
+/// real store is written) every 50 ms for `busy_ms`, unlocks and exits.
+fn forkWriter(lock_fd: i32, store: [:0]const u8, tmp: [:0]const u8, busy_ms: u64) linux.pid_t {
+    const rc = linux.fork();
+    if (rc != 0) return @intCast(rc);
+    const t0 = monotonicNs();
+    var n: u8 = 0;
+    while ((monotonicNs() - t0) / std.time.ns_per_ms < busy_ms) : (n +%= 1) {
+        const f = openLockFile(tmp);
+        _ = linux.write(f, &[_]u8{n}, 1);
+        _ = linux.close(f);
+        _ = linux.rename(tmp.ptr, store.ptr);
+        _ = linux.nanosleep(&.{ .sec = 0, .nsec = 50 * std.time.ns_per_ms }, null);
+    }
+    _ = linux.flock(lock_fd, posix.LOCK.UN);
+    linux.exit(0);
+}
+
+test "a waiter outlasts the wait while the holder keeps rewriting the store" {
+    var b1: [64]u8 = undefined;
+    var b2: [64]u8 = undefined;
+    var b3: [64]u8 = undefined;
+    const lock_path = tmpPath(&b1, "p");
+    const store = tmpPath(&b2, "ps");
+    const tmp = tmpPath(&b3, "pt");
+    defer _ = linux.unlink(lock_path.ptr);
+    defer _ = linux.unlink(store.ptr);
+    defer _ = linux.unlink(tmp.ptr);
+    const holder = openLockFile(lock_path);
+    defer _ = linux.close(holder);
+    try testing.expectEqual(Result.acquired, lockExclusive(holder, 100, null));
+    const waiter = openLockFile(lock_path);
+    defer _ = linux.close(waiter);
+    const pid = forkWriter(holder, store, tmp, 700);
+    // 700 ms of writes against a 200 ms wait: only the progress rule gets in.
+    try testing.expectEqual(Result.acquired, lockWhileProgress(waiter, 200, 5000, null, store.ptr));
+    var status: u32 = 0;
+    _ = linux.waitpid(pid, &status, 0);
+}
+
+test "a holder that never writes still times out after one wait" {
+    var b1: [64]u8 = undefined;
+    var b2: [64]u8 = undefined;
+    const lock_path = tmpPath(&b1, "q");
+    const store = tmpPath(&b2, "qs");
+    defer _ = linux.unlink(lock_path.ptr);
+    const holder = openLockFile(lock_path);
+    defer _ = linux.close(holder);
+    try testing.expectEqual(Result.acquired, lockExclusive(holder, 100, null));
+    const waiter = openLockFile(lock_path);
+    defer _ = linux.close(waiter);
+    const t0 = monotonicNs();
+    try testing.expectEqual(Result.timeout, lockWhileProgress(waiter, 200, 5000, null, store.ptr));
+    const took_ms = (monotonicNs() - t0) / std.time.ns_per_ms;
+    try testing.expect(took_ms >= 190 and took_ms < 1000);
+}
+
+test "the overall cap ends the wait even while the holder keeps writing" {
+    var b1: [64]u8 = undefined;
+    var b2: [64]u8 = undefined;
+    var b3: [64]u8 = undefined;
+    const lock_path = tmpPath(&b1, "r");
+    const store = tmpPath(&b2, "rs");
+    const tmp = tmpPath(&b3, "rt");
+    defer _ = linux.unlink(lock_path.ptr);
+    defer _ = linux.unlink(store.ptr);
+    defer _ = linux.unlink(tmp.ptr);
+    const holder = openLockFile(lock_path);
+    defer _ = linux.close(holder);
+    try testing.expectEqual(Result.acquired, lockExclusive(holder, 100, null));
+    const waiter = openLockFile(lock_path);
+    defer _ = linux.close(waiter);
+    const pid = forkWriter(holder, store, tmp, 1500);
+    const t0 = monotonicNs();
+    try testing.expectEqual(Result.timeout, lockWhileProgress(waiter, 200, 600, null, store.ptr));
+    const took_ms = (monotonicNs() - t0) / std.time.ns_per_ms;
+    try testing.expect(took_ms >= 550 and took_ms < 1200);
+    _ = linux.kill(pid, .KILL);
+    var status: u32 = 0;
+    _ = linux.waitpid(pid, &status, 0);
 }

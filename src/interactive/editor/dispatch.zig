@@ -2,6 +2,7 @@
 
 const std = @import("std");
 const term = @import("../../base/term.zig");
+const linux = @import("../../base/os.zig").linux;
 const vi = @import("../vi.zig");
 const bindings = @import("../../shell/bindings.zig");
 const abbr = @import("../abbr.zig");
@@ -20,6 +21,23 @@ const Key = keys.Key;
 
 /// Applies one key to the line. Separate from the read loop so the editing
 /// logic can be driven directly.
+/// Plain typing, Enter and Backspace: the keys a type-ahead burst is made of,
+/// which do not need the live list refreshed between them.
+fn defersLive(key: Key) bool {
+    return switch (key) {
+        .utf8 => true,
+        .byte => |b| b >= 0x20 and b != 0x7f or b == '\r' or b == '\n' or b == 0x7f,
+        else => false,
+    };
+}
+
+pub fn flushLive(self: *Editor) void {
+    const changed = self.live_changed;
+    self.live_due = false;
+    self.live_changed = false;
+    self.refreshLive(changed);
+}
+
 pub fn handleKey(self: *Editor, key: Key) Outcome {
     if (key == .resize) {
         self.updateWidth();
@@ -35,6 +53,8 @@ pub fn handleKey(self: *Editor, key: Key) Outcome {
         if (self.menu != null) _ = self.dismissMenu();
         return .eof;
     }
+    // Keys that read the live list or the hint need them current.
+    if (self.live_due and !defersLive(key)) flushLive(self);
     self.before.clearRetainingCapacity();
     self.before.appendSlice(self.sh.gpa, self.buf.items) catch {};
     const before_cursor = self.cursor;
@@ -48,7 +68,11 @@ pub fn handleKey(self: *Editor, key: Key) Outcome {
         self.handleInsertKey(key);
 
     self.recordUndo(before_cursor);
-    self.refreshLive(!std.mem.eql(u8, self.before.items, self.buf.items));
+    self.live_due = true;
+    self.live_changed = self.live_changed or !std.mem.eql(u8, self.before.items, self.buf.items);
+    // An accepted line is drawn once more without a list, so the build waits
+    // for the unfinished-line path (Editor.finishLine) that needs it.
+    if (outcome != .accept and !(defersLive(key) and term.inputWaiting(self.in_fd))) flushLive(self);
     // Any other move or an edit ends the run of vertical moves.
     if (self.this_command == .vertical) {
         self.goal_at = self.cursor;
@@ -59,18 +83,47 @@ pub fn handleKey(self: *Editor, key: Key) Outcome {
     return outcome;
 }
 
+/// The key after Ctrl-X.
+fn runCtrlXKey(self: *Editor, key: Key) Outcome {
+    switch (key) {
+        .byte => |b| switch (b) {
+            0x15 => self.undo(), // Ctrl-X Ctrl-U
+            0x05 => return self.editInEditor(), // Ctrl-X Ctrl-E
+            else => {},
+        },
+        else => {},
+    }
+    return .handled;
+}
+
+/// Meta-key editing in emacs mode.
+fn runAltKey(self: *Editor, c: u8) void {
+    switch (c) {
+        'b', 'B' => self.moveWordLeft(),
+        'f', 'F' => self.moveWordRight(),
+        'd', 'D' => self.killWordForward(),
+        0x7f, 0x08 => self.killWordBackward(),
+        'y', 'Y' => self.yankPop(),
+        '/' => self.redo(),
+        'r', 'R' => self.recallCancelled(),
+        '.', '_' => self.yankLastArg(),
+        'u', 'U' => self.changeWordCase(.upper),
+        'l', 'L' => self.changeWordCase(.lower),
+        'c', 'C' => self.changeWordCase(.capital),
+        // Alt-Enter: a new line at the cursor, without running the
+        // command, as fish does.
+        '\r', '\n' => {
+            self.insertSlice("\n");
+            self.this_command = .insert;
+        },
+        else => {},
+    }
+}
+
 pub fn handleInsertKey(self: *Editor, key: Key) Outcome {
     if (self.ctrl_x) {
         self.ctrl_x = false;
-        switch (key) {
-            .byte => |b| switch (b) {
-                0x15 => self.undo(), // Ctrl-X Ctrl-U
-                0x05 => return self.editInEditor(), // Ctrl-X Ctrl-E
-                else => {},
-            },
-            else => {},
-        }
-        return .handled;
+        return runCtrlXKey(self, key);
     }
 
     const chord: ?bindings.Chord = switch (key) {
@@ -104,26 +157,7 @@ pub fn handleInsertKey(self: *Editor, key: Key) Outcome {
         .alt => |c| if (self.sh.options.vi) {
             vi.enterNormal(self);
             return vi.handleNormal(self, .{ .byte = c });
-        } else switch (c) {
-            'b', 'B' => self.moveWordLeft(),
-            'f', 'F' => self.moveWordRight(),
-            'd', 'D' => self.killWordForward(),
-            0x7f, 0x08 => self.killWordBackward(),
-            'y', 'Y' => self.yankPop(),
-            '/' => self.redo(),
-            'r', 'R' => self.recallCancelled(),
-            '.', '_' => self.yankLastArg(),
-            'u', 'U' => self.changeWordCase(.upper),
-            'l', 'L' => self.changeWordCase(.lower),
-            'c', 'C' => self.changeWordCase(.capital),
-            // Alt-Enter: a new line at the cursor, without running the
-            // command, as fish does.
-            '\r', '\n' => {
-                self.insertSlice("\n");
-                self.this_command = .insert;
-            },
-            else => {},
-        },
+        } else runAltKey(self, c),
         .left => self.moveLeft(),
         .right => self.acceptSuggestionOrMoveRight(),
         .home => self.moveLineStart(),
@@ -627,4 +661,59 @@ test "line keys act on the current line of a multi-line command" {
     try testing.expectEqualStrings("if true {one}", ed.buf.items);
     _ = ed.handleKey(.{ .alt = '\r' }); // Alt-Enter splits it again
     try testing.expectEqualStrings("if true {\none}", ed.buf.items);
+}
+
+test "typing ahead builds the live list once, after the last key" {
+    var sh = try testShell();
+    defer sh.deinit();
+    try fixture.lowTierFixture(&sh);
+    sh.config.autocomplete = .auto;
+    var fds: [2]i32 = undefined;
+    if (linux.errno(linux.pipe2(&fds, .{})) != .SUCCESS) return error.SkipZigTest;
+    defer {
+        _ = linux.close(fds[0]);
+        _ = linux.close(fds[1]);
+    }
+    var ed = Editor.init(&sh, fds[0], -1);
+    defer ed.deinit();
+
+    // Two bytes are still waiting: typing "$Z" builds nothing yet.
+    _ = linux.write(fds[1], "ab", 2);
+    ed.setLine("echo ");
+    typeText(&ed, "$Z");
+    try testing.expectEqual(@as(usize, 0), ed.candidate_builds);
+    // Drained: the next key builds the list once, for the whole line.
+    var sink: [2]u8 = undefined;
+    _ = linux.read(fds[0], &sink, 2);
+    typeText(&ed, "Q");
+    try testing.expectEqual(@as(usize, 1), ed.candidate_builds);
+    // Input waiting again: typing defers the list once more.
+    _ = linux.write(fds[1], "a", 1);
+    typeText(&ed, "_");
+    try testing.expectEqual(@as(usize, 1), ed.candidate_builds);
+}
+
+test "Enter on a bare command name builds no live list" {
+    var sh = try testShell();
+    defer sh.deinit();
+    try fixture.lowTierFixture(&sh);
+    sh.config.autocomplete = .auto;
+    var fds: [2]i32 = undefined;
+    if (linux.errno(linux.pipe2(&fds, .{})) != .SUCCESS) return error.SkipZigTest;
+    defer {
+        _ = linux.close(fds[0]);
+        _ = linux.close(fds[1]);
+    }
+    var ed = Editor.init(&sh, fds[0], -1);
+    defer ed.deinit();
+
+    _ = linux.write(fds[1], "a", 1);
+    typeText(&ed, "exi");
+    var sink: [1]u8 = undefined;
+    _ = linux.read(fds[0], &sink, 1);
+    ed.setLine("exit");
+    ed.live_due = true;
+    ed.live_changed = true;
+    try testing.expectEqual(Outcome.accept, ed.handleKey(.{ .byte = '\r' }));
+    try testing.expectEqual(@as(usize, 0), ed.candidate_builds);
 }

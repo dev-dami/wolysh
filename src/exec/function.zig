@@ -21,29 +21,22 @@ pub const Runtime = struct {
 pub fn run(
     sh: *Shell,
     name: []const u8,
-    source: []const u8,
+    function: *Shell.Function,
     argv: []const []const u8,
-    runtime: Runtime,
+    runtime: *const Runtime,
 ) u8 {
     if (sh.call_depth >= Shell.max_call_depth) {
         sys.writeStr(sh.default_err, "wsh: maximum function call depth reached\n");
         return 1;
     }
 
-    const arena = sh.scratch();
-    // The body may `unset -f` or redefine this function, freeing `source`
-    // while its statements still point into it.
-    const owned = arena.dupe(u8, source) catch return 1;
-    // Numbering from the definition's own line keeps `$LINENO` meaningful.
-    var parser = parser_mod.Parser.initAt(arena, owned, sh.getFuncLine(name));
-    const program = parser.parseProgram() catch {
-        reportSyntaxError(sh, &parser);
-        return 2;
-    };
-    if (program.stmts.len == 0) return 0;
+    function.retain();
+    defer function.release();
+    const stmts = function.parsed orelse parse(sh, function) orelse return 2;
+    if (stmts.len == 0) return 0;
 
-    const declaration = switch (program.stmts[0]) {
-        .fn_decl => |decl| decl,
+    const declaration = switch (stmts[0]) {
+        .fn_decl => |*decl| decl,
         else => return 0,
     };
 
@@ -67,24 +60,14 @@ pub fn run(
         sh.current_line = saved_line;
         sh.notice_line = saved_notice;
     }
-    sh.pushFrame(name, saved_line, sh.getFuncFile(name)) catch return 1;
+    sh.pushFrame(name, saved_line, function.file) catch return 1;
     defer sh.popFrame();
     // Declared after the block above so it runs first: the RETURN trap still
     // sees the function's parameters.
     const saved_traps = strict.enterFunction(sh);
     defer strict.leaveFunction(sh, saved_traps);
 
-    for (declaration.params, 0..) |param, index| {
-        const arg_index = index + 1;
-        if (arg_index < argv.len) {
-            sh.setLocal(param.name, .{ .string = argv[arg_index] }) catch return 1;
-        } else if (param.default) |default| {
-            const result = runtime.evaluate(sh, arena, default) catch |err| return runtime.expression_error(sh, err);
-            sh.setLocal(param.name, result) catch return 1;
-        } else {
-            sh.setLocal(param.name, .{ .string = "" }) catch return 1;
-        }
-    }
+    if (bindParams(sh, declaration, argv, runtime)) |code| return code;
 
     const status = runtime.run_statements(sh, declaration.body.stmts);
     if (sh.return_pending) {
@@ -94,7 +77,38 @@ pub fn run(
     return status;
 }
 
-fn reportSyntaxError(sh: *Shell, parser: *const parser_mod.Parser) void {
+/// Binds each parameter to its argument, its default or "". Returns the exit
+/// status to stop with when a default fails or the shell is out of memory.
+noinline fn bindParams(sh: *Shell, declaration: *const ast.FnDecl, argv: []const []const u8, runtime: *const Runtime) ?u8 {
+    for (declaration.params, 0..) |param, index| {
+        const arg_index = index + 1;
+        if (arg_index < argv.len) {
+            sh.setLocal(param.name, .{ .string = argv[arg_index] }) catch return 1;
+        } else if (param.default) |default| {
+            const result = runtime.evaluate(sh, sh.scratch(), default) catch |err| return runtime.expression_error(sh, err);
+            sh.setLocal(param.name, result) catch return 1;
+        } else {
+            sh.setLocal(param.name, .{ .string = "" }) catch return 1;
+        }
+    }
+    return null;
+}
+
+/// The function's statements, kept for its next call. A syntax error is
+/// reported and not kept, so every call reports it.
+noinline fn parse(sh: *Shell, function: *Shell.Function) ?[]const ast.Stmt {
+    // Numbering from the definition's own line keeps `$LINENO` meaningful.
+    var parser = parser_mod.Parser.initAt(function.parsed_arena.allocator(), function.source, function.line);
+    const program = parser.parseProgram() catch {
+        reportSyntaxError(sh, &parser);
+        _ = function.parsed_arena.reset(.free_all);
+        return null;
+    };
+    function.parsed = program.stmts;
+    return program.stmts;
+}
+
+noinline fn reportSyntaxError(sh: *Shell, parser: *const parser_mod.Parser) void {
     var message_buffer: [512]u8 = undefined;
     const message = parser.message(&message_buffer);
     var line: [640]u8 = undefined;

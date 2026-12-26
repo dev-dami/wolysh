@@ -30,15 +30,7 @@ pub fn runRepl(sh: *Shell, gpa: std.mem.Allocator, no_config: bool) u8 {
     const term_out = sys.duplicateAbove(2, 255) orelse 2;
     takeControllingTerminal(sh, term_in);
 
-    setupPaths(sh, gpa) catch {};
-    sh.setAlias("la", "ls -A") catch return 1;
-    sh.setAlias("lh", "ls -lh") catch return 1;
-    if (!no_config) {
-        // Before the configuration, so that it can override them.
-        universal.sync(sh);
-        loadUserSettings(sh);
-    }
-    loadHistory(sh);
+    loadSettings(sh, gpa, no_config) catch return 1;
 
     var editor_state = editor_mod.Editor.init(sh, term_in, term_out);
     defer editor_state.deinit();
@@ -62,17 +54,10 @@ pub fn runRepl(sh: *Shell, gpa: std.mem.Allocator, no_config: bool) u8 {
         session.beforePrompt(sh);
         sh.interrupted = false;
 
-        prompt_allocating.writer.end = 0;
-        prompt.write(&prompt_allocating.writer, sh) catch {};
-        prompt_allocating.writer.writeAll(session.promptEnd()) catch {};
-        // The editor redraws only the prompt's last line, so earlier lines of
-        // a multi-line prompt are printed once, up front (and again by Ctrl-L).
-        const full_prompt = prompt_allocating.writer.buffered();
-        const last_line = if (std.mem.lastIndexOfScalar(u8, full_prompt, '\n')) |newline| newline + 1 else 0;
-        sys.writeStr(2, full_prompt[0..last_line]);
-        editor_state.prompt_head = full_prompt[0..last_line];
+        editor_state.prompt_head = drawPromptHead(sh, &prompt_allocating);
+        const last_line = editor_state.prompt_head.len;
         const source = editor_state.readCommand(
-            full_prompt[last_line..],
+            prompt_allocating.writer.buffered()[last_line..],
             exec.isComplete,
             prompt.writeContinuation,
         ) orelse {
@@ -90,33 +75,66 @@ pub fn runRepl(sh: *Shell, gpa: std.mem.Allocator, no_config: bool) u8 {
             continue;
         }
 
-        const line = histexpand.apply(sh, source) orelse continue;
-        const entry = recordHistory(sh, line, &history_error_reported);
-        prompt.command_number += 1;
-        session.beforeCommand(sh, line);
-        const warned = sh.exit_warned;
-        sh.entered_entry = entry orelse "";
-        const started = monotonicMillis();
-        var status = exec.runSource(sh, line);
-        sh.entered_entry = "";
-        // Only an immediately repeated `exit` gets past the stopped-jobs warning.
-        if (warned) sh.exit_warned = false;
-        if (sh.interrupted) {
-            status = 130;
-            sh.last_status = status;
-            // Keep the echoed ^C on its own line, as bash does.
-            sys.writeStr(2, "\n");
-        }
-        if (entry) |stored| finishHistory(sh, stored, status, monotonicMillis() -| started, &history_error_reported);
-        session.afterCommand(status);
-        // Before the next prompt: what to try after a failure, on stderr.
-        recover.report(sh, 2, line, status);
-        // `let prompt = ...` or `let autosuggest = false` should take effect
-        // on the very next prompt.
-        sh.applyConfig();
+        runEntered(sh, source, &history_error_reported);
     }
 
     return strict.finish(sh, sh.exit_code);
+}
+
+/// Paths, built-in aliases, the user's configuration and the history.
+fn loadSettings(sh: *Shell, gpa: std.mem.Allocator, no_config: bool) !void {
+    setupPaths(sh, gpa) catch {};
+    try sh.setAlias("la", "ls -A");
+    try sh.setAlias("lh", "ls -lh");
+    if (!no_config) {
+        // Before the configuration, so that it can override them.
+        universal.sync(sh);
+        loadUserSettings(sh);
+    }
+    loadHistory(sh);
+}
+
+/// Prints the earlier lines of a multi-line prompt and leaves the last one
+/// in `buf`, from where the editor draws it. Returns the printed head.
+fn drawPromptHead(sh: *Shell, buf: *std.Io.Writer.Allocating) []const u8 {
+    buf.writer.end = 0;
+    prompt.write(&buf.writer, sh) catch {};
+    buf.writer.writeAll(session.promptEnd()) catch {};
+    // The editor redraws only the prompt's last line, so earlier lines of
+    // a multi-line prompt are printed once, up front (and again by Ctrl-L).
+    const full_prompt = buf.writer.buffered();
+    const last_line = if (std.mem.lastIndexOfScalar(u8, full_prompt, '\n')) |newline| newline + 1 else 0;
+    sys.writeStr(2, full_prompt[0..last_line]);
+    return full_prompt[0..last_line];
+}
+
+/// Runs one entered line: history expansion, the history entry, the command,
+/// and what follows it before the next prompt.
+fn runEntered(sh: *Shell, source: []const u8, history_error_reported: *bool) void {
+    const line = histexpand.apply(sh, source) orelse return;
+    const entry = recordHistory(sh, line, history_error_reported);
+    prompt.command_number += 1;
+    session.beforeCommand(sh, line);
+    const warned = sh.exit_warned;
+    sh.entered_entry = entry orelse "";
+    const started = monotonicMillis();
+    var status = exec.runSource(sh, line);
+    sh.entered_entry = "";
+    // Only an immediately repeated `exit` gets past the stopped-jobs warning.
+    if (warned) sh.exit_warned = false;
+    if (sh.interrupted) {
+        status = 130;
+        sh.last_status = status;
+        // Keep the echoed ^C on its own line, as bash does.
+        sys.writeStr(2, "\n");
+    }
+    if (entry) |stored| finishHistory(sh, stored, status, monotonicMillis() -| started, history_error_reported);
+    session.afterCommand(status);
+    // Before the next prompt: what to try after a failure, on stderr.
+    recover.report(sh, 2, line, status);
+    // `let prompt = ...` or `let autosuggest = false` should take effect
+    // on the very next prompt.
+    sh.applyConfig();
 }
 
 /// SIGHUP: entries already reached the history file as they were entered, so
@@ -175,11 +193,7 @@ fn takeControllingTerminal(sh: *Shell, tty_fd: i32) void {
     }
     sh.shell_pgid = sys.getpgid(0) orelse sh.pid;
 
-    while (true) {
-        const foreground = sys.tcgetpgrp(tty_fd) orelse break;
-        if (foreground == sh.shell_pgid) break;
-        proc.signalGroup(sh.shell_pgid, .TTOU);
-    }
+    proc.waitForForeground(tty_fd, sh.shell_pgid);
 
     sh.tty_fd = tty_fd;
     sh.job_control = true;

@@ -13,7 +13,6 @@ const Context = state.Context;
 const testing = std.testing;
 
 const load = common.load;
-const eql = common.eql;
 const usageError = common.usageError;
 const optionValue = common.optionValue;
 const isOption = common.isOption;
@@ -21,6 +20,7 @@ const runsDir = common.runsDir;
 const loadNamed = common.loadNamed;
 const lost_status = common.lost_status;
 const sameRun = common.sameRun;
+const Run = common.Run;
 
 // --- wait ----------------------------------------------------------------------
 
@@ -76,44 +76,133 @@ const LineScanner = struct {
     }
 };
 
-pub fn wait(ctx: Context, args: []const []const u8) u8 {
+const WaitArgs = struct {
+    name: []const u8,
+    pattern: ?[]const u8,
+    use_regex: bool,
+    timeout_ms: ?i64,
+};
+
+/// Reads `NAME [--match TEXT] [--regex] [--timeout D]`; null after printing
+/// the usage or duration error, with the status to return in `status`.
+fn parseWaitArgs(ctx: Context, args: []const []const u8, status: *u8) ?WaitArgs {
     var name: ?[]const u8 = null;
-    var pattern: ?[]const u8 = null;
-    var use_regex = false;
-    var timeout_ms: ?i64 = null;
+    var parsed = WaitArgs{ .name = "", .pattern = null, .use_regex = false, .timeout_ms = null };
+    status.* = 2;
     var index: usize = 0;
     while (index < args.len) : (index += 1) {
         const arg = args[index];
         if (isOption(arg, "--match")) {
-            pattern = optionValue(args, &index, "--match") orelse return usageError(ctx);
+            parsed.pattern = optionValue(args, &index, "--match") orelse return usage(ctx, status);
         } else if (isOption(arg, "--timeout")) {
-            const text = optionValue(args, &index, "--timeout") orelse return usageError(ctx);
-            timeout_ms = state.parseDuration(text) orelse {
+            const text = optionValue(args, &index, "--timeout") orelse return usage(ctx, status);
+            parsed.timeout_ms = state.parseDuration(text) orelse {
                 ctx.errFmt("wsh: run: {s}: invalid duration\n", .{text});
-                return 2;
+                return null;
             };
-        } else if (eql(arg, "--regex")) {
-            use_regex = true;
+        } else if (std.mem.eql(u8, arg, "--regex")) {
+            parsed.use_regex = true;
         } else if (arg.len != 0 and arg[0] == '-') {
-            return usageError(ctx);
+            return usage(ctx, status);
         } else if (name == null) {
             name = arg;
-        } else return usageError(ctx);
+        } else return usage(ctx, status);
     }
-    const run_name = name orelse return usageError(ctx);
+    parsed.name = name orelse return usage(ctx, status);
+    return parsed;
+}
+
+fn usage(ctx: Context, status: *u8) ?WaitArgs {
+    status.* = usageError(ctx);
+    return null;
+}
+
+/// The `--match` matcher, compiled when `--regex` was given; null with the
+/// error printed when the pattern does not compile.
+fn buildMatcher(ctx: Context, text: []const u8, use_regex: bool) ?Matcher {
+    var matcher = Matcher{ .text = text, .compiled = null };
+    if (use_regex) {
+        matcher.compiled = regex.compile(ctx.arena, text) catch |e| {
+            ctx.errFmt("wsh: run: {s}: {s}\n", .{ text, regex.errorMessage(e) });
+            return null;
+        };
+    }
+    return matcher;
+}
+
+/// Sleeps until the run's directory changes: inotify wakes the wait on new
+/// output or a rewritten `meta.json`; the poll timeout still catches a
+/// supervisor that dies without writing. The watch is made only when the
+/// wait has to sleep: tearing it down costs the exiting process about 15 ms
+/// in the kernel.
+const Sleeper = struct {
+    notify: i32 = -1,
+    watch_tried: bool = false,
+
+    fn deinit(self: *Sleeper) void {
+        if (self.notify >= 0) sys.closeFd(self.notify);
+    }
+
+    /// Returns false when the caller should look again at once (the first
+    /// call, on macOS, where there is no watch to make).
+    fn sleep(self: *Sleeper, dir: [:0]const u8, wait_ms: i64) bool {
+        if (!self.watch_tried) {
+            // Look again before the first sleep: anything written before the
+            // watch existed raises no event.
+            self.watch_tried = true;
+            // Without inotify (macOS) the wait below polls.
+            if (os.is_darwin) return false;
+            const rc = linux.inotify_init1(linux.IN.CLOEXEC | linux.IN.NONBLOCK);
+            if (linux.errno(rc) == .SUCCESS) {
+                self.notify = @intCast(rc);
+                _ = linux.inotify_add_watch(self.notify, dir.ptr, linux.IN.MODIFY | linux.IN.MOVED_TO | linux.IN.DELETE_SELF);
+            }
+            return true;
+        }
+        if (self.notify >= 0) {
+            var fds = [_]linux.pollfd{.{ .fd = self.notify, .events = linux.POLL.IN, .revents = 0 }};
+            _ = linux.poll(&fds, 1, @intCast(wait_ms));
+            var events: [4096]u8 align(8) = undefined;
+            while (sys.readSome(self.notify, &events)) |n| {
+                if (n == 0) break;
+            }
+        } else clock.sleepMs(@intCast(@min(wait_ms, 50)));
+        return true;
+    }
+};
+
+/// Re-reads the run's meta data; null with the error printed when the run
+/// was removed, or expired and its name was reused: the replacement's
+/// status and end say nothing about the run waited for.
+fn reloadSame(ctx: Context, runs: []const u8, name: []const u8, run: Run) ?Run {
+    const next = load(ctx.arena, runs, name) orelse {
+        ctx.errFmt("wsh: run: {s}: removed while waiting\n", .{name});
+        return null;
+    };
+    if (!sameRun(run.meta, next.meta)) {
+        ctx.errFmt("wsh: run: {s}: removed while waiting\n", .{name});
+        return null;
+    }
+    return next;
+}
+
+/// Prints the first matching line, if any; true when one was found.
+fn printMatch(ctx: Context, scanner: *LineScanner, matcher: ?Matcher, at_end: bool) bool {
+    var m = matcher orelse return false;
+    if (scanner.fd < 0) return false;
+    const line = scanner.scan(ctx.arena, &m, at_end) orelse return false;
+    ctx.outFmt("{s}\n", .{line});
+    return true;
+}
+
+pub fn wait(ctx: Context, args: []const []const u8) u8 {
+    var status: u8 = 2;
+    const parsed = parseWaitArgs(ctx, args, &status) orelse return status;
+    const run_name = parsed.name;
     var run = loadNamed(ctx, run_name) orelse return 1;
     const arena = ctx.arena;
 
-    var matcher: ?Matcher = null;
-    if (pattern) |text| {
-        matcher = .{ .text = text, .compiled = null };
-        if (use_regex) {
-            matcher.?.compiled = regex.compile(arena, text) catch |e| {
-                ctx.errFmt("wsh: run: {s}: {s}\n", .{ text, regex.errorMessage(e) });
-                return 2;
-            };
-        }
-    }
+    const matcher: ?Matcher = if (parsed.pattern) |text| buildMatcher(ctx, text, parsed.use_regex) orelse return 2 else null;
     const log_path = std.fmt.allocPrintSentinel(arena, "{s}/output.log", .{run.dir}, 0) catch return 1;
     var scanner = LineScanner{ .fd = sys.openRead(log_path) orelse -1 };
     defer if (scanner.fd >= 0) sys.closeFd(scanner.fd);
@@ -122,36 +211,14 @@ pub fn wait(ctx: Context, args: []const []const u8) u8 {
     // may have expired and its name been reused in between. A run's meta
     // data is never rewritten under another directory, so if a fresh read
     // still names the same run, the log opened before it is that run's.
-    if (matcher != null and scanner.fd >= 0) {
-        const check = load(arena, runs, run_name) orelse {
-            ctx.errFmt("wsh: run: {s}: removed while waiting\n", .{run_name});
-            return 1;
-        };
-        if (!sameRun(run.meta, check.meta)) {
-            ctx.errFmt("wsh: run: {s}: removed while waiting\n", .{run_name});
-            return 1;
-        }
-        run = check;
-    }
+    if (matcher != null and scanner.fd >= 0) run = reloadSame(ctx, runs, run_name, run) orelse return 1;
 
-    // inotify wakes the wait on new output or a rewritten `meta.json`; the
-    // poll timeout still catches a supervisor that dies without writing. The
-    // watch is made only when the wait has to sleep: tearing it down costs
-    // the exiting process about 15 ms in the kernel.
-    var notify: i32 = -1;
-    var watch_tried = false;
-    defer if (notify >= 0) sys.closeFd(notify);
+    var sleeper = Sleeper{};
+    defer sleeper.deinit();
 
-    const deadline = if (timeout_ms) |ms| clock.deadlineAfterMs(ms) else null;
+    const deadline = if (parsed.timeout_ms) |ms| clock.deadlineAfterMs(ms) else null;
     while (true) {
-        if (matcher) |*m| {
-            if (scanner.fd >= 0) {
-                if (scanner.scan(arena, m, false)) |line| {
-                    ctx.outFmt("{s}\n", .{line});
-                    return 0;
-                }
-            }
-        }
+        if (printMatch(ctx, &scanner, matcher, false)) return 0;
         if (run.state.finished()) break;
         var wait_ms: i64 = 500;
         if (deadline) |limit| {
@@ -162,47 +229,12 @@ pub fn wait(ctx: Context, args: []const []const u8) u8 {
             }
             wait_ms = @min(wait_ms, left);
         }
-        if (!watch_tried) {
-            // Look again before the first sleep: anything written before the
-            // watch existed raises no event.
-            watch_tried = true;
-            // Without inotify (macOS) the wait below polls.
-            if (os.is_darwin) continue;
-            const rc = linux.inotify_init1(linux.IN.CLOEXEC | linux.IN.NONBLOCK);
-            if (linux.errno(rc) == .SUCCESS) {
-                notify = @intCast(rc);
-                _ = linux.inotify_add_watch(notify, run.dir.ptr, linux.IN.MODIFY | linux.IN.MOVED_TO | linux.IN.DELETE_SELF);
-            }
-        } else if (notify >= 0) {
-            var fds = [_]linux.pollfd{.{ .fd = notify, .events = linux.POLL.IN, .revents = 0 }};
-            _ = linux.poll(&fds, 1, @intCast(wait_ms));
-            var events: [4096]u8 align(8) = undefined;
-            while (sys.readSome(notify, &events)) |n| {
-                if (n == 0) break;
-            }
-        } else clock.sleepMs(@intCast(@min(wait_ms, 50)));
+        if (!sleeper.sleep(run.dir, wait_ms)) continue;
         if (interrupted(ctx)) return 130;
-        const next = load(arena, runs, run_name) orelse {
-            ctx.errFmt("wsh: run: {s}: removed while waiting\n", .{run_name});
-            return 1;
-        };
-        // The run may expire and its name be reused while this waits: the
-        // replacement's status and end say nothing about the run waited for.
-        if (!sameRun(run.meta, next.meta)) {
-            ctx.errFmt("wsh: run: {s}: removed while waiting\n", .{run_name});
-            return 1;
-        }
-        run = next;
+        run = reloadSame(ctx, runs, run_name, run) orelse return 1;
     }
 
-    if (matcher) |*m| {
-        if (scanner.fd >= 0) {
-            if (scanner.scan(arena, m, true)) |line| {
-                ctx.outFmt("{s}\n", .{line});
-                return 0;
-            }
-        }
-    }
+    if (printMatch(ctx, &scanner, matcher, true)) return 0;
     if (run.state == .lost) {
         ctx.errFmt("wsh: run: {s}: lost; its supervisor ended without recording a status\n", .{run_name});
         return lost_status;

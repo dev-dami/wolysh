@@ -22,11 +22,61 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
   a cancelled or older line back.
 - The source is organised in layers, one folder each, and the largest files are
   split. Nothing changes in how the shell behaves.
+- Scripts do less work: a function is parsed once and not on every call, plain
+  words and `$name` skip the general expansion passes, and globs, arithmetic and
+  `${x##*.}` have shorter paths.
+- `$(echo ...)`, `$(printf ...)` and other bodies that only print run inside the
+  shell. Programs start without copying the shell first (`posix_spawn` on macOS).
+- The release build compiles with less work and gives a smaller binary: sorting
+  and message formatting are compiled once and not once for each use.
+- A command typed ahead of the first prompt, or pasted with several lines,
+  runs sooner: pressing Enter no longer builds the completion list for a line
+  that is about to run, and the shell starts with less set-up work.
 
 ### Fixed
 
+- A variable that a function or builtin assigns under a prefix assignment
+  (`x=1 f`, `x=1 eval 'x=2'`) no longer outlives the call when it was unset
+  before it, as in Bash.
+- `declare -g` in a function sets the global also when a `local` or a prefix
+  assignment of that name hides it. The value was lost before.
+- `ulimit -s` can change the stack limit on macOS. It always failed with
+  "Invalid argument".
+- `command` and `builtin` run `eval`, `source`, `.`, `return`, `break` and
+  `continue`. They reported "command not found" and "not a shell builtin".
+- `universal NAME=value` no longer fails with "the store is locked by another
+  shell" when many shells save at once and one is passed over for more than 8
+  seconds. It keeps waiting while the store is still being rewritten, up to 60
+  seconds, and still gives up after 8 seconds if the lock holder does nothing.
 - A port held by Node 24 is reported as `node`, not `MainThread`, in `ports` and
   in the hint after a command fails on a busy port.
+- Input nested 400 or more levels deep is a syntax error with status 2
+  ("nested too deeply") instead of a crash of the shell. Every nesting
+  construct counts one level per level: `(`, `{`, `if` (and its condition),
+  `while`, `until`, `for`, `select`, `case`, function bodies, `[[ (`, `let (`,
+  unary `-` and `!`, and wsh's own `if x { }`. A chain of native `else if` links
+  counts one level per link. Nested `$(...)` and `$((...))` stop at 400 with an
+  error, and arithmetic parentheses stop at about 340, where the arithmetic
+  evaluator's own recursion limit ("expression recursion level exceeded")
+  applies. Long flat input is not nesting and has no limit: `elif`, `&&`, `||`,
+  `;`, `a + b + c`, `a[0][0]...` and `[[ a && b && ... ]]` chains of 100000
+  parse and run, and a pipeline of any length parses (each stage still runs as
+  its own process).
+- A signal that was ignored when the shell started stays ignored in the programs
+  it runs, as in Bash, so `nohup wsh script` protects them from a hangup too.
+- An interactive `wsh` started in the background now stops itself and waits to
+  be brought to the foreground, as Bash does, instead of using a whole CPU.
+- `mkfifo p; echo x > p & cat p` no longer hangs the shell: a background
+  command or pipeline stage opens a FIFO in its own process, as in Bash.
+- `x=1 &` no longer sets `x` in the shell, and `>f | cat` creates `f`.
+- A pipeline stage or background job with only assignments keeps the status of
+  its command substitution (`x=$(exit 3) | true` gives `3 0`).
+- A pipeline stage whose redirection cannot be opened reports status 1 and the
+  other stages still run, as in Bash.
+- The shell starts and runs commands and functions under a small stack limit
+  (`ulimit -s 64`) instead of crashing. A function call uses less than half the
+  stack it did, and nesting that would overflow the stack stops with "maximum
+  function call depth reached".
 
 ## [0.9.0] - 2026-12-22
 

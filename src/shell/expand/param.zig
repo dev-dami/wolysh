@@ -10,6 +10,7 @@ const special_vars = @import("../special_vars.zig");
 const expand = @import("../expand.zig");
 const scan = @import("scan.zig");
 const param_syntax = @import("param_syntax.zig");
+const sort = @import("../../base/sort.zig");
 
 const printError = expand.printError;
 const expandLiteral = expand.expandLiteral;
@@ -74,9 +75,14 @@ pub const Param = struct {
 
 /// `$name`, `$1`, `$!` and the other unbraced forms.
 pub fn expandSimple(self: *Expander, name: []const u8, quoted: bool) Error!void {
+    try self.emitParam(try namedParam(self, name), quoted);
+}
+
+/// The value of an unbraced parameter, which `set -u` may reject.
+pub fn namedParam(self: *Expander, name: []const u8) Error!Param {
     const p = try self.resolve(name, null);
     try self.requireSet(p, .{ .name = name, .subscript = null });
-    try self.emitParam(p, quoted);
+    return p;
 }
 
 /// `${...}`; `Braced` lists the forms.
@@ -299,7 +305,7 @@ pub fn namesWithPrefix(self: *Expander, prefix: []const u8) Error![]const []cons
             try names.append(self.arena, name);
         }
     }
-    std.mem.sort([]const u8, names.items, {}, lessThan);
+    sort.strings(names.items);
     return names.items;
 }
 
@@ -529,12 +535,10 @@ pub fn textOf(self: *Expander, v: value.Value) Error![]const u8 {
 }
 
 /// The first character of `IFS` that `"$*"` joins with.
-pub fn starSeparator(self: *Expander) []const u8 {
-    var seps: [64]u8 = undefined;
-    const ifs = self.ifsSpec(&seps);
-    if (!ifs.user_set) return " ";
-    if (ifs.seps.len == 0) return "";
-    const c = ifs.seps[0];
+pub fn starSeparator(self: *Expander) Error![]const u8 {
+    const seps = try self.separators();
+    if (seps.len == 0) return "";
+    const c = seps[0];
     return all_bytes[c .. @as(usize, c) + 1];
 }
 
@@ -570,10 +574,6 @@ fn isMissing(p: Expander.Param, colon: bool) bool {
     if (!colon) return false;
     if (p.list) return p.items.len == 0 or (p.items.len == 1 and p.items[0].len == 0);
     return p.text.len == 0;
-}
-
-fn lessThan(_: void, a: []const u8, b: []const u8) bool {
-    return std.mem.lessThan(u8, a, b);
 }
 
 /// How an error message names a parameter: `name`, `name[sub]` or `$1`.

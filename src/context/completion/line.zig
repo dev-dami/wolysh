@@ -178,6 +178,39 @@ pub fn isAssignment(word: []const u8) bool {
     return eq > 0 and validName(word[0..eq]);
 }
 
+const CommandPosition = struct {
+    index: ?usize,
+    prefix_option: @FieldType(Context, "prefix_option") = null,
+};
+
+/// The command is the first word that is not an assignment, a prefix such
+/// as `sudo`, or an option of that prefix (and its value). When the words
+/// end on a prefix's option that wants a value, that option is reported.
+fn findCommand(words: []const []const u8) CommandPosition {
+    var prefix: ?[]const u8 = null;
+    var pending_option: ?[]const u8 = null;
+    for (words, 0..) |word, index| {
+        if (pending_option != null) {
+            pending_option = null;
+            continue;
+        }
+        if (isAssignment(word)) continue;
+        if (isCommandPrefix(word)) {
+            prefix = word;
+            continue;
+        }
+        if (prefix) |name| {
+            if (word.len > 1 and word[0] == '-') {
+                if (prefixOptionTakesValue(name, word)) pending_option = word;
+                continue;
+            }
+        }
+        return .{ .index = index };
+    }
+    if (pending_option) |option| return .{ .index = null, .prefix_option = .{ .prefix = prefix.?, .option = option } };
+    return .{ .index = null };
+}
+
 pub fn parseLine(arena: Allocator, line: []const u8, cursor: usize) Allocator.Error!Context {
     var words: std.ArrayList([]const u8) = .empty;
     var starts: std.ArrayList(usize) = .empty;
@@ -260,30 +293,7 @@ pub fn parseLine(arena: Allocator, line: []const u8, cursor: usize) Allocator.Er
     }
 
     const raw = line[start..cursor];
-    // The command is the first word that is not an assignment, a prefix
-    // such as `sudo`, or an option of that prefix (and its value).
-    var command_index: ?usize = null;
-    var prefix: ?[]const u8 = null;
-    var pending_option: ?[]const u8 = null;
-    for (words.items[0..cword.?], 0..) |word, index| {
-        if (pending_option != null) {
-            pending_option = null;
-            continue;
-        }
-        if (isAssignment(word)) continue;
-        if (isCommandPrefix(word)) {
-            prefix = word;
-            continue;
-        }
-        if (prefix) |name| {
-            if (word.len > 1 and word[0] == '-') {
-                if (prefixOptionTakesValue(name, word)) pending_option = word;
-                continue;
-            }
-        }
-        command_index = index;
-        break;
-    }
+    const command = findCommand(words.items[0..cword.?]);
 
     return .{
         .words = words.items,
@@ -291,8 +301,8 @@ pub fn parseLine(arena: Allocator, line: []const u8, cursor: usize) Allocator.Er
         .start = start,
         .raw = raw,
         .word = try dequote(arena, raw),
-        .command_index = command_index,
-        .prefix_option = if (command_index == null and pending_option != null) .{ .prefix = prefix.?, .option = pending_option.? } else null,
+        .command_index = command.index,
+        .prefix_option = command.prefix_option,
         .redirect = redirect,
         .line_start = line_start,
         .line_end = @max(line_end, cursor),

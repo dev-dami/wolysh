@@ -296,12 +296,6 @@ pub fn removeTree(arena: std.mem.Allocator, path: [:0]const u8) bool {
     return linux.errno(linux.unlinkat(linux.AT.FDCWD, path.ptr, linux.AT.REMOVEDIR)) == .SUCCESS;
 }
 
-pub fn appendFile(path: [:0]const u8, bytes: []const u8) bool {
-    const fd = sys.openWrite(path.ptr, true) orelse return false;
-    defer _ = linux.close(fd);
-    return sys.writeAll(fd, bytes) == .ok;
-}
-
 test "cwd is readable" {
     const a = std.testing.allocator;
     const cwd = (try getCwd(a)) orelse return error.SkipZigTest;

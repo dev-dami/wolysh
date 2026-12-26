@@ -10,23 +10,15 @@ const value_mod = @import("../base/value.zig");
 const strict = @import("../shell/strict.zig");
 
 const Shell = shellmod.Shell;
+const Prefix = @import("../shell/shell/shadow.zig").Prefix;
 
 pub const Error = expand_mod.Error || std.Io.Writer.Error || error{ ExecutionFailed, ReadonlyVariable };
 
-const Saved = struct {
-    name: []const u8,
-    /// The environment value the assignment shadowed, or null when there was
-    /// none.
-    value: ?[]const u8,
-    assigned: []const u8,
-    /// A shell variable of the same name, shadowed for the command so
-    /// builtins such as `IFS=: read` see the assignment.
-    variable: ?value_mod.Value,
-};
-
 pub const State = struct {
     sh: *Shell,
-    saved: []const Saved,
+    saved: []const Prefix.Entry,
+    /// What `declare -g` finds the assignments by, while they are in place.
+    prefix: ?*Prefix = null,
 
     pub fn apply(self: State) !void {
         for (self.saved) |entry| {
@@ -47,6 +39,13 @@ pub const State = struct {
     /// Puts the shadowed environment back. Call after the command has been
     /// launched, so children still inherit the temporary values.
     pub fn restore(self: State) void {
+        if (self.prefix) |prefix| self.sh.prefixes = prefix.outer;
+        if (self.saved.len != 0) self.restoreEach();
+    }
+
+    /// A variable the call created is dropped with the assignment, as the
+    /// call's own scope is in Bash: `x=1 f` leaves nothing of an `x=2` in `f`.
+    noinline fn restoreEach(self: State) void {
         var index = self.saved.len;
         while (index > 0) {
             index -= 1;
@@ -56,30 +55,28 @@ pub const State = struct {
             } else {
                 _ = self.sh.unsetEnv(entry.name);
             }
-            if (entry.variable) |previous| self.sh.setVar(entry.name, previous) catch {};
+            if (entry.variable) |previous| {
+                self.sh.setVar(entry.name, previous) catch {};
+            } else {
+                self.sh.dropVar(self.sh.deref(entry.name));
+            }
         }
     }
 };
 
 /// Applies `cmd`'s prefix assignments to the shell environment. The caller
 /// restores them once the command has started.
-pub fn enter(sh: *Shell, arena: std.mem.Allocator, cmd: ast.Command) Error!State {
-    var saved: std.ArrayList(Saved) = .empty;
+pub fn enter(sh: *Shell, arena: std.mem.Allocator, assigns: []const ast.PrefixAssign) Error!State {
+    if (assigns.len == 0) return .{ .sh = sh, .saved = &.{} };
+    return enterEach(sh, arena, assigns);
+}
+
+/// Not inlined: a command without assignments must not carry this frame.
+noinline fn enterEach(sh: *Shell, arena: std.mem.Allocator, assigns: []const ast.PrefixAssign) Error!State {
+    var saved: std.ArrayList(Prefix.Entry) = .empty;
     // A failure part-way through must not leave half the assignments applied.
-    errdefer {
-        var index = saved.items.len;
-        while (index > 0) {
-            index -= 1;
-            const entry = saved.items[index];
-            if (entry.value) |value| {
-                sh.setEnv(entry.name, value) catch {};
-            } else {
-                _ = sh.unsetEnv(entry.name);
-            }
-            if (entry.variable) |previous| sh.setVar(entry.name, previous) catch {};
-        }
-    }
-    for (cmd.assigns) |assignment| {
+    errdefer (State{ .sh = sh, .saved = saved.items }).restoreEach();
+    for (assigns) |assignment| {
         if (sh.isReadonly(assignment.name)) {
             expand_mod.printError(sh, "wsh: {s}: readonly variable\n", .{assignment.name});
             return error.ExecutionFailed;
@@ -100,7 +97,10 @@ pub fn enter(sh: *Shell, arena: std.mem.Allocator, cmd: ast.Command) Error!State
         try sh.setEnv(assignment.name, assigned);
         if (variable != null) try sh.setVar(assignment.name, .{ .string = assigned });
     }
-    return .{ .sh = sh, .saved = saved.items };
+    const prefix = try arena.create(Prefix);
+    prefix.* = .{ .arena = arena, .saved = saved.items, .outer = sh.prefixes, .scopes = sh.scopes.items.len };
+    sh.prefixes = prefix;
+    return .{ .sh = sh, .saved = saved.items, .prefix = prefix };
 }
 
 /// `NAME=value` with no command word: the assignment outlives the line. It
@@ -139,12 +139,7 @@ test "temporary assignments shadow the environment and are restored" {
         .{ .name = "KEEP", .value = "new" },
         .{ .name = "FRESH", .value = "1" },
     };
-    const cmd = ast.Command{
-        .words = &.{},
-        .redirects = &.{},
-        .assigns = &assigns,
-    };
-    const scope = try enter(&sh, arena, cmd);
+    const scope = try enter(&sh, arena, &assigns);
     try std.testing.expectEqualStrings("new", sh.getEnv("KEEP").?);
     try std.testing.expectEqualStrings("1", sh.getEnv("FRESH").?);
     scope.restore();

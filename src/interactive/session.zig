@@ -101,9 +101,6 @@ pub fn beforePrompt(sh: *Shell) void {
     universal.refresh(sh);
     // A refreshed `prompt` or colour reaches the editor before it is drawn.
     sh.applyConfig();
-    // A `git init` or `git checkout` that just ran shows in the next
-    // suggestions, not only after the next command.
-    sh.hist.refreshBranch(sh.cwd);
     // Before the hooks, so they see the PATH of this directory's Node and
     // its virtualenv.
     node.switchVersion(sh);
@@ -112,6 +109,11 @@ pub fn beforePrompt(sh: *Shell) void {
     workspace.collectSteps(sh);
     run(sh, .precmd, &.{});
     run(sh, .PROMPT_COMMAND, &.{});
+    // A `git init`, `git checkout` or `cd` that just ran shows in this prompt
+    // and the next suggestions. The one walk up to the repository is shared
+    // by both and by the entry recorded for the next command; it comes after
+    // the hooks, which may move or change the repository.
+    sh.hist.refreshBranch(sh.cwd);
     integration = integrationEnabled(sh);
     if (!integration) return;
 

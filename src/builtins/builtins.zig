@@ -110,12 +110,6 @@ fn builtinLet(ctx: Ctx) u8 {
     return if (last != 0) 0 else 1;
 }
 
-// --- environment and variables ---------------------------------------------
-
-fn builtinLocal(ctx: Ctx) u8 {
-    return declare_builtin.local(ctx);
-}
-
 // --- lookup helpers --------------------------------------------------------
 
 fn builtinWhich(ctx: Ctx) u8 {
@@ -157,17 +151,16 @@ fn builtinWhich(ctx: Ctx) u8 {
 }
 
 fn builtinBuiltin(ctx: Ctx) u8 {
-    if (ctx.argv.len < 2) {
-        ctx.err("wsh: builtin: expected a builtin name\n");
-        return 1;
-    }
-    const b = builtins.lookup(ctx.argv[1]) orelse {
-        ctx.errFmt("wsh: builtin: {s}: not a shell builtin\n", .{ctx.argv[1]});
+    var words = ctx.argv[1..];
+    if (words.len != 0 and std.mem.eql(u8, words[0], "--")) words = words[1..];
+    if (words.len == 0) return 0;
+    const b = builtins.lookup(words[0]) orelse {
+        ctx.errFmt("wsh: builtin: {s}: not a shell builtin\n", .{words[0]});
         return 1;
     };
     const inner = Ctx{
         .sh = ctx.sh,
-        .argv = ctx.argv[1..],
+        .argv = words,
         .stdin = ctx.stdin,
         .stdout = ctx.stdout,
         .stderr = ctx.stderr,
@@ -211,10 +204,26 @@ fn builtinShift(ctx: Ctx) u8 {
 
 /// Hands the table to the executor. `main` calls this before anything else.
 pub fn install() void {
-    builtins.install(&table);
+    builtins.install(&table, indexOf);
 }
 
-var table = [_]builtins.Builtin{
+fn indexOf(name: []const u8) ?usize {
+    const index = index_by_name.get(name) orelse return null;
+    return index;
+}
+
+/// Every command looks its name up here, so it is not a scan of the table. It
+/// holds positions because `enable -n` changes the entries at run time.
+const index_by_name = blk: {
+    @setEvalBranchQuota(20_000);
+    var entries: [definitions.len]struct { []const u8, u8 } = undefined;
+    for (&entries, definitions, 0..) |*entry, definition, index| entry.* = .{ definition.name, index };
+    break :blk std.StaticStringMap(u8).initComptime(entries);
+};
+
+var table = definitions;
+
+const definitions = [_]builtins.Builtin{
     .{ .name = ":", .summary = "do nothing successfully", .run = builtinNoop },
     .{ .name = "cd", .summary = "change the working directory", .run = cd.builtinCd },
     .{ .name = "pwd", .summary = "print the working directory", .run = cd.builtinPwd },
@@ -231,7 +240,7 @@ var table = [_]builtins.Builtin{
     .{ .name = "import-env", .summary = "import the environment a bash script exports", .run = import_env.run },
     .{ .name = "unset", .summary = "remove a variable", .run = builtinUnset },
     .{ .name = "set", .summary = "set shell options and positional parameters", .run = set_builtin.run },
-    .{ .name = "local", .summary = "declare a function-local variable", .run = builtinLocal },
+    .{ .name = "local", .summary = "declare a function-local variable", .run = declare_builtin.local },
     .{ .name = "declare", .summary = "set variable attributes and arrays", .run = declare_builtin.declare },
     .{ .name = "typeset", .summary = "set variable attributes and arrays", .run = declare_builtin.declare },
     .{ .name = "readonly", .summary = "mark variables readonly", .run = exports_builtin.readonlyBuiltin },
@@ -524,7 +533,7 @@ test "local and readonly builtins" {
     try sh.beginScope();
     {
         const argv = [_][]const u8{ "local", "outer=two", "fresh=3" };
-        try testing.expectEqual(@as(u8, 0), builtinLocal(Ctx{ .sh = &sh, .argv = &argv, .stderr = -1 }));
+        try testing.expectEqual(@as(u8, 0), declare_builtin.local(Ctx{ .sh = &sh, .argv = &argv, .stderr = -1 }));
     }
     try testing.expectEqualStrings("two", sh.getVar("outer").?.string);
     try testing.expectEqualStrings("3", sh.getVar("fresh").?.string);
@@ -545,6 +554,15 @@ test "colon, exec and clear are well behaved" {
 
     const missing = [_][]const u8{ "exec", "definitely-not-a-real-binary-xyz" };
     try testing.expectEqual(@as(u8, 127), builtinExec(Ctx{ .sh = &sh, .argv = &missing, .stderr = -1 }));
+}
+
+test "every builtin is found by its own name, and only by that" {
+    for (definitions, 0..) |definition, index| {
+        try testing.expectEqual(index, indexOf(definition.name));
+    }
+    for ([_][]const u8{ "", "ech", "echoo", "ECHO", "source", "not-a-builtin-at-all" }) |name| {
+        try testing.expectEqual(null, indexOf(name));
+    }
 }
 
 test {

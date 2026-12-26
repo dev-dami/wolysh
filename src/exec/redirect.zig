@@ -73,7 +73,7 @@ pub const Prepared = struct {
     /// Puts the descriptors above 2 in place for a builtin, function or group
     /// that runs in the shell itself. Standard descriptors travel through
     /// `Shell.default_*` instead. Call `restore` on the result afterwards.
-    pub fn enter(self: Prepared, arena: std.mem.Allocator) Error!Saved {
+    pub fn enter(self: *const Prepared, arena: std.mem.Allocator) Error!Saved {
         var saved: std.ArrayList(SavedFd) = .empty;
         errdefer (Saved{ .entries = saved.items }).restore();
         for (self.high) |entry| {
@@ -96,17 +96,29 @@ pub const Prepared = struct {
 };
 
 /// What the child must reopen itself when the path named one of the shell's
-/// descriptors (`/dev/stdout`, `/dev/fd/N`): see `proc.Redirection.reopen`.
+/// descriptors (`/dev/stdout`, `/dev/fd/N`) or a FIFO: see
+/// `proc.Redirection.reopen`.
 const Reopen = struct {
-    /// Set by the caller: the command runs in a forked pipeline stage, whose
-    /// standard descriptors are pipes the parent never sees.
-    forked: bool = false,
+    /// Set by the caller.
+    runner: Runner = .shell,
     fd: i32 = -1,
     flags: u32 = 0,
-    path: []const u8 = "",
+    path: [:0]const u8 = "",
     /// `{v}<&N`: the logical descriptor the child duplicates onto `v`'s, when
     /// the parent's copy may not be what the child has at `N`.
     dup: i32 = -1,
+};
+
+/// Who runs the command whose redirections are applied.
+pub const Runner = enum {
+    /// This process, or a child it waits for.
+    shell,
+    /// A child the shell does not wait for: a FIFO is opened there.
+    background,
+    /// A pipeline stage or coprocess: as `background`, and the child wires its
+    /// own pipes before the redirections, so a path naming one of its
+    /// descriptors is opened there, not against the shell's.
+    stage,
 };
 
 const SavedFd = struct { fd: i32, saved: i32, cloexec: bool };
@@ -203,77 +215,91 @@ fn isScriptFd(fd: i32) bool {
     return flags & linux.FD_CLOEXEC == 0;
 }
 
-/// `forked` is true for a pipeline stage or coprocess: the child wires its
-/// own pipes before the redirections, so a path naming one of its
-/// descriptors is opened there, not against the shell's.
 pub fn apply(
     sh: *Shell,
     arena: std.mem.Allocator,
-    cmd: ast.Command,
+    redirects: []const ast.Redirect,
     opened: *std.ArrayList(i32),
-    forked: bool,
+    runner: Runner,
 ) Error!Prepared {
-    var map: Map = .{};
-    try map.set(arena, 0, sh.default_in);
-    try map.set(arena, 1, sh.default_out);
-    try map.set(arena, 2, sh.default_err);
-    if (cmd.redirects.len == 0) return .{ .fds = .{ .in = sh.default_in, .out = sh.default_out, .err = sh.default_err }, .redirects = &.{} };
+    if (redirects.len == 0) return .{ .fds = .{ .in = sh.default_in, .out = sh.default_out, .err = sh.default_err }, .redirects = &.{} };
+    return applyEach(sh, arena, redirects, opened, runner);
+}
 
-    const floor = tempFloor(cmd.redirects);
-    var actions: std.ArrayList(proc.Redirection) = .empty;
-    var named: std.ArrayList(Named) = .empty;
+/// Not inlined: a command without redirections must not carry this frame.
+noinline fn applyEach(sh: *Shell, arena: std.mem.Allocator, redirects: []const ast.Redirect, opened: *std.ArrayList(i32), runner: Runner) Error!Prepared {
+    var work: Work = .{ .opened = opened };
+    try work.map.set(arena, 0, sh.default_in);
+    try work.map.set(arena, 1, sh.default_out);
+    try work.map.set(arena, 2, sh.default_err);
+    const floor = tempFloor(redirects);
     // A later redirection may fail (`{v}>file <missing`): nothing is returned
     // for the caller to release, so give back what was allocated so far. Bash
     // forks first, so the shell keeps neither the descriptor nor `v`.
-    errdefer releaseNamed(sh, named.items);
+    errdefer releaseNamed(sh, work.named.items);
 
-    for (cmd.redirects) |redirect| {
+    for (redirects) |redirect| {
         if (redirect.fd_var.len != 0) {
-            const previous: ?value_mod.Value = if (sh.getVar(redirect.fd_var)) |v| try shellmod.cloneValue(arena, v) else null;
-            // Room first: once `openNamed` has allocated the descriptor, an
-            // allocation failure would abandon it.
-            try named.ensureUnusedCapacity(arena, 1);
-            var reopen: Reopen = .{ .forked = forked };
-            switch (try namedSource(sh, arena, redirect, &map, &reopen)) {
-                // Under a command the close belongs to that command, as Bash
-                // does it: the shell keeps its copy (`exec {v}>&-` closes it).
-                .close => |fd| try closeLogical(arena, fd, &map, &actions),
-                .open => |source| {
-                    defer if (source.owned) {
-                        _ = linux.close(source.fd);
-                    };
-                    const slot = try placeNamed(sh, arena, redirect.fd_var, source.fd, floor, &map, opened, &actions);
-                    named.appendAssumeCapacity(.{ .fd = if (slot.in_shell) slot.fd else -1, .name = redirect.fd_var, .previous = previous });
-                    // `{v}</dev/stdin` in a forked stage names the stream the
-                    // stage wires, which only the child sees: it reopens it
-                    // over `v`'s descriptor.
-                    if (reopen.dup >= 0) try actions.append(arena, .{ .target = slot.fd, .source = reopen.dup });
-                    if (reopen.fd >= 0) try actions.append(arena, .{ .target = slot.fd, .source = slot.fd, .reopen = reopen.fd, .reopen_flags = reopen.flags, .reopen_path = reopen.path });
-                    // Then `v`'s descriptor is one the child wires, so a later
-                    // copy of it (`{v}<&0 3<&$v`) or `/dev/fd/$v` names the
-                    // child's stream, not the parent's, as in Bash. Only a
-                    // forked stage runs these actions; `enter` never sees it.
-                    if (forked and (reopen.dup >= 0 or reopen.fd >= 0) and map.get(slot.fd) == null) try map.set(arena, slot.fd, slot.fd);
-                    if (source.moved) |moved| try closeLogical(arena, moved, &map, &actions);
-                },
-            }
+            try applyNamed(sh, arena, redirect, floor, runner, &work);
             continue;
         }
         const target_fd = redirect.targetFd();
         try checkTarget(sh, target_fd);
 
         if (redirect.kind.duplicates()) {
-            try duplicate(sh, arena, redirect, target_fd, floor, &map, opened, &actions, forked);
+            try duplicate(sh, arena, redirect, target_fd, floor, &work.map, opened, &work.actions, runner);
             continue;
         }
 
-        var reopen: Reopen = .{ .forked = forked };
-        const source = try openTarget(sh, arena, redirect, floor, &map, &reopen);
+        var reopen: Reopen = .{ .runner = runner };
+        const source = try openTarget(sh, arena, redirect, floor, &work.map, &reopen);
         try opened.append(arena, source);
-        try bind(arena, &map, &actions, target_fd, source, reopen);
+        try bind(arena, &work.map, &work.actions, target_fd, source, reopen);
     }
 
-    return .{ .fds = try current(sh, &map, floor, opened, arena), .redirects = try actions.toOwnedSlice(arena), .high = try map.high(arena), .named = try named.toOwnedSlice(arena) };
+    return .{ .fds = try current(sh, &work.map, floor, opened, arena), .redirects = try work.actions.toOwnedSlice(arena), .high = try work.map.high(arena), .named = try work.named.toOwnedSlice(arena) };
+}
+
+/// What `apply` builds up while it walks a command's redirections.
+const Work = struct {
+    map: Map = .{},
+    actions: std.ArrayList(proc.Redirection) = .empty,
+    named: std.ArrayList(Named) = .empty,
+    opened: *std.ArrayList(i32),
+};
+
+/// `{v}>file`, `{v}>&-`: a descriptor the shell picks and names in `v`.
+fn applyNamed(sh: *Shell, arena: std.mem.Allocator, redirect: ast.Redirect, floor: i32, runner: Runner, work: *Work) Error!void {
+    const map = &work.map;
+    const actions = &work.actions;
+    const previous: ?value_mod.Value = if (sh.getVar(redirect.fd_var)) |v| try shellmod.cloneValue(arena, v) else null;
+    // Room first: once `openNamed` has allocated the descriptor, an
+    // allocation failure would abandon it.
+    try work.named.ensureUnusedCapacity(arena, 1);
+    var reopen: Reopen = .{ .runner = runner };
+    switch (try namedSource(sh, arena, redirect, map, &reopen)) {
+        // Under a command the close belongs to that command, as Bash
+        // does it: the shell keeps its copy (`exec {v}>&-` closes it).
+        .close => |fd| try closeLogical(arena, fd, map, actions),
+        .open => |source| {
+            defer if (source.owned) {
+                _ = linux.close(source.fd);
+            };
+            const slot = try placeNamed(sh, arena, redirect.fd_var, source.fd, floor, map, work.opened, actions);
+            work.named.appendAssumeCapacity(.{ .fd = if (slot.in_shell) slot.fd else -1, .name = redirect.fd_var, .previous = previous });
+            // `{v}</dev/stdin` in a forked stage names the stream the
+            // stage wires, which only the child sees: it reopens it
+            // over `v`'s descriptor.
+            if (reopen.dup >= 0) try actions.append(arena, .{ .target = slot.fd, .source = reopen.dup });
+            if (reopen.fd >= 0) try actions.append(arena, .{ .target = slot.fd, .source = slot.fd, .reopen = reopen.fd, .reopen_flags = reopen.flags, .reopen_path = reopen.path });
+            // Then `v`'s descriptor is one the child wires, so a later
+            // copy of it (`{v}<&0 3<&$v`) or `/dev/fd/$v` names the
+            // child's stream, not the parent's, as in Bash. Only a
+            // forked stage runs these actions; `enter` never sees it.
+            if (((runner == .stage and (reopen.dup >= 0 or reopen.fd >= 0)) or reopen.fd == proc.Redirection.named_path) and map.get(slot.fd) == null) try map.set(arena, slot.fd, slot.fd);
+            if (source.moved) |moved| try closeLogical(arena, moved, map, actions);
+        },
+    }
 }
 
 /// Dups `source` onto `target_fd` in the child, then releases the temporary
@@ -296,12 +322,12 @@ fn duplicate(
     map: *Map,
     opened: *std.ArrayList(i32),
     actions: *std.ArrayList(proc.Redirection),
-    forked: bool,
+    runner: Runner,
 ) Error!void {
     const text = try expand_mod.expandLiteral(sh, arena, redirect.target);
     const spec = parseDupTarget(text) orelse {
         if (redirect.kind != .out_dup or target_fd != 1) return reportAmbiguous(sh, text);
-        var reopen: Reopen = .{ .forked = forked };
+        var reopen: Reopen = .{ .runner = runner };
         const source = try openPath(sh, arena, .out, text, floor, map, &reopen);
         try opened.append(arena, source);
         try bind(arena, map, actions, 1, source, reopen);
@@ -496,9 +522,11 @@ const SpecialFd = struct { path: [:0]const u8, logical: i32, child_wired: bool }
 
 fn openPath(sh: *Shell, arena: std.mem.Allocator, kind: ast.RedirectKind, path: []const u8, floor: i32, map: ?*const Map, reopen: ?*Reopen) Error!i32 {
     const special = try specialFdPath(sh, arena, map, path);
-    const z = if (special) |s| s.path else try arena.dupeZ(u8, path);
+    const name = try arena.dupeZ(u8, path);
+    const z = if (special) |s| s.path else name;
     // Only what the child wires itself is reopened there (see `SpecialFd`).
     const child = if (special) |s| (if (s.child_wired) s else null) else null;
+    const fifo = special == null and reopen != null and reopen.?.runner != .shell and isFifo(z);
     const base: linux.O = .{ .CLOEXEC = true };
     var flags = base;
     switch (kind) {
@@ -513,7 +541,7 @@ fn openPath(sh: *Shell, arena: std.mem.Allocator, kind: ast.RedirectKind, path: 
             flags.APPEND = true;
         },
         .out, .err_out, .out_dup => {
-            if (sh.options.noclobber) return finishSpecial(openNoClobber(sh, z, path, floor), child, reopen, flags, .out, path);
+            if (sh.options.noclobber and !fifo) return finishSpecial(openNoClobber(sh, z, path, floor), child, reopen, flags, .out, name);
             flags.ACCMODE = .WRONLY;
             flags.CREAT = true;
             flags.TRUNC = true;
@@ -524,32 +552,46 @@ fn openPath(sh: *Shell, arena: std.mem.Allocator, kind: ast.RedirectKind, path: 
             flags.TRUNC = true;
         },
     }
+    if (fifo) {
+        const note = reopen.?;
+        note.fd = proc.Redirection.named_path;
+        var child_flags = flags;
+        child_flags.CLOEXEC = false;
+        note.flags = @bitCast(child_flags);
+        note.path = name;
+    }
     // In a pipeline stage `/dev/stdout` may be the stage's pipe rather than
     // the shell's file, so truncating here would empty the wrong one (`echo
     // a >/dev/fd/1 | cat` inside `{ ...; } >o`). The parent's open only holds
     // the place; the child truncates what the path names for it.
     var parent_flags = flags;
-    if (child != null and reopen != null and reopen.?.forked) parent_flags.TRUNC = false;
-    const rc = linux.openat(linux.AT.FDCWD, z.ptr, parent_flags, 0o644);
+    if (child != null and reopen != null and reopen.?.runner == .stage) parent_flags.TRUNC = false;
+    // /dev/null holds the place of a FIFO: opening one can wait for good.
+    const rc = linux.openat(linux.AT.FDCWD, if (fifo) "/dev/null" else z.ptr, parent_flags, 0o644);
     const err = linux.errno(rc);
     if (err != .SUCCESS) {
         reportPath(sh, path, errnoText(err));
         return error.ExecutionFailed;
     }
-    return finishSpecial(moveAbove(sh, @intCast(rc), floor), child, reopen, flags, kind, path);
+    return finishSpecial(moveAbove(sh, @intCast(rc), floor), child, reopen, flags, kind, name);
+}
+
+fn isFifo(path: [:0]const u8) bool {
+    var st: linux.Statx = undefined;
+    return linux.errno(linux.statx(linux.AT.FDCWD, path.ptr, 0, .{ .TYPE = true }, &st)) == .SUCCESS and linux.S.ISFIFO(st.mode);
 }
 
 /// Tells the caller to have the child reopen the descriptor a special path
 /// named, against the child's own descriptors. The child never creates: the
 /// path names an open descriptor. It truncates only in a forked stage, where
 /// the parent did not; elsewhere the parent's open already did.
-fn finishSpecial(result: Error!i32, special: ?SpecialFd, reopen: ?*Reopen, flags: linux.O, kind: ast.RedirectKind, path: []const u8) Error!i32 {
+fn finishSpecial(result: Error!i32, special: ?SpecialFd, reopen: ?*Reopen, flags: linux.O, kind: ast.RedirectKind, path: [:0]const u8) Error!i32 {
     const fd = try result;
     const note = reopen orelse return fd;
     const info = special orelse return fd;
     var child = flags;
     child.CREAT = false;
-    child.TRUNC = flags.TRUNC and note.forked;
+    child.TRUNC = flags.TRUNC and note.runner == .stage;
     child.EXCL = false;
     child.CLOEXEC = false;
     switch (kind) {

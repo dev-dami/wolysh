@@ -4,6 +4,12 @@ const std = @import("std");
 /// `build.zig.zon`.
 const version = "0.9.0";
 
+/// Zig links a macOS program with a 16 MB stack of its own, and macOS then
+/// refuses `ulimit -s` in it. 0 leaves the size to the limit, as on Linux.
+fn stackSize(target: std.Build.ResolvedTarget) ?u64 {
+    return if (target.result.os.tag.isDarwin()) 0 else null;
+}
+
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
@@ -23,6 +29,7 @@ pub fn build(b: *std.Build) void {
         }),
     });
     exe.root_module.addOptions("build_options", options);
+    exe.stack_size = stackSize(target);
     b.installArtifact(exe);
 
     const run_cmd = b.addRunArtifact(exe);
@@ -80,6 +87,7 @@ pub fn build(b: *std.Build) void {
         }),
     });
     small.root_module.addOptions("build_options", options);
+    small.stack_size = stackSize(target);
     b.step("small", "Build a size-optimized binary").dependOn(&b.addInstallArtifact(small, .{}).step);
 
     // `zig fmt --check` over the sources; also the gate CI runs.

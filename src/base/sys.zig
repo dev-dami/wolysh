@@ -25,8 +25,18 @@ fn waitWritable(fd: fd_t) bool {
     return true;
 }
 
+/// Not a descriptor: `writeAll` adds what is written to it to `capture`, so a
+/// builtin's output can be collected without a pipe.
+pub const capture_fd: fd_t = std.math.minInt(fd_t);
+pub var capture: ?*StringBuilder = null;
+
 /// Writes every byte of `bytes`, retrying short writes and EINTR.
 pub fn writeAll(fd: fd_t, bytes: []const u8) WriteResult {
+    if (fd == capture_fd) {
+        const out = capture orelse return .failed;
+        out.append(bytes) catch return .failed;
+        return .ok;
+    }
     var rest = bytes;
     while (rest.len != 0) {
         const rc = linux.write(fd, rest.ptr, rest.len);
@@ -43,10 +53,6 @@ pub fn writeAll(fd: fd_t, bytes: []const u8) WriteResult {
         }
     }
     return .ok;
-}
-
-pub fn writeAllIgnore(fd: fd_t, bytes: []const u8) void {
-    _ = writeAll(fd, bytes);
 }
 
 pub fn writeStr(fd: fd_t, s: []const u8) void {
@@ -262,10 +268,6 @@ pub const StringBuilder = struct {
 
     pub fn appendByte(self: *StringBuilder, b: u8) std.Io.Writer.Error!void {
         try self.allocating.writer.writeByte(b);
-    }
-
-    pub fn appendSplat(self: *StringBuilder, b: u8, n: usize) std.mem.Allocator.Error!void {
-        try self.allocating.writer.splatByteAll(b, n);
     }
 
     pub fn print(self: *StringBuilder, comptime fmt: []const u8, args: anytype) std.Io.Writer.Error!void {

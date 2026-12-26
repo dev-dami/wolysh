@@ -80,14 +80,20 @@ pub fn makeParents(allocator: std.mem.Allocator, path: []const u8) !void {
     const z = try allocator.dupeZ(u8, parent);
     defer allocator.free(z);
     if (fs.isDir(z)) return;
-    var end: usize = 1;
-    while (end < z.len) : (end += 1) {
-        if (z[end] != '/') continue;
+    // The deepest directory first: nearly always only the last one is
+    // missing. Walk up only while a parent is missing (ENOENT), then back down.
+    var end: usize = z.len;
+    while (linux.errno(linux.mkdirat(linux.AT.FDCWD, z.ptr, 0o700)) == .NOENT) {
+        end = std.mem.lastIndexOfScalar(u8, z[0..end], '/') orelse break;
+        if (end == 0) break;
         z[end] = 0;
-        _ = linux.mkdirat(linux.AT.FDCWD, z.ptr, 0o700);
-        z[end] = '/';
     }
-    _ = linux.mkdirat(linux.AT.FDCWD, z.ptr, 0o700);
+    while (end < z.len) {
+        z[end] = '/';
+        // The next cut is the next byte zeroed on the way up.
+        end = std.mem.indexOfScalarPos(u8, z, end + 1, 0) orelse z.len;
+        _ = linux.mkdirat(linux.AT.FDCWD, z.ptr, 0o700);
+    }
 }
 
 pub fn openHistory(z: [:0]const u8, flags: linux.O) ?i32 {
@@ -290,4 +296,22 @@ pub fn replaceFile(allocator: std.mem.Allocator, path: []const u8, bytes: []cons
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
     if (!atomic_file.writeAtomic(arena.allocator(), path, bytes)) return error.HistoryFileUnwritable;
+}
+
+test "makeParents creates the missing directories, deepest first" {
+    var buf: [160]u8 = undefined;
+    const top = try std.fmt.bufPrintZ(&buf, "zig-cache-parents-{d}", .{sys.getpid()});
+    var deep: [200]u8 = undefined;
+    const file = try std.fmt.bufPrint(&deep, "{s}/a/b/c/file", .{top});
+    try makeParents(std.testing.allocator, file);
+    defer for ([_][]const u8{ "a/b/c", "a/b", "a", "" }) |sub| {
+        var p: [220]u8 = undefined;
+        const z = std.fmt.bufPrintZ(&p, "{s}/{s}", .{ top, sub }) catch continue;
+        _ = linux.unlinkat(linux.AT.FDCWD, z.ptr, linux.AT.REMOVEDIR);
+    };
+    var dir: [200]u8 = undefined;
+    const leaf = try std.fmt.bufPrintZ(&dir, "{s}/a/b/c", .{top});
+    try std.testing.expect(fs.isDir(leaf));
+    // A second call, with everything there, changes nothing.
+    try makeParents(std.testing.allocator, file);
 }

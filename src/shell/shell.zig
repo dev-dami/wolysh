@@ -19,6 +19,7 @@ const autoload = @import("autoload.zig");
 const special_vars = @import("special_vars.zig");
 const options_mod = @import("shell/options.zig");
 const vars = @import("shell/vars.zig");
+const shadow = @import("shell/shadow.zig");
 const env = @import("shell/env.zig");
 const funcs = @import("shell/funcs.zig");
 const traps = @import("shell/traps.zig");
@@ -29,6 +30,10 @@ const reap = @import("shell/reap.zig");
 const linux = os.linux;
 
 const inheritedPwd = cwd_mod.inheritedPwd;
+
+/// Deepest `$(...)` / `$((...))` nesting; Bash has no limit, but real
+/// scripts stay under ten.
+pub const max_expansion_depth = 400;
 
 pub const Config = options_mod.Config;
 pub const Options = options_mod.Options;
@@ -65,13 +70,7 @@ pub const Shell = struct {
 
     vars: std.StringHashMap(value.Value),
     env: std.StringHashMap([]const u8),
-    /// Function name -> source text of its `fn` declaration.
-    funcs: std.StringHashMap([]const u8),
-    /// Function name -> line its definition starts on, so a body re-parsed
-    /// from `funcs` reports the original line numbers.
-    func_lines: std.StringHashMap(u32),
-    /// Function name -> the file it was defined in, for `BASH_SOURCE`.
-    func_files: std.StringHashMap([]const u8),
+    funcs: std.StringHashMap(*funcs.Function),
     /// Functions marked by `export -f`; children receive them as
     /// `BASH_FUNC_name%%` environment entries.
     exported_funcs: std.StringHashMap(void),
@@ -97,6 +96,8 @@ pub const Shell = struct {
     nameref_count: u32 = 0,
     /// Saved bindings for nested `local` scopes, outermost frame first.
     scopes: std.ArrayList(Scope) = .empty,
+    /// The prefix assignments (`x=1 f`) of the commands now running.
+    prefixes: ?*shadow.Prefix = null,
     /// Trap handler source per trap id: `exit_trap`, the signal numbers, then
     /// the DEBUG, ERR and RETURN pseudo-signals. An empty handler ignores.
     traps: [trap_count]?[]const u8 = [_]?[]const u8{null} ** trap_count,
@@ -120,6 +121,10 @@ pub const Shell = struct {
     /// Command substitutions run so far (wrapping). A command without a
     /// command word compares it to know whether its status comes from one.
     substitutions: u32 = 0,
+    /// `$(...)` and `$((...))` being expanded inside one another, against
+    /// `max_expansion_depth`: hostile nesting fails before it exhausts the
+    /// stack or spends quadratic time re-reading the same text.
+    expansion_depth: u16 = 0,
 
     interactive: bool = false,
     login: bool = false,
@@ -293,9 +298,7 @@ pub const Shell = struct {
             .gpa = gpa,
             .vars = std.StringHashMap(value.Value).init(gpa),
             .env = std.StringHashMap([]const u8).init(gpa),
-            .funcs = std.StringHashMap([]const u8).init(gpa),
-            .func_lines = std.StringHashMap(u32).init(gpa),
-            .func_files = std.StringHashMap([]const u8).init(gpa),
+            .funcs = std.StringHashMap(*funcs.Function).init(gpa),
             .exported_funcs = std.StringHashMap(void).init(gpa),
             .readonly_funcs = std.StringHashMap(void).init(gpa),
             .aliases = std.StringHashMap([]const u8).init(gpa),
@@ -319,8 +322,10 @@ pub const Shell = struct {
         return sh;
     }
 
-    pub fn init(gpa: std.mem.Allocator, init_args: std.process.Init.Minimal) !Shell {
-        var sh = blank(gpa);
+    /// In place: a `Shell` is about 16 KB, and returning one copies it, which
+    /// overflows the stack under `ulimit -s 64`.
+    pub fn init(sh: *Shell, gpa: std.mem.Allocator, init_args: std.process.Init.Minimal) !void {
+        sh.* = blank(gpa);
         errdefer sh.deinit();
         special_vars.start();
 
@@ -354,8 +359,6 @@ pub const Shell = struct {
         } else {
             sh.hostname = try gpa.dupe(u8, "localhost");
         }
-
-        return sh;
     }
 
     pub fn deinit(self: *Shell) void {
@@ -365,77 +368,8 @@ pub const Shell = struct {
         }
         self.call_frames.deinit(self.gpa);
 
-        var vit = self.vars.iterator();
-        while (vit.next()) |entry| {
-            self.gpa.free(entry.key_ptr.*);
-            freeValue(self.gpa, entry.value_ptr.*);
-        }
-        self.vars.deinit();
-
-        var eit = self.env.iterator();
-        while (eit.next()) |entry| {
-            self.gpa.free(entry.key_ptr.*);
-            self.gpa.free(entry.value_ptr.*);
-        }
-        self.env.deinit();
-
-        var fit = self.funcs.iterator();
-        while (fit.next()) |entry| {
-            self.gpa.free(entry.key_ptr.*);
-            self.gpa.free(entry.value_ptr.*);
-        }
-        self.funcs.deinit();
-
-        var xit = self.exported_funcs.keyIterator();
-        while (xit.next()) |key| self.gpa.free(key.*);
-        self.exported_funcs.deinit();
-
-        var rfit = self.readonly_funcs.keyIterator();
-        while (rfit.next()) |key| self.gpa.free(key.*);
-        self.readonly_funcs.deinit();
-
-        var lit = self.func_lines.keyIterator();
-        while (lit.next()) |key| self.gpa.free(key.*);
-        self.func_lines.deinit();
-
-        var file_it = self.func_files.iterator();
-        while (file_it.next()) |entry| {
-            self.gpa.free(entry.key_ptr.*);
-            self.gpa.free(entry.value_ptr.*);
-        }
-        self.func_files.deinit();
-
-        var ait = self.aliases.iterator();
-        while (ait.next()) |entry| {
-            self.gpa.free(entry.key_ptr.*);
-            self.gpa.free(entry.value_ptr.*);
-        }
-        self.aliases.deinit();
-
-        var abit = self.abbrs.iterator();
-        while (abit.next()) |entry| {
-            self.gpa.free(entry.key_ptr.*);
-            self.gpa.free(entry.value_ptr.*);
-        }
-        self.abbrs.deinit();
-
-        var rit = self.readonly.iterator();
-        while (rit.next()) |entry| self.gpa.free(entry.key_ptr.*);
-        self.readonly.deinit();
-
-        var attr_it = self.attrs.iterator();
-        while (attr_it.next()) |entry| self.gpa.free(entry.key_ptr.*);
-        self.attrs.deinit();
-
-        for (self.scopes.items) |*scope| {
-            for (scope.saved.items) |saved| {
-                self.gpa.free(saved.name);
-                freeValue(self.gpa, saved.previous);
-                if (saved.env_previous) |text| self.gpa.free(text);
-            }
-            scope.saved.deinit(self.gpa);
-        }
-        self.scopes.deinit(self.gpa);
+        self.deinitTables();
+        self.deinitScopes();
         for (self.coproc_list.items) |entry| self.gpa.free(entry.name);
         self.coproc_list.deinit(self.gpa);
 
@@ -451,14 +385,67 @@ pub const Shell = struct {
         self.hist.deinit(self.gpa);
         self.command_cache.deinit(self.gpa);
         self.autoload.deinit(self.gpa);
-        if (self.prompt_owned.len != 0) self.gpa.free(self.prompt_owned);
-        if (self.cwd.len != 0) self.gpa.free(self.cwd);
-        if (self.hostname.len != 0) self.gpa.free(self.hostname);
-        if (self.history_path.len != 0) self.gpa.free(self.history_path);
-        if (self.feedback_path.len != 0) self.gpa.free(self.feedback_path);
-        if (self.config_path.len != 0) self.gpa.free(self.config_path);
-        if (self.settings_path.len != 0) self.gpa.free(self.settings_path);
+        const owned = [_][]const u8{ self.prompt_owned, self.cwd, self.hostname, self.history_path, self.feedback_path, self.config_path, self.settings_path };
+        for (owned) |text| {
+            if (text.len != 0) self.gpa.free(text);
+        }
         self.line_arena.deinit();
+    }
+
+    /// Frees the variable, function, alias and attribute tables with the
+    /// keys and values they own.
+    fn deinitTables(self: *Shell) void {
+        var vit = self.vars.iterator();
+        while (vit.next()) |entry| {
+            self.gpa.free(entry.key_ptr.*);
+            freeValue(self.gpa, entry.value_ptr.*);
+        }
+        self.vars.deinit();
+
+        freeStringTable(self.gpa, &self.env);
+
+        var fit = self.funcs.iterator();
+        while (fit.next()) |entry| {
+            self.gpa.free(entry.key_ptr.*);
+            entry.value_ptr.*.release();
+        }
+        self.funcs.deinit();
+
+        freeKeys(self.gpa, &self.exported_funcs);
+        freeKeys(self.gpa, &self.readonly_funcs);
+        freeStringTable(self.gpa, &self.aliases);
+        freeStringTable(self.gpa, &self.abbrs);
+        freeKeys(self.gpa, &self.readonly);
+        freeKeys(self.gpa, &self.attrs);
+    }
+
+    fn deinitScopes(self: *Shell) void {
+        for (self.scopes.items) |*scope| {
+            for (scope.saved.items) |saved| {
+                self.gpa.free(saved.name);
+                freeValue(self.gpa, saved.previous);
+                if (saved.env_previous) |text| self.gpa.free(text);
+            }
+            scope.saved.deinit(self.gpa);
+        }
+        self.scopes.deinit(self.gpa);
+    }
+
+    /// Frees a map of owned string keys to owned string values, then the map.
+    fn freeStringTable(gpa: std.mem.Allocator, map: anytype) void {
+        var it = map.iterator();
+        while (it.next()) |entry| {
+            gpa.free(entry.key_ptr.*);
+            gpa.free(entry.value_ptr.*);
+        }
+        map.deinit();
+    }
+
+    /// Frees the owned string keys of a map or set, then the container.
+    fn freeKeys(gpa: std.mem.Allocator, map: anytype) void {
+        var it = map.keyIterator();
+        while (it.next()) |key| gpa.free(key.*);
+        map.deinit();
     }
 
     /// Allocator for values and expansions that only need to survive the
@@ -490,6 +477,7 @@ pub const Shell = struct {
     pub const bindNative = vars.bindNative;
     pub const storeVar = vars.storeVar;
     pub const unsetVar = vars.unsetVar;
+    pub const dropVar = vars.dropVar;
     pub const getAttrs = vars.getAttrs;
     pub const setAttrs = vars.setAttrs;
 
@@ -549,7 +537,10 @@ pub const Shell = struct {
 
     // --- functions and aliases ---------------------------------------------
 
+    pub const Function = funcs.Function;
     pub const defineFunc = funcs.defineFunc;
+    pub const setFuncOrigin = funcs.setFuncOrigin;
+    pub const unsetFunc = funcs.unsetFunc;
     pub const markFunc = funcs.markFunc;
     pub const exportFunc = funcs.exportFunc;
     pub const unexportFunc = funcs.unexportFunc;
@@ -557,13 +548,9 @@ pub const Shell = struct {
     pub const isFuncReadonly = funcs.isFuncReadonly;
     pub const pushFrame = funcs.pushFrame;
     pub const popFrame = funcs.popFrame;
-    pub const setFuncFile = funcs.setFuncFile;
-    pub const getFuncFile = funcs.getFuncFile;
     pub const isEnteredLine = funcs.isEnteredLine;
     pub const exportForm = funcs.exportForm;
     pub const getFunc = funcs.getFunc;
-    pub const setFuncLine = funcs.setFuncLine;
-    pub const getFuncLine = funcs.getFuncLine;
     pub const setAlias = funcs.setAlias;
     pub const getAlias = funcs.getAlias;
     pub const setAbbr = funcs.setAbbr;
@@ -587,7 +574,6 @@ pub const Shell = struct {
 
     // --- job control --------------------------------------------------------
 
-    pub const setupJobControl = wait_mod.setupJobControl;
     pub const settleTerminalModes = wait_mod.settleTerminalModes;
     pub const giveTerminal = wait_mod.giveTerminal;
     pub const takeTerminal = wait_mod.takeTerminal;

@@ -49,16 +49,7 @@ fn evaluateInner(context: *EvalContext, sh: *Shell, arena: std.mem.Allocator, ex
             for (items, 0..) |item, index| out[index] = try evaluateInner(context, sh, arena, item);
             return Value{ .list = out };
         },
-        .logic => |logic| {
-            const lhs = try evaluateInner(context, sh, arena, logic.lhs);
-            const take_rhs = switch (logic.op) {
-                .and_ => lhs.truthy(),
-                .or_ => !lhs.truthy(),
-            };
-            if (!take_rhs) return Value{ .boolean = lhs.truthy() };
-            const rhs = try evaluateInner(context, sh, arena, logic.rhs);
-            return Value{ .boolean = rhs.truthy() };
-        },
+        .logic, .bin, .index => return evaluateSpine(context, sh, arena, expr),
         .un => |unary| {
             const operand = try evaluateInner(context, sh, arena, unary.operand);
             return switch (unary.op) {
@@ -69,26 +60,75 @@ fn evaluateInner(context: *EvalContext, sh: *Shell, arena: std.mem.Allocator, ex
                 },
             };
         },
-        .bin => |binary| {
-            const lhs = try evaluateInner(context, sh, arena, binary.lhs);
-            const rhs = try evaluateInner(context, sh, arena, binary.rhs);
-            return operations.binary(arena, binary.op, lhs, rhs) catch |err| switch (err) {
-                error.NotANumber => reportNotANumber(sh, arena, operations.nonNumber(lhs, rhs)),
-                else => |other| other,
-            };
-        },
         .call => |call| {
             if (try expression_functions.evaluate(sh, arena, call.callee, call.args, context, &evaluateCallback)) |result| {
                 return result;
             }
             return context.execute_call(sh, arena, call.callee, call.args);
         },
-        .index => |indexing| {
-            const target = try evaluateInner(context, sh, arena, indexing.target);
-            const key = try evaluateInner(context, sh, arena, indexing.index);
-            return expression_functions.indexValue(sh, arena, target, key);
-        },
     }
+}
+
+/// The left child of a node that continues a chain, or null for any other
+/// node. `a + b + c`, `a && b && c` and `a[1][2]` are left-leaning trees, so
+/// they are read as a loop along that side: a long flat chain costs no stack.
+fn leftOf(expr: *const ast.Expr) ?*const ast.Expr {
+    return switch (expr.*) {
+        .logic => |logic| logic.lhs,
+        .bin => |binary| binary.lhs,
+        .index => |indexing| indexing.target,
+        else => null,
+    };
+}
+
+/// Evaluates a `logic`, `bin` or `index` node and the chain on its left: the
+/// leftmost operand first, then each node's right side in turn.
+fn evaluateSpine(context: *EvalContext, sh: *Shell, arena: std.mem.Allocator, expr: *const ast.Expr) Error!Value {
+    var length: usize = 1;
+    var leaf = leftOf(expr).?;
+    while (leftOf(leaf)) |next| : (leaf = next) length += 1;
+    // A short chain needs no list of its nodes; this keeps `a + b` cheap.
+    var small: [8]*const ast.Expr = undefined;
+    const nodes = if (length <= small.len) small[0..length] else try arena.alloc(*const ast.Expr, length);
+    var node = expr;
+    for (nodes) |*slot| {
+        slot.* = node;
+        node = leftOf(node).?;
+    }
+    var acc = try evaluateInner(context, sh, arena, leaf);
+    var k = length;
+    while (k > 0) {
+        k -= 1;
+        if (sh.should_exit) return error.ExecutionFailed;
+        switch (nodes[k].*) {
+            .logic => |logic| {
+                const take_rhs = switch (logic.op) {
+                    .and_ => acc.truthy(),
+                    .or_ => !acc.truthy(),
+                };
+                if (!take_rhs) {
+                    acc = Value{ .boolean = acc.truthy() };
+                } else {
+                    const rhs = try evaluateInner(context, sh, arena, logic.rhs);
+                    acc = Value{ .boolean = rhs.truthy() };
+                }
+            },
+            .bin => |binary| {
+                const rhs = try evaluateInner(context, sh, arena, binary.rhs);
+                const lhs = acc;
+                acc = operations.binary(arena, binary.op, lhs, rhs) catch |err| switch (err) {
+                    error.NotANumber => return reportNotANumber(sh, arena, operations.nonNumber(lhs, rhs)),
+                    else => |other| return other,
+                };
+            },
+            .index => |indexing| {
+                const key = try evaluateInner(context, sh, arena, indexing.index);
+                acc = try expression_functions.indexValue(sh, arena, acc, key);
+            },
+            else => unreachable,
+        }
+    }
+    return acc;
 }
 
 fn reportNotANumber(sh: *Shell, arena: std.mem.Allocator, operand: Value) Error {
@@ -148,10 +188,6 @@ fn isPlainName(name: []const u8) bool {
     return true;
 }
 
-pub fn isFunction(name: []const u8) bool {
-    return expression_functions.isFunction(name);
-}
-
 pub fn misuse(words: []const []const u8) ?[]const u8 {
     for (words, 0..) |word, index| {
         if (index == 0) continue;
@@ -159,7 +195,7 @@ pub fn misuse(words: []const []const u8) ?[]const u8 {
         const close = std.mem.lastIndexOfScalar(u8, word, ')') orelse continue;
         if (close <= open) continue;
         const name = word[0..open];
-        if (!isFunction(name)) continue;
+        if (!expression_functions.isFunction(name)) continue;
         for (word[close + 1 ..]) |character| {
             if (character != ' ' and character != 0x09) return null;
         }

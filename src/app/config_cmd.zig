@@ -54,7 +54,7 @@ const usage =
 pub const subcommands = [_][]const u8{ "list", "get", "set", "unset", "path", "edit", "-h", "--help", "help" };
 
 pub fn isSubcommand(word: []const u8) bool {
-    for (subcommands) |sub| if (eql(word, sub)) return true;
+    for (subcommands) |sub| if (std.mem.eql(u8, word, sub)) return true;
     return false;
 }
 
@@ -121,7 +121,7 @@ const Paths = struct {
 fn dispatch(arena: Allocator, args: []const [:0]const u8, envp: Envp) Allocator.Error!u8 {
     const sub: []const u8 = if (args.len > 0) args[0] else "list";
     const rest: []const [:0]const u8 = if (args.len > 0) args[1..] else args;
-    if (eql(sub, "-h") or eql(sub, "--help") or eql(sub, "help")) {
+    if (std.mem.eql(u8, sub, "-h") or std.mem.eql(u8, sub, "--help") or std.mem.eql(u8, sub, "help")) {
         sys.writeStr(1, usage);
         return 0;
     }
@@ -132,26 +132,26 @@ fn dispatch(arena: Allocator, args: []const [:0]const u8, envp: Envp) Allocator.
         .universal = try universalPath(arena, envp),
     };
 
-    if (eql(sub, "list")) {
+    if (std.mem.eql(u8, sub, "list")) {
         if (rest.len != 0) return usageError(arena, "list takes no arguments", .{});
         return list(arena, paths);
     }
-    if (eql(sub, "path")) {
+    if (std.mem.eql(u8, sub, "path")) {
         if (rest.len != 0) return usageError(arena, "path takes no arguments", .{});
         sys.writeStr(1, paths.config);
         sys.writeStr(1, "\n");
         return 0;
     }
-    if (eql(sub, "edit")) {
+    if (std.mem.eql(u8, sub, "edit")) {
         if (rest.len != 0) return usageError(arena, "edit takes no arguments", .{});
         return edit(arena, paths.config, envp);
     }
-    if (eql(sub, "get") or eql(sub, "unset")) {
+    if (std.mem.eql(u8, sub, "get") or std.mem.eql(u8, sub, "unset")) {
         if (rest.len != 1) return usageError(arena, "usage: wsh config {s} NAME", .{sub});
         const setting = try knownSetting(arena, rest[0]) orelse return 2;
-        return if (eql(sub, "get")) get(arena, paths, setting) else unsetValue(arena, paths, setting);
+        return if (std.mem.eql(u8, sub, "get")) get(arena, paths, setting) else unsetValue(arena, paths, setting);
     }
-    if (eql(sub, "set")) {
+    if (std.mem.eql(u8, sub, "set")) {
         if (rest.len != 2) return usageError(arena, "usage: wsh config set NAME VALUE", .{});
         const setting = try knownSetting(arena, rest[0]) orelse return 2;
         if (settings.validate(setting, rest[1])) |problem| {
@@ -160,10 +160,6 @@ fn dispatch(arena: Allocator, args: []const [:0]const u8, envp: Envp) Allocator.
         return setValue(arena, paths, setting, rest[1]);
     }
     return usageError(arena, "unknown subcommand '{s}'; try `wsh config --help`", .{sub});
-}
-
-fn eql(a: []const u8, b: []const u8) bool {
-    return std.mem.eql(u8, a, b);
 }
 
 /// Looks `name` up, or reports the unknown name with the closest match.

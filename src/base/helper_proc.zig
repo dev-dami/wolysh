@@ -114,63 +114,64 @@ fn runLeader(
     var read_open = true;
     defer if (read_open) sys.closeFd(fds[0]);
 
-    const exec = arena.create(proc.Exec) catch {
-        sys.closeFd(fds[1]);
-        return null;
-    };
-    exec.* = .{
-        .path = (arena.dupeZ(u8, path) catch {
-            sys.closeFd(fds[1]);
-            return null;
-        }).ptr,
-        .argv = proc.buildArgv(arena, argv) catch {
-            sys.closeFd(fds[1]);
-            return null;
-        },
-        .envp = envp,
-    };
-    const stage = proc.Stage{
-        .exec = exec,
-        .stdio = .{ .in = null_fd, .out = fds[1], .err = if (options.merge_stderr) fds[1] else err_fd },
-    };
-    const launched = proc.launch(arena, &.{stage}, .{ .new_group = true }) catch {
-        sys.closeFd(fds[1]);
-        return null;
-    };
+    const launched = startLeader(arena, path, argv, envp, .{
+        .in = null_fd,
+        .out = fds[1],
+        .err = if (options.merge_stderr) fds[1] else err_fd,
+    });
     sys.closeFd(fds[1]);
+    const leader = launched orelse return null;
 
     const deadline = monotonicMs() + options.timeout_ms;
     var output: std.ArrayList(u8) = .empty;
-    var buf: [4096]u8 = undefined;
-    var stopped = false;
-    while (true) {
-        const remaining = deadline - monotonicMs();
-        if (remaining <= 0) break;
-        var poll_fds = [_]linux.pollfd{.{ .fd = fds[0], .events = linux.POLL.IN, .revents = 0 }};
-        const ready = linux.poll(&poll_fds, 1, @intCast(remaining));
-        const err = linux.errno(ready);
-        if (err == .INTR) continue;
-        if (err != .SUCCESS) break;
-        if (ready == 0) continue;
-        const n = sys.readSome(fds[0], &buf) orelse break;
-        if (n == 0) {
-            stopped = true;
-            break;
-        }
-        // Keep what still fits of this chunk, then stop reading.
-        const room = options.max_output -| output.items.len;
-        output.appendSlice(arena, buf[0..@min(n, room)]) catch break;
-        if (n > room) {
-            stopped = true;
-            break;
-        }
-    }
+    const stopped = readOutput(arena, fds[0], deadline, options.max_output, &output);
     sys.closeFd(fds[0]);
     read_open = false;
 
-    const exited = waitBy(launched.pids[0], launched.pgid, deadline);
+    const exited = waitBy(leader.pids[0], leader.pgid, deadline);
     if (!exited or !stopped) return null;
     return output.items;
+}
+
+/// Starts the helper in its own process group on `stdio`. Null when it
+/// could not be started.
+fn startLeader(
+    arena: std.mem.Allocator,
+    path: []const u8,
+    argv: []const []const u8,
+    envp: [*:null]const ?[*:0]const u8,
+    stdio: proc.Stdio,
+) ?proc.Launched {
+    const exec = arena.create(proc.Exec) catch return null;
+    exec.* = .{
+        .path = (arena.dupeZ(u8, path) catch return null).ptr,
+        .argv = proc.buildArgv(arena, argv) catch return null,
+        .envp = envp,
+    };
+    return proc.launch(arena, &.{.{ .exec = exec, .stdio = stdio }}, .{ .new_group = true }) catch null;
+}
+
+/// Reads the helper's output from `fd` into `output` until it closes, the
+/// output is full or `deadline` passes. True when it ended by closing or
+/// filling up, not by running out of time.
+fn readOutput(arena: std.mem.Allocator, fd: i32, deadline: i64, max_output: usize, output: *std.ArrayList(u8)) bool {
+    var buf: [4096]u8 = undefined;
+    while (true) {
+        const remaining = deadline - monotonicMs();
+        if (remaining <= 0) return false;
+        var poll_fds = [_]linux.pollfd{.{ .fd = fd, .events = linux.POLL.IN, .revents = 0 }};
+        const ready = linux.poll(&poll_fds, 1, @intCast(remaining));
+        const err = linux.errno(ready);
+        if (err == .INTR) continue;
+        if (err != .SUCCESS) return false;
+        if (ready == 0) continue;
+        const n = sys.readSome(fd, &buf) orelse return false;
+        if (n == 0) return true;
+        // Keep what still fits of this chunk, then stop reading.
+        const room = max_output -| output.items.len;
+        output.appendSlice(arena, buf[0..@min(n, room)]) catch return false;
+        if (n > room) return true;
+    }
 }
 
 /// Waits for the leader `pid` with `WNOHANG` until `deadline` (monotonic ms).
