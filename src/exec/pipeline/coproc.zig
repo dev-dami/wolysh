@@ -41,15 +41,15 @@ pub fn keepNamed(arena: std.mem.Allocator, list: *std.ArrayList(redirect.Named),
 /// to its input and another from its output. The shell's ends are left in
 /// `NAME[1]` (to write to it) and `NAME[0]` (to read from it), and the
 /// process id in `NAME_PID`.
-pub fn runCoproc(
+pub noinline fn runCoproc(
     sh: *Shell,
     arena: std.mem.Allocator,
-    cmd: ast.Command,
+    cmd: *const ast.Command,
     name: []const u8,
     opened: *std.ArrayList(i32),
-    runtime: Runtime,
+    runtime: *const Runtime,
 ) u8 {
-    var inner = cmd;
+    var inner = cmd.*;
     inner.coproc = null;
 
     var to_child: [2]i32 = undefined;
@@ -61,7 +61,7 @@ pub fn runCoproc(
         return 1;
     }
 
-    const status = launchCoproc(sh, arena, inner, name, to_child, from_child, opened, runtime);
+    const status = launchCoproc(sh, arena, &inner, name, to_child, from_child, opened, runtime);
     // The child holds its own ends now; on failure nothing else needs them.
     sys.closeFd(to_child[0]);
     sys.closeFd(from_child[1]);
@@ -75,16 +75,16 @@ pub fn runCoproc(
 fn launchCoproc(
     sh: *Shell,
     arena: std.mem.Allocator,
-    cmd: ast.Command,
+    cmd: *const ast.Command,
     name: []const u8,
     to_child: [2]i32,
     from_child: [2]i32,
     opened: *std.ArrayList(i32),
-    runtime: Runtime,
+    runtime: *const Runtime,
 ) u8 {
-    const scope = assign.enter(sh, arena, cmd) catch |err| return runtime.expression_error(sh, err);
+    const scope = assign.enter(sh, arena, cmd.assigns) catch |err| return runtime.expression_error(sh, err);
     defer scope.restore();
-    const prepared = redirect.apply(sh, arena, cmd, opened, .stage) catch |err| return runtime.expression_error(sh, err);
+    const prepared = redirect.apply(sh, arena, cmd.redirects, opened, .stage) catch |err| return runtime.expression_error(sh, err);
     defer redirect.releaseNamed(sh, prepared.named);
 
     // The coprocess reads the shell's pipe, so an asynchronous command inside
@@ -129,8 +129,8 @@ fn launchCoproc(
 }
 
 /// Bash's job text is `coproc NAME cmd`, the command as written.
-fn jobText(arena: std.mem.Allocator, cmd: ast.Command, name: []const u8) []const u8 {
-    const cmd_text = pipelineText(arena, &.{cmd}, .{}) catch return "coproc";
+fn jobText(arena: std.mem.Allocator, cmd: *const ast.Command, name: []const u8) []const u8 {
+    const cmd_text = pipelineText(arena, cmd[0..1], .{}) catch return "coproc";
     return std.fmt.allocPrint(arena, "coproc {s} {s}", .{ name, cmd_text }) catch "coproc";
 }
 

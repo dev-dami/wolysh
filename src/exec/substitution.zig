@@ -111,16 +111,17 @@ fn runForked(sh: *Shell, src: []const u8, arena: std.mem.Allocator, run_source: 
     return out;
 }
 
-/// Reads a whole pipe-full at a time. Not inlined: a nested substitution runs
-/// in a child forked from inside `run`, whose stack would otherwise carry one
-/// of these buffers per level.
-noinline fn readOutput(arena: std.mem.Allocator, fd: i32) error{OutOfMemory}![]const u8 {
+/// Reads a whole pipe-full at a time. The buffer is static because a small
+/// `ulimit -s` has no room for it; nothing runs while it is in use.
+fn readOutput(arena: std.mem.Allocator, fd: i32) error{OutOfMemory}![]const u8 {
     var out: std.ArrayList(u8) = .empty;
-    var buf: [64 * 1024]u8 = undefined;
+    const static = struct {
+        var buf: [64 * 1024]u8 = undefined;
+    };
     while (true) {
-        const n = sys.readSome(fd, &buf) orelse break;
+        const n = sys.readSome(fd, &static.buf) orelse break;
         if (n == 0) break;
-        try out.appendSlice(arena, buf[0..n]);
+        try out.appendSlice(arena, static.buf[0..n]);
     }
     return out.toOwnedSlice(arena);
 }

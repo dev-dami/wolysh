@@ -1,6 +1,7 @@
 //! Execution: statements, pipelines, functions and expression evaluation.
 
 const std = @import("std");
+const stack = @import("../base/stack.zig");
 const sys = @import("../base/sys.zig");
 const ast = @import("../lang/ast.zig");
 const parser_mod = @import("../lang/parser.zig");
@@ -112,6 +113,11 @@ pub fn runStmts(sh: *Shell, stmts: []const ast.Stmt) u8 {
 /// Runs `stmts`; `top` is given for the statements of a parsed source text
 /// (`-c`, a script, a sourced file, `eval`, a trap, an interactive line).
 fn runList(sh: *Shell, stmts: []const ast.Stmt, top: ?ast.Tail) u8 {
+    // Functions, `eval`, `.`, traps and compound commands all nest through here.
+    if (stack.nearlyFull()) {
+        sys.writeStr(sh.default_err, "wsh: maximum function call depth reached\n");
+        return 1;
+    }
     var status: u8 = 0;
     var previous_line: u32 = 0;
     const top_level = top != null;
@@ -124,7 +130,7 @@ fn runList(sh: *Shell, stmts: []const ast.Stmt, top: ?ast.Tail) u8 {
     const outer_candidate = sh.exec_candidate;
     sh.exec_candidate = false;
     defer sh.exec_candidate = outer_candidate;
-    for (stmts, 0..) |stmt, stmt_index| {
+    for (stmts, 0..) |*stmt, stmt_index| {
         if (sh.interrupted) return 130;
         sh.runPendingTraps();
         if (exec_last and stmt_index + 1 == stmts.len) sh.exec_candidate = forkFree(stmt, if (top) |tail| tail.starts_line else true, sh.subshell_process);
@@ -176,47 +182,49 @@ pub fn stopRequested(sh: *const Shell) bool {
 /// when the command runs (`pipeline.execAllowed`), as `trap ... && cmd` may
 /// set one. `redirects_ok` is for a forked subshell, which may exec a command
 /// that has redirections or run a nested `( ... )` in place.
-fn forkFree(stmt: ast.Stmt, starts_line: bool, redirects_ok: bool) bool {
-    const chain = switch (stmt) {
-        .pipeline => |p| p,
+fn forkFree(stmt: *const ast.Stmt, starts_line: bool, redirects_ok: bool) bool {
+    const chain = switch (stmt.*) {
+        .pipeline => |*p| p,
         else => return false,
     };
     if (chain.links.len != 0 and !starts_line) return false;
-    const line = if (chain.links.len != 0) chain.links[chain.links.len - 1].pipeline else chain;
+    const line = if (chain.links.len != 0) &chain.links[chain.links.len - 1].pipeline else chain;
     if (line.background or line.negate or line.time != .none) return false;
     if (line.commands.len != 1) return false;
-    const cmd = line.commands[0];
+    const cmd = &line.commands[0];
     if (redirects_ok and cmd.subshell != null) return cmd.redirects.len == 0;
     return cmd.subshell == null and cmd.group == null and cmd.compound == null and cmd.coproc == null and (redirects_ok or cmd.redirects.len == 0);
 }
 
 /// The line of a statement's last token, 0 when the parser did not record
 /// one.
-fn stmtEndLine(stmt: ast.Stmt) u32 {
-    return switch (stmt) {
-        .pipeline => |chain| @max(chain.end_line, chain.line),
+fn stmtEndLine(stmt: *const ast.Stmt) u32 {
+    return switch (stmt.*) {
+        .pipeline => |*chain| @max(chain.end_line, chain.line),
         else => stmtLine(stmt),
     };
 }
 
 /// The source line a statement starts on, or 0 when the parser did not
 /// record one.
-fn stmtLine(stmt: ast.Stmt) u32 {
-    return switch (stmt) {
-        .pipeline => |chain| chain.line,
-        .var_decl => |decl| decl.line,
-        .env_assign => |assign| assign.line,
-        .fn_decl => |decl| decl.line,
+fn stmtLine(stmt: *const ast.Stmt) u32 {
+    return switch (stmt.*) {
+        .pipeline => |*chain| chain.line,
+        .var_decl => |*decl| decl.line,
+        .env_assign => |*assign| assign.line,
+        .fn_decl => |*decl| decl.line,
         else => 0,
     };
 }
 
-fn runStmt(sh: *Shell, stmt: ast.Stmt) u8 {
-    switch (stmt) {
-        .pipeline => |chain| return runChain(sh, chain),
-        .var_decl => |decl| return runVarDecl(sh, decl),
-        .env_assign => |assign| return runEnvAssign(sh, assign),
-        .fn_decl => |decl| return runFnDecl(sh, decl),
+fn runStmt(sh: *Shell, stmt: *const ast.Stmt) u8 {
+    // The statements that nest no commands are `noinline`: their locals would
+    // otherwise count in every level of a recursive function.
+    switch (stmt.*) {
+        .pipeline => |*chain| return pipeline.runChain(sh, chain, &pipeline_runtime),
+        .var_decl => |*decl| return runVarDecl(sh, decl),
+        .env_assign => |*assign| return runEnvAssign(sh, assign),
+        .fn_decl => |*decl| return runFnDecl(sh, decl),
         .return_ => |maybe_expr| return runReturn(sh, maybe_expr),
 
         .break_ => |count| {
@@ -238,7 +246,7 @@ fn runStmt(sh: *Shell, stmt: ast.Stmt) u8 {
     }
 }
 
-fn runVarDecl(sh: *Shell, decl: ast.VarDecl) u8 {
+noinline fn runVarDecl(sh: *Shell, decl: *const ast.VarDecl) u8 {
     setLine(sh, decl.line);
     const v = evalExpr(sh, sh.scratch(), decl.value) catch |err| return statementFailed(sh, nativeError(sh, err));
     if (sh.isReadonly(decl.name)) {
@@ -249,7 +257,7 @@ fn runVarDecl(sh: *Shell, decl: ast.VarDecl) u8 {
     return 0;
 }
 
-fn runEnvAssign(sh: *Shell, assign: ast.EnvAssign) u8 {
+noinline fn runEnvAssign(sh: *Shell, assign: *const ast.EnvAssign) u8 {
     const arena = sh.scratch();
     setLine(sh, assign.line);
     const v = evalExpr(sh, arena, assign.value) catch |err| return statementFailed(sh, nativeError(sh, err));
@@ -268,7 +276,7 @@ fn runEnvAssign(sh: *Shell, assign: ast.EnvAssign) u8 {
     return 0;
 }
 
-fn runFnDecl(sh: *Shell, decl: ast.FnDecl) u8 {
+noinline fn runFnDecl(sh: *Shell, decl: *const ast.FnDecl) u8 {
     setLine(sh, decl.line);
     sh.defineFunc(decl.name, decl.source) catch |err| {
         if (err == error.ReadonlyFunction) {
@@ -281,7 +289,7 @@ fn runFnDecl(sh: *Shell, decl: ast.FnDecl) u8 {
     return 0;
 }
 
-fn runReturn(sh: *Shell, maybe_expr: ?*ast.Expr) u8 {
+noinline fn runReturn(sh: *Shell, maybe_expr: ?*ast.Expr) u8 {
     if (maybe_expr) |e| {
         const v = evalExpr(sh, sh.scratch(), e) catch |err| return exprError(sh, err);
         sh.return_code = statusFromValue(v);
@@ -292,10 +300,10 @@ fn runReturn(sh: *Shell, maybe_expr: ?*ast.Expr) u8 {
     return sh.return_code;
 }
 
-fn runIf(sh: *Shell, first: ast.If) u8 {
+fn runIf(sh: *Shell, first: *const ast.If) u8 {
     var branch = first;
     while (true) {
-        const passed = switch (testCondition(sh, branch.cond)) {
+        const passed = switch (testCondition(sh, &branch.cond)) {
             .failed => |code| return code,
             .passed => |passed| passed,
         };
@@ -307,11 +315,11 @@ fn runIf(sh: *Shell, first: ast.If) u8 {
         // chain of thousands does not use the stack, as in Bash. What running
         // that statement would do is its line and the checks of `runList`;
         // an `if` is no command, so no DEBUG trap, ERR or `set -e` applies to it.
-        const stmt = else_block.stmts[0];
+        const stmt = &else_block.stmts[0];
         if (sh.interrupted) return 130;
         sh.runPendingTraps();
         if (stmtLine(stmt) != 0) sh.current_line = stmtLine(stmt);
-        branch = stmt.pipeline.commands[0].compound.?.kind.if_;
+        branch = &stmt.pipeline.commands[0].compound.?.kind.if_;
     }
 }
 
@@ -322,16 +330,18 @@ const TestResult = union(enum) {
 };
 
 /// Runs an `if`/`while`/`until` test where `set -e` does not apply.
-pub fn testCondition(sh: *Shell, cond: ast.Condition) TestResult {
+pub fn testCondition(sh: *Shell, cond: *const ast.Condition) TestResult {
     sh.condition_depth += 1;
     defer sh.condition_depth -= 1;
     if (cond.expr) |expr| {
-        if (cond.list == null or namesBound(sh, expr)) {
-            const result = evalExpr(sh, sh.scratch(), expr) catch |err| return .{ .failed = exprError(sh, err) };
-            return .{ .passed = result.truthy() };
-        }
+        if (cond.list == null or namesBound(sh, expr)) return testExpression(sh, expr);
     }
     return .{ .passed = runStmts(sh, cond.list orelse &.{}) == 0 };
+}
+
+noinline fn testExpression(sh: *Shell, expr: *const ast.Expr) TestResult {
+    const result = evalExpr(sh, sh.scratch(), expr) catch |err| return .{ .failed = exprError(sh, err) };
+    return .{ .passed = result.truthy() };
 }
 
 /// For a condition that is only bare names (`if ! ready {`): true when every
@@ -345,7 +355,7 @@ fn namesBound(sh: *Shell, expr: *const ast.Expr) bool {
     };
 }
 
-fn runCase(sh: *Shell, case: ast.Case) u8 {
+noinline fn runCase(sh: *Shell, case: *const ast.Case) u8 {
     // The header's line only stands while the construct runs; what follows
     // reports its own.
     const saved_notice = sh.notice_line;
@@ -359,7 +369,7 @@ fn runCase(sh: *Shell, case: ast.Case) u8 {
     var status: u8 = 0;
     // Set by `;&`: the next body runs without testing its patterns.
     var fall_through = false;
-    for (case.items) |item| {
+    for (case.items) |*item| {
         if (!fall_through) {
             const matched = caseMatches(sh, arena, item.patterns, subject) catch |err| return exprError(sh, err);
             if (!matched) continue;
@@ -385,19 +395,19 @@ fn caseMatches(sh: *Shell, arena: std.mem.Allocator, patterns: []const ast.Word,
 
 fn runCompound(sh: *Shell, compound: *const ast.Compound) u8 {
     return switch (compound.kind) {
-        .if_ => |branch| runIf(sh, branch),
-        .for_ => |loop| runFor(sh, loop),
-        .while_ => |loop| runWhile(sh, loop),
-        .case_ => |case| runCase(sh, case),
-        .select_ => |loop| runSelect(sh, loop),
-        .statement => |stmt| runStmt(sh, stmt),
+        .if_ => |*branch| runIf(sh, branch),
+        .for_ => |*loop| runFor(sh, loop),
+        .while_ => |*loop| runWhile(sh, loop),
+        .case_ => |*case| runCase(sh, case),
+        .select_ => |*loop| runSelect(sh, loop),
+        .statement => |*stmt| runStmt(sh, stmt),
         .cond => |cond| runCond(sh, cond),
         .arith => |text| runArith(sh, text),
-        .arith_for => |loop| runArithFor(sh, loop),
+        .arith_for => |*loop| runArithFor(sh, loop),
     };
 }
 
-fn runCond(sh: *Shell, cond: *const ast.Cond) u8 {
+noinline fn runCond(sh: *Shell, cond: *const ast.Cond) u8 {
     // `[[ -s <(cmd) ]]` keeps the substitution open while the test runs.
     const substitutions = procsub.mark();
     defer procsub.release(substitutions);
@@ -409,7 +419,7 @@ fn runCond(sh: *Shell, cond: *const ast.Cond) u8 {
 }
 
 /// `(( expression ))`: 0 when the expression is non-zero.
-fn runArith(sh: *Shell, text: []const u8) u8 {
+noinline fn runArith(sh: *Shell, text: []const u8) u8 {
     const n = arithmetic(sh, text) catch |err| return arithFailed(sh, "((", err);
     return if (n != 0) 0 else 1;
 }
@@ -452,7 +462,7 @@ fn executeExpressionCall(sh: *Shell, arena: std.mem.Allocator, callee: []const u
     // A file that ran `exit N` ends the shell with N; nothing else runs, as
     // in a pipeline stage.
     if (sh.should_exit) return error.ExecutionFailed;
-    if (target) |found| return Value{ .boolean = command.runTarget(sh, found, argv, commandRuntime()) == 0 };
+    if (target) |found| return Value{ .boolean = command.runTarget(sh, found, argv, &command_runtime) == 0 };
 
     if (try proc.resolve(arena, callee, sh.pathEnv()) != null) {
         const stage = try pipeline.launchStage(sh, arena, argv, &.{});
@@ -465,29 +475,23 @@ fn executeExpressionCall(sh: *Shell, arena: std.mem.Allocator, callee: []const u
     return error.ExecutionFailed;
 }
 
-fn runChain(sh: *Shell, chain: ast.Pipeline) u8 {
-    return pipeline.runChain(sh, chain, pipelineRuntime());
-}
+const command_runtime: command.Runtime = .{ .run_source = runSource, .run_function = runFunction };
 
-fn commandRuntime() command.Runtime {
-    return .{ .run_source = runSource, .run_function = runFunction };
-}
+const pipeline_runtime: pipeline.Runtime = .{
+    .command = command_runtime,
+    .run_statements = runStmts,
+    .run_compound = runCompound,
+    .expression_error = exprError,
+};
 
-fn pipelineRuntime() pipeline.Runtime {
-    return .{
-        .command = commandRuntime(),
-        .run_statements = runStmts,
-        .run_compound = runCompound,
-        .expression_error = exprError,
-    };
-}
+const function_runtime: function.Runtime = .{
+    .evaluate = evalExpr,
+    .expression_error = exprError,
+    .run_statements = runStmts,
+};
 
 fn runFunction(sh: *Shell, name: []const u8, called: *Shell.Function, argv: []const []const u8) u8 {
-    return function.run(sh, name, called, argv, .{
-        .evaluate = evalExpr,
-        .expression_error = exprError,
-        .run_statements = runStmts,
-    });
+    return function.run(sh, name, called, argv, &function_runtime);
 }
 
 /// Calls the shell function `name` as an interactive hook. It runs apart from

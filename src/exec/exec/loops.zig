@@ -115,7 +115,7 @@ fn expandItems(sh: *Shell, words: []const ast.Word) Error![]const []const u8 {
     return items.items;
 }
 
-pub fn runFor(sh: *Shell, loop: ast.For) u8 {
+pub noinline fn runFor(sh: *Shell, loop: *const ast.For) u8 {
     // Bash's reader line becomes the `for` line while the loop runs.
     // The header's line only stands while the construct runs; what follows
     // reports its own.
@@ -158,7 +158,7 @@ pub fn runFor(sh: *Shell, loop: ast.For) u8 {
     return status;
 }
 
-pub fn runWhile(sh: *Shell, loop: ast.While) u8 {
+pub noinline fn runWhile(sh: *Shell, loop: *const ast.While) u8 {
     var scope = LoopScope.enter(sh);
     defer scope.leave(sh);
     scope.install(sh);
@@ -166,7 +166,7 @@ pub fn runWhile(sh: *Shell, loop: ast.While) u8 {
     var status: u8 = 0;
     while (!sh.interrupted) {
         scope.nextIteration();
-        const passed = switch (testCondition(sh, loop.cond)) {
+        const passed = switch (testCondition(sh, &loop.cond)) {
             .failed => |code| return code,
             .passed => |passed| passed,
         };
@@ -187,7 +187,7 @@ pub fn runWhile(sh: *Shell, loop: ast.While) u8 {
 /// `select NAME in WORDS`: prints a numbered menu on standard error, reads
 /// a choice from standard input into `REPLY` and runs the body with NAME set
 /// to the chosen word (empty for an invalid choice) until `break` or EOF.
-pub fn runSelect(sh: *Shell, loop: ast.For) u8 {
+pub noinline fn runSelect(sh: *Shell, loop: *const ast.For) u8 {
     // The header's line only stands while the construct runs; what follows
     // reports its own.
     const saved_notice = sh.notice_line;
@@ -271,7 +271,7 @@ fn readLine(sh: *Shell, arena: std.mem.Allocator) ?[]const u8 {
     return null;
 }
 
-pub fn runArithFor(sh: *Shell, loop: ast.ArithFor) u8 {
+pub noinline fn runArithFor(sh: *Shell, loop: *const ast.ArithFor) u8 {
     if (!isBlank(loop.init)) _ = arithmetic(sh, loop.init) catch |err| return arithFailed(sh, "((", err);
     var scope = LoopScope.enter(sh);
     defer scope.leave(sh);

@@ -73,7 +73,7 @@ pub const Prepared = struct {
     /// Puts the descriptors above 2 in place for a builtin, function or group
     /// that runs in the shell itself. Standard descriptors travel through
     /// `Shell.default_*` instead. Call `restore` on the result afterwards.
-    pub fn enter(self: Prepared, arena: std.mem.Allocator) Error!Saved {
+    pub fn enter(self: *const Prepared, arena: std.mem.Allocator) Error!Saved {
         var saved: std.ArrayList(SavedFd) = .empty;
         errdefer (Saved{ .entries = saved.items }).restore();
         for (self.high) |entry| {
@@ -218,23 +218,27 @@ fn isScriptFd(fd: i32) bool {
 pub fn apply(
     sh: *Shell,
     arena: std.mem.Allocator,
-    cmd: ast.Command,
+    redirects: []const ast.Redirect,
     opened: *std.ArrayList(i32),
     runner: Runner,
 ) Error!Prepared {
+    if (redirects.len == 0) return .{ .fds = .{ .in = sh.default_in, .out = sh.default_out, .err = sh.default_err }, .redirects = &.{} };
+    return applyEach(sh, arena, redirects, opened, runner);
+}
+
+/// Not inlined: a command without redirections must not carry this frame.
+noinline fn applyEach(sh: *Shell, arena: std.mem.Allocator, redirects: []const ast.Redirect, opened: *std.ArrayList(i32), runner: Runner) Error!Prepared {
     var work: Work = .{ .opened = opened };
     try work.map.set(arena, 0, sh.default_in);
     try work.map.set(arena, 1, sh.default_out);
     try work.map.set(arena, 2, sh.default_err);
-    if (cmd.redirects.len == 0) return .{ .fds = .{ .in = sh.default_in, .out = sh.default_out, .err = sh.default_err }, .redirects = &.{} };
-
-    const floor = tempFloor(cmd.redirects);
+    const floor = tempFloor(redirects);
     // A later redirection may fail (`{v}>file <missing`): nothing is returned
     // for the caller to release, so give back what was allocated so far. Bash
     // forks first, so the shell keeps neither the descriptor nor `v`.
     errdefer releaseNamed(sh, work.named.items);
 
-    for (cmd.redirects) |redirect| {
+    for (redirects) |redirect| {
         if (redirect.fd_var.len != 0) {
             try applyNamed(sh, arena, redirect, floor, runner, &work);
             continue;

@@ -1,6 +1,7 @@
 //! wolysh (`wsh`) — a modern Unix shell with a sane scripting language.
 
 const std = @import("std");
+const stack = @import("base/stack.zig");
 const sys = @import("base/sys.zig");
 const shellmod = @import("shell/shell.zig");
 const exec = @import("exec/exec.zig");
@@ -44,6 +45,7 @@ pub const std_options: std.Options = .{
 };
 
 pub fn main(init: std.process.Init.Minimal) u8 {
+    stack.begin(init.environ.block.slice.ptr);
     builtin_table.install();
     expand.render_prompt = prompt.render;
     attached.install();

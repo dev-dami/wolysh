@@ -32,6 +32,7 @@ test {
     _ = @import("builtins/declare.zig");
     _ = @import("base/regex.zig");
     _ = @import("base/message.zig");
+    _ = @import("base/stack.zig");
     _ = @import("base/sort.zig");
     _ = @import("builtins/builtins.zig");
     _ = @import("builtins/cd.zig");

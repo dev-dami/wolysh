@@ -203,7 +203,7 @@ fn reportSyntaxError(sh: *Shell, parser: *const parser_mod.Parser) void {
     sys.writeStr(sh.default_err, text);
 }
 
-pub fn dispatch(sh: *Shell, argv: []const []const u8, runtime: Runtime) u8 {
+pub fn dispatch(sh: *Shell, argv: []const []const u8, runtime: *const Runtime) u8 {
     if (argv.len == 0) return 0;
     if (resolve(sh, argv[0])) |target| return runTarget(sh, target, argv, runtime);
     reportCommandNotFound(sh, sh.scratch(), argv[0]);
@@ -211,7 +211,7 @@ pub fn dispatch(sh: *Shell, argv: []const []const u8, runtime: Runtime) u8 {
 }
 
 /// Runs what `resolve` found for `argv[0]`.
-pub fn runTarget(sh: *Shell, target: Target, argv: []const []const u8, runtime: Runtime) u8 {
+pub fn runTarget(sh: *Shell, target: Target, argv: []const []const u8, runtime: *const Runtime) u8 {
     return switch (target) {
         .function => |function| runtime.run_function(sh, argv[0], function, argv),
         .source => builtinSource(sh, argv, runtime.run_source),
@@ -254,7 +254,7 @@ pub fn commandNotFoundMessage(sh: *Shell, arena: std.mem.Allocator, name: []cons
     return try message.toOwnedSlice(arena);
 }
 
-fn builtinSource(sh: *Shell, argv: []const []const u8, run_source: RunSource) u8 {
+noinline fn builtinSource(sh: *Shell, argv: []const []const u8, run_source: RunSource) u8 {
     if (argv.len < 2) {
         sys.writeStr(sh.default_err, "wsh: source: filename argument required\n");
         return 2;
@@ -322,7 +322,7 @@ fn sourceError(sh: *Shell, name: []const u8, reason: []const u8) u8 {
     return 1;
 }
 
-fn builtinEval(sh: *Shell, argv: []const []const u8, run_source: RunSource) u8 {
+noinline fn builtinEval(sh: *Shell, argv: []const []const u8, run_source: RunSource) u8 {
     // Like Bash, `eval` takes no options but skips one leading `--` and
     // rejects any other leading `-word` (a lone `-` is an ordinary word).
     var args = argv[1..];
@@ -350,7 +350,7 @@ fn builtinEval(sh: *Shell, argv: []const []const u8, run_source: RunSource) u8 {
     return run_source(sh, joined.items);
 }
 
-fn reportCommandNotFound(sh: *Shell, arena: std.mem.Allocator, name: []const u8) void {
+noinline fn reportCommandNotFound(sh: *Shell, arena: std.mem.Allocator, name: []const u8) void {
     const message = commandNotFoundMessage(sh, arena, name) catch return;
     sys.writeStr(sh.default_err, message);
 }
