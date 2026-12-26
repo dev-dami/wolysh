@@ -113,6 +113,9 @@ fn update(ctx: Ctx, action: ?[]const u8, specs: []const []const u8) u8 {
             status = 1;
             continue;
         }
+        // A script can neither trap nor reset a signal it inherited as ignored,
+        // and is not told so. SIGCHLD is the exception, as in Bash.
+        if (!ctx.sh.interactive and id != @intFromEnum(linux.SIG.CHLD) and proc.ignoredOnEntry(id)) continue;
         if (action) |handler| {
             ctx.sh.setTrap(id, handler) catch {
                 ctx.err("wsh: trap: out of memory\n");

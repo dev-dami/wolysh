@@ -25,8 +25,18 @@ fn waitWritable(fd: fd_t) bool {
     return true;
 }
 
+/// Not a descriptor: `writeAll` adds what is written to it to `capture`, so a
+/// builtin's output can be collected without a pipe.
+pub const capture_fd: fd_t = std.math.minInt(fd_t);
+pub var capture: ?*StringBuilder = null;
+
 /// Writes every byte of `bytes`, retrying short writes and EINTR.
 pub fn writeAll(fd: fd_t, bytes: []const u8) WriteResult {
+    if (fd == capture_fd) {
+        const out = capture orelse return .failed;
+        out.append(bytes) catch return .failed;
+        return .ok;
+    }
     var rest = bytes;
     while (rest.len != 0) {
         const rc = linux.write(fd, rest.ptr, rest.len);

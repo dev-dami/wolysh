@@ -30,6 +30,8 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 - Input nested more than 400 levels deep (`(`, `{`, `if`, `case`, `let (`, `[[ (`)
   is a syntax error with status 2, and a `${a:-${a:-...` chain that deep is an
   expansion error, instead of a crash of the shell. A long `elif` chain is not nesting.
+- A signal that was ignored when the shell started stays ignored in the programs
+  it runs, as in Bash, so `nohup wsh script` protects them from a hangup too.
 
 ## [0.9.0] - 2026-12-22
 
