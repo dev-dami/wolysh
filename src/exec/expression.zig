@@ -148,10 +148,6 @@ fn isPlainName(name: []const u8) bool {
     return true;
 }
 
-pub fn isFunction(name: []const u8) bool {
-    return expression_functions.isFunction(name);
-}
-
 pub fn misuse(words: []const []const u8) ?[]const u8 {
     for (words, 0..) |word, index| {
         if (index == 0) continue;
@@ -159,7 +155,7 @@ pub fn misuse(words: []const []const u8) ?[]const u8 {
         const close = std.mem.lastIndexOfScalar(u8, word, ')') orelse continue;
         if (close <= open) continue;
         const name = word[0..open];
-        if (!isFunction(name)) continue;
+        if (!expression_functions.isFunction(name)) continue;
         for (word[close + 1 ..]) |character| {
             if (character != ' ' and character != 0x09) return null;
         }

@@ -67,6 +67,19 @@ pub fn run(
     const saved_traps = strict.enterFunction(sh);
     defer strict.leaveFunction(sh, saved_traps);
 
+    if (bindParams(sh, declaration, argv, runtime)) |code| return code;
+
+    const status = runtime.run_statements(sh, declaration.body.stmts);
+    if (sh.return_pending) {
+        sh.last_status = sh.return_code;
+        return sh.return_code;
+    }
+    return status;
+}
+
+/// Binds each parameter to its argument, its default or "". Returns the exit
+/// status to stop with when a default fails or the shell is out of memory.
+fn bindParams(sh: *Shell, declaration: ast.FnDecl, argv: []const []const u8, runtime: Runtime) ?u8 {
     for (declaration.params, 0..) |param, index| {
         const arg_index = index + 1;
         if (arg_index < argv.len) {
@@ -78,13 +91,7 @@ pub fn run(
             sh.setLocal(param.name, .{ .string = "" }) catch return 1;
         }
     }
-
-    const status = runtime.run_statements(sh, declaration.body.stmts);
-    if (sh.return_pending) {
-        sh.last_status = sh.return_code;
-        return sh.return_code;
-    }
-    return status;
+    return null;
 }
 
 /// The function's statements, kept for its next call. A syntax error is

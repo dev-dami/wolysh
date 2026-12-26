@@ -30,6 +30,46 @@ pub fn isFunction(name: []const u8) bool {
     return false;
 }
 
+/// One call's arguments and the callback that evaluates them. A missing
+/// argument evaluates as null (`argAt`), as it always has.
+const Call = struct {
+    sh: *Shell,
+    arena: std.mem.Allocator,
+    args: []const *ast.Expr,
+    context: *anyopaque,
+    eval: Evaluator,
+
+    fn evalExpr(c: Call, expr: *const ast.Expr) Error!Value {
+        return c.eval(c.context, c.sh, c.arena, expr);
+    }
+
+    fn value(c: Call, index: usize) Error!Value {
+        return c.evalExpr(argAt(c.args, index));
+    }
+
+    fn number(c: Call, expr: *const ast.Expr) Error!i64 {
+        return (try c.evalExpr(expr)).asInt() orelse 0;
+    }
+
+    fn string(c: Call, index: usize) Error![]const u8 {
+        if (index >= c.args.len) return "";
+        return (try c.evalExpr(c.args[index])).renderAlloc(c.arena);
+    }
+
+    fn int(c: Call, index: usize, default: i64) Error!i64 {
+        if (index >= c.args.len) return default;
+        const result = try c.evalExpr(c.args[index]);
+        return result.asInt() orelse fail(c.sh, "expected an integer, got '{s}'\n", .{try renderValue(c.arena, result)});
+    }
+
+    fn path(c: Call, predicate: *const fn ([:0]const u8) bool) Error!Value {
+        const text = try c.string(0);
+        if (text.len + 1 > linux.PATH_MAX) return Value{ .boolean = false };
+        const z = try c.arena.dupeZ(u8, text);
+        return Value{ .boolean = predicate(z) };
+    }
+};
+
 pub fn evaluate(
     sh: *Shell,
     arena: std.mem.Allocator,
@@ -38,181 +78,208 @@ pub fn evaluate(
     eval_context: *anyopaque,
     eval: Evaluator,
 ) Error!?Value {
-    if (std.mem.eql(u8, callee, "exists")) return Value{ .boolean = try pathArg(sh, arena, args, &fs.exists, eval_context, eval) };
-    if (std.mem.eql(u8, callee, "is_dir")) return Value{ .boolean = try pathArg(sh, arena, args, &fs.isDir, eval_context, eval) };
-    if (std.mem.eql(u8, callee, "is_file")) return Value{ .boolean = try pathArg(sh, arena, args, &isRegularFile, eval_context, eval) };
-    if (std.mem.eql(u8, callee, "is_link")) return Value{ .boolean = try pathArg(sh, arena, args, &isSymlink, eval_context, eval) };
-    if (std.mem.eql(u8, callee, "len")) {
-        const result = try eval(eval_context, sh, arena, argAt(args, 0));
-        return Value{ .int = switch (result) {
-            .string => |text| @intCast(param_ops.charCount(text)),
-            .list => |items| @intCast(items.len),
-            .map => |entries| @intCast(entries.len),
-            else => 0,
-        } };
-    }
-    if (std.mem.eql(u8, callee, "append")) {
-        const target = try eval(eval_context, sh, arena, argAt(args, 0));
-        const item = try eval(eval_context, sh, arena, argAt(args, 1));
-        const items: []const Value = switch (target) {
-            .list => |list| list,
-            .none => &.{},
-            else => return fail(sh, "append: expected a list, got {s}\n", .{target.typeName()}),
-        };
-        const out = try arena.alloc(Value, items.len + 1);
-        @memcpy(out[0..items.len], items);
-        out[items.len] = item;
-        return Value{ .list = out };
-    }
-    if (std.mem.eql(u8, callee, "slice")) {
-        const target = try eval(eval_context, sh, arena, argAt(args, 0));
-        const start = try intArg(sh, arena, args, 1, 0, eval_context, eval);
-        switch (target) {
-            .none => return .none,
-            .list => |items| {
-                const end = try intArg(sh, arena, args, 2, @intCast(items.len), eval_context, eval);
-                const range = clampRange(items.len, start, end);
-                return Value{ .list = items[range.from..range.to] };
-            },
-            else => {
-                const text = try renderValue(arena, target);
-                const count = param_ops.charCount(text);
-                const end = try intArg(sh, arena, args, 2, @intCast(count), eval_context, eval);
-                const range = clampRange(count, start, end);
-                return Value{ .string = text[param_ops.charOffset(text, range.from)..param_ops.charOffset(text, range.to)] };
-            },
-        }
-    }
-    if (std.mem.eql(u8, callee, "replace")) {
-        const text = try stringArg(sh, arena, args, 0, eval_context, eval);
-        const old = try stringArg(sh, arena, args, 1, eval_context, eval);
-        const new = try stringArg(sh, arena, args, 2, eval_context, eval);
-        if (old.len == 0) return Value{ .string = text };
-        return Value{ .string = try std.mem.replaceOwned(u8, arena, text, old, new) };
-    }
-    if (std.mem.eql(u8, callee, "index")) {
-        const target = try eval(eval_context, sh, arena, argAt(args, 0));
-        const needle = try eval(eval_context, sh, arena, argAt(args, 1));
-        if (target == .list) {
-            for (target.list, 0..) |item, i| {
-                // Equality never needs numbers, so only allocation can fail.
-                const same = operations.binary(arena, .eq, item, needle) catch return error.OutOfMemory;
-                if (same.boolean) return Value{ .int = @intCast(i) };
-            }
-            return Value{ .int = -1 };
-        }
-        const text = try renderValue(arena, target);
-        const sub = try renderValue(arena, needle);
-        const at = std.mem.indexOf(u8, text, sub) orelse return Value{ .int = -1 };
-        return Value{ .int = @intCast(param_ops.charCount(text[0..at])) };
-    }
-    if (std.mem.eql(u8, callee, "keys") or std.mem.eql(u8, callee, "values")) {
-        const want_keys = std.mem.eql(u8, callee, "keys");
-        const target = try eval(eval_context, sh, arena, argAt(args, 0));
-        var out: std.ArrayList(Value) = .empty;
-        switch (target) {
-            .map => |entries| for (entries) |entry| {
-                try out.append(arena, if (want_keys) Value{ .string = entry.key } else entry.value);
-            },
-            .list => |items| for (items, 0..) |item, i| {
-                if (item == .none) continue;
-                try out.append(arena, if (want_keys) Value{ .int = @intCast(i) } else item);
-            },
-            .none => {},
-            else => return fail(sh, "{s}: expected a map or a list, got {s}\n", .{ callee, target.typeName() }),
-        }
-        return Value{ .list = try out.toOwnedSlice(arena) };
-    }
-    if (std.mem.eql(u8, callee, "empty")) return Value{ .boolean = (try eval(eval_context, sh, arena, argAt(args, 0))).isNull() };
-    if (std.mem.eql(u8, callee, "int")) return Value{ .int = (try eval(eval_context, sh, arena, argAt(args, 0))).asInt() orelse 0 };
-    if (std.mem.eql(u8, callee, "str")) {
-        const result = try eval(eval_context, sh, arena, argAt(args, 0));
-        return Value{ .string = try result.renderAlloc(arena) };
-    }
-    if (std.mem.eql(u8, callee, "abs")) {
-        const number = (try eval(eval_context, sh, arena, argAt(args, 0))).asInt() orelse 0;
-        // Wraps like bash: the minimum integer has no positive counterpart.
-        return Value{ .int = if (number < 0) 0 -% number else number };
-    }
-    if (std.mem.eql(u8, callee, "min") or std.mem.eql(u8, callee, "max")) {
-        const want_min = std.mem.eql(u8, callee, "min");
-        if (args.len == 0) return Value{ .int = 0 };
-        var best = (try eval(eval_context, sh, arena, args[0])).asInt() orelse 0;
-        for (args[1..]) |arg| {
-            const number = (try eval(eval_context, sh, arena, arg)).asInt() orelse 0;
-            if (want_min) {
-                if (number < best) best = number;
-            } else if (number > best) best = number;
-        }
-        return Value{ .int = best };
-    }
-    if (std.mem.eql(u8, callee, "upper") or std.mem.eql(u8, callee, "lower")) {
-        const text = try stringArg(sh, arena, args, 0, eval_context, eval);
-        const out = try arena.dupe(u8, text);
-        const want_upper = std.mem.eql(u8, callee, "upper");
-        for (out) |*c| c.* = if (want_upper) std.ascii.toUpper(c.*) else std.ascii.toLower(c.*);
-        return Value{ .string = out };
-    }
-    if (std.mem.eql(u8, callee, "trim")) {
-        const text = try stringArg(sh, arena, args, 0, eval_context, eval);
-        return Value{ .string = std.mem.trim(u8, text, " \t\r\n") };
-    }
-    if (std.mem.eql(u8, callee, "basename")) {
-        const text = try stringArg(sh, arena, args, 0, eval_context, eval);
-        return Value{ .string = std.fs.path.basename(text) };
-    }
-    if (std.mem.eql(u8, callee, "dirname")) {
-        const text = try stringArg(sh, arena, args, 0, eval_context, eval);
-        return Value{ .string = try arena.dupe(u8, std.fs.path.dirname(text) orelse ".") };
-    }
-    if (std.mem.eql(u8, callee, "env")) {
-        const name = try stringArg(sh, arena, args, 0, eval_context, eval);
-        if (sh.getEnv(name)) |entry| return Value{ .string = try arena.dupe(u8, entry) };
-        if (args.len >= 2) return Value{ .string = try stringArg(sh, arena, args, 1, eval_context, eval) };
-        return Value{ .string = "" };
-    }
-    if (std.mem.eql(u8, callee, "contains") or
-        std.mem.eql(u8, callee, "starts_with") or
-        std.mem.eql(u8, callee, "ends_with"))
-    {
-        if (args.len < 2) return Value{ .boolean = false };
-        const haystack = try stringArg(sh, arena, args, 0, eval_context, eval);
-        const needle = try stringArg(sh, arena, args, 1, eval_context, eval);
-        if (std.mem.eql(u8, callee, "contains")) {
-            return Value{ .boolean = std.mem.indexOf(u8, haystack, needle) != null };
-        }
-        if (std.mem.eql(u8, callee, "starts_with")) {
-            return Value{ .boolean = std.mem.startsWith(u8, haystack, needle) };
-        }
-        return Value{ .boolean = std.mem.endsWith(u8, haystack, needle) };
-    }
-    if (std.mem.eql(u8, callee, "split")) {
-        if (args.len < 2) return Value{ .list = &.{} };
-        const text = try stringArg(sh, arena, args, 0, eval_context, eval);
-        const sep = try stringArg(sh, arena, args, 1, eval_context, eval);
-        var out: std.ArrayList(Value) = .empty;
-        if (sep.len == 0) {
-            for (text) |c| try out.append(arena, Value{ .string = try arena.dupe(u8, &[_]u8{c}) });
-        } else {
-            var it = std.mem.splitSequence(u8, text, sep);
-            while (it.next()) |part| try out.append(arena, Value{ .string = try arena.dupe(u8, part) });
-        }
-        return Value{ .list = try out.toOwnedSlice(arena) };
-    }
-    if (std.mem.eql(u8, callee, "join")) {
-        if (args.len < 2) return Value{ .string = "" };
-        const list = try eval(eval_context, sh, arena, args[0]);
-        const sep = try stringArg(sh, arena, args, 1, eval_context, eval);
-        if (std.meta.activeTag(list) != .list) return Value{ .string = "" };
-        var out: std.Io.Writer.Allocating = .init(arena);
-        errdefer out.deinit();
-        for (list.list, 0..) |item, i| {
-            if (i != 0) try out.writer.writeAll(sep);
-            try item.render(&out.writer);
-        }
-        return Value{ .string = try out.toOwnedSlice() };
-    }
+    const call: Call = .{ .sh = sh, .arena = arena, .args = args, .context = eval_context, .eval = eval };
+    if (try fileFunction(call, callee)) |result| return result;
+    if (try collectionFunction(call, callee)) |result| return result;
+    if (try numberFunction(call, callee)) |result| return result;
+    return textFunction(call, callee);
+}
+
+fn fileFunction(c: Call, callee: []const u8) Error!?Value {
+    if (std.mem.eql(u8, callee, "exists")) return try c.path(&fs.exists);
+    if (std.mem.eql(u8, callee, "is_dir")) return try c.path(&fs.isDir);
+    if (std.mem.eql(u8, callee, "is_file")) return try c.path(&isRegularFile);
+    if (std.mem.eql(u8, callee, "is_link")) return try c.path(&isSymlink);
     return null;
+}
+
+fn collectionFunction(c: Call, callee: []const u8) Error!?Value {
+    if (std.mem.eql(u8, callee, "len")) return lenOf(try c.value(0));
+    if (std.mem.eql(u8, callee, "empty")) return Value{ .boolean = (try c.value(0)).isNull() };
+    if (std.mem.eql(u8, callee, "append")) return try appendTo(c);
+    if (std.mem.eql(u8, callee, "slice")) return try sliceOf(c);
+    if (std.mem.eql(u8, callee, "index")) return try indexOf(c);
+    if (std.mem.eql(u8, callee, "keys")) return try keysOrValues(c, callee, true);
+    if (std.mem.eql(u8, callee, "values")) return try keysOrValues(c, callee, false);
+    if (std.mem.eql(u8, callee, "split")) return try splitText(c);
+    if (std.mem.eql(u8, callee, "join")) return try joinList(c);
+    return null;
+}
+
+fn numberFunction(c: Call, callee: []const u8) Error!?Value {
+    if (std.mem.eql(u8, callee, "int")) return Value{ .int = try c.number(argAt(c.args, 0)) };
+    if (std.mem.eql(u8, callee, "str")) return Value{ .string = try (try c.value(0)).renderAlloc(c.arena) };
+    if (std.mem.eql(u8, callee, "abs")) {
+        const n = try c.number(argAt(c.args, 0));
+        // Wraps like bash: the minimum integer has no positive counterpart.
+        return Value{ .int = if (n < 0) 0 -% n else n };
+    }
+    if (std.mem.eql(u8, callee, "min")) return try extreme(c, true);
+    if (std.mem.eql(u8, callee, "max")) return try extreme(c, false);
+    return null;
+}
+
+fn textFunction(c: Call, callee: []const u8) Error!?Value {
+    if (std.mem.eql(u8, callee, "replace")) return try replaceText(c);
+    if (std.mem.eql(u8, callee, "upper")) return try changeCase(c, true);
+    if (std.mem.eql(u8, callee, "lower")) return try changeCase(c, false);
+    if (std.mem.eql(u8, callee, "trim")) return Value{ .string = std.mem.trim(u8, try c.string(0), " \t\r\n") };
+    if (std.mem.eql(u8, callee, "basename")) return Value{ .string = std.fs.path.basename(try c.string(0)) };
+    if (std.mem.eql(u8, callee, "dirname")) return Value{ .string = try c.arena.dupe(u8, std.fs.path.dirname(try c.string(0)) orelse ".") };
+    if (std.mem.eql(u8, callee, "env")) return try envValue(c);
+    if (std.mem.eql(u8, callee, "contains")) return try textTest(c, .contains);
+    if (std.mem.eql(u8, callee, "starts_with")) return try textTest(c, .starts_with);
+    if (std.mem.eql(u8, callee, "ends_with")) return try textTest(c, .ends_with);
+    return null;
+}
+
+fn lenOf(v: Value) Value {
+    return Value{ .int = switch (v) {
+        .string => |text| @intCast(param_ops.charCount(text)),
+        .list => |items| @intCast(items.len),
+        .map => |entries| @intCast(entries.len),
+        else => 0,
+    } };
+}
+
+fn appendTo(c: Call) Error!Value {
+    const target = try c.value(0);
+    const item = try c.value(1);
+    const items: []const Value = switch (target) {
+        .list => |list| list,
+        .none => &.{},
+        else => return fail(c.sh, "append: expected a list, got {s}\n", .{target.typeName()}),
+    };
+    const out = try c.arena.alloc(Value, items.len + 1);
+    @memcpy(out[0..items.len], items);
+    out[items.len] = item;
+    return Value{ .list = out };
+}
+
+fn sliceOf(c: Call) Error!Value {
+    const target = try c.value(0);
+    const start = try c.int(1, 0);
+    switch (target) {
+        .none => return .none,
+        .list => |items| {
+            const end = try c.int(2, @intCast(items.len));
+            const range = clampRange(items.len, start, end);
+            return Value{ .list = items[range.from..range.to] };
+        },
+        else => {
+            const text = try renderValue(c.arena, target);
+            const count = param_ops.charCount(text);
+            const end = try c.int(2, @intCast(count));
+            const range = clampRange(count, start, end);
+            return Value{ .string = text[param_ops.charOffset(text, range.from)..param_ops.charOffset(text, range.to)] };
+        },
+    }
+}
+
+fn indexOf(c: Call) Error!Value {
+    const target = try c.value(0);
+    const needle = try c.value(1);
+    if (target == .list) {
+        for (target.list, 0..) |item, i| {
+            // Equality never needs numbers, so only allocation can fail.
+            const same = operations.binary(c.arena, .eq, item, needle) catch return error.OutOfMemory;
+            if (same.boolean) return Value{ .int = @intCast(i) };
+        }
+        return Value{ .int = -1 };
+    }
+    const text = try renderValue(c.arena, target);
+    const sub = try renderValue(c.arena, needle);
+    const at = std.mem.indexOf(u8, text, sub) orelse return Value{ .int = -1 };
+    return Value{ .int = @intCast(param_ops.charCount(text[0..at])) };
+}
+
+fn keysOrValues(c: Call, callee: []const u8, want_keys: bool) Error!Value {
+    const target = try c.value(0);
+    var out: std.ArrayList(Value) = .empty;
+    switch (target) {
+        .map => |entries| for (entries) |entry| {
+            try out.append(c.arena, if (want_keys) Value{ .string = entry.key } else entry.value);
+        },
+        .list => |items| for (items, 0..) |item, i| {
+            if (item == .none) continue;
+            try out.append(c.arena, if (want_keys) Value{ .int = @intCast(i) } else item);
+        },
+        .none => {},
+        else => return fail(c.sh, "{s}: expected a map or a list, got {s}\n", .{ callee, target.typeName() }),
+    }
+    return Value{ .list = try out.toOwnedSlice(c.arena) };
+}
+
+fn splitText(c: Call) Error!Value {
+    if (c.args.len < 2) return Value{ .list = &.{} };
+    const text = try c.string(0);
+    const sep = try c.string(1);
+    var out: std.ArrayList(Value) = .empty;
+    if (sep.len == 0) {
+        for (text) |ch| try out.append(c.arena, Value{ .string = try c.arena.dupe(u8, &[_]u8{ch}) });
+    } else {
+        var it = std.mem.splitSequence(u8, text, sep);
+        while (it.next()) |part| try out.append(c.arena, Value{ .string = try c.arena.dupe(u8, part) });
+    }
+    return Value{ .list = try out.toOwnedSlice(c.arena) };
+}
+
+fn joinList(c: Call) Error!Value {
+    if (c.args.len < 2) return Value{ .string = "" };
+    const list = try c.value(0);
+    const sep = try c.string(1);
+    if (std.meta.activeTag(list) != .list) return Value{ .string = "" };
+    var out: std.Io.Writer.Allocating = .init(c.arena);
+    errdefer out.deinit();
+    for (list.list, 0..) |item, i| {
+        if (i != 0) try out.writer.writeAll(sep);
+        try item.render(&out.writer);
+    }
+    return Value{ .string = try out.toOwnedSlice() };
+}
+
+fn extreme(c: Call, want_min: bool) Error!Value {
+    if (c.args.len == 0) return Value{ .int = 0 };
+    var best = try c.number(c.args[0]);
+    for (c.args[1..]) |arg| {
+        const n = try c.number(arg);
+        if (want_min) {
+            if (n < best) best = n;
+        } else if (n > best) best = n;
+    }
+    return Value{ .int = best };
+}
+
+fn replaceText(c: Call) Error!Value {
+    const text = try c.string(0);
+    const old = try c.string(1);
+    const new = try c.string(2);
+    if (old.len == 0) return Value{ .string = text };
+    return Value{ .string = try std.mem.replaceOwned(u8, c.arena, text, old, new) };
+}
+
+fn changeCase(c: Call, want_upper: bool) Error!Value {
+    const out = try c.arena.dupe(u8, try c.string(0));
+    for (out) |*ch| ch.* = if (want_upper) std.ascii.toUpper(ch.*) else std.ascii.toLower(ch.*);
+    return Value{ .string = out };
+}
+
+fn envValue(c: Call) Error!Value {
+    const name = try c.string(0);
+    if (c.sh.getEnv(name)) |entry| return Value{ .string = try c.arena.dupe(u8, entry) };
+    if (c.args.len >= 2) return Value{ .string = try c.string(1) };
+    return Value{ .string = "" };
+}
+
+fn textTest(c: Call, comptime test_kind: enum { contains, starts_with, ends_with }) Error!Value {
+    if (c.args.len < 2) return Value{ .boolean = false };
+    const haystack = try c.string(0);
+    const needle = try c.string(1);
+    return Value{ .boolean = switch (test_kind) {
+        .contains => std.mem.indexOf(u8, haystack, needle) != null,
+        .starts_with => std.mem.startsWith(u8, haystack, needle),
+        .ends_with => std.mem.endsWith(u8, haystack, needle),
+    } };
 }
 
 /// `list[i]` (negative counts from the end), `map["key"]` and `text[i]` (by
@@ -258,20 +325,6 @@ fn clampRange(len: usize, start: i64, end: i64) struct { from: usize, to: usize 
     return .{ .from = @intCast(from), .to = @intCast(to) };
 }
 
-fn intArg(
-    sh: *Shell,
-    arena: std.mem.Allocator,
-    args: []const *ast.Expr,
-    index: usize,
-    default: i64,
-    eval_context: *anyopaque,
-    eval: Evaluator,
-) Error!i64 {
-    if (index >= args.len) return default;
-    const result = try eval(eval_context, sh, arena, args[index]);
-    return result.asInt() orelse fail(sh, "expected an integer, got '{s}'\n", .{try renderValue(arena, result)});
-}
-
 fn renderValue(arena: std.mem.Allocator, v: Value) Error![]const u8 {
     return switch (v) {
         .string => |s| s,
@@ -293,33 +346,6 @@ fn argAt(args: []const *ast.Expr, index: usize) *const ast.Expr {
 }
 
 const null_expr: ast.Expr = .null_lit;
-
-fn stringArg(
-    sh: *Shell,
-    arena: std.mem.Allocator,
-    args: []const *ast.Expr,
-    index: usize,
-    eval_context: *anyopaque,
-    eval: Evaluator,
-) Error![]const u8 {
-    if (index >= args.len) return "";
-    const result = try eval(eval_context, sh, arena, args[index]);
-    return result.renderAlloc(arena);
-}
-
-fn pathArg(
-    sh: *Shell,
-    arena: std.mem.Allocator,
-    args: []const *ast.Expr,
-    predicate: *const fn ([:0]const u8) bool,
-    eval_context: *anyopaque,
-    eval: Evaluator,
-) Error!bool {
-    const text = try stringArg(sh, arena, args, 0, eval_context, eval);
-    if (text.len + 1 > linux.PATH_MAX) return false;
-    const z = try arena.dupeZ(u8, text);
-    return predicate(z);
-}
 
 fn isRegularFile(z: [:0]const u8) bool {
     return fs.kind(z) == .file;

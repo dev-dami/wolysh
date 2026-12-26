@@ -212,62 +212,12 @@ fn stmtLine(stmt: ast.Stmt) u32 {
 }
 
 fn runStmt(sh: *Shell, stmt: ast.Stmt) u8 {
-    const arena = sh.scratch();
     switch (stmt) {
         .pipeline => |chain| return runChain(sh, chain),
-
-        .var_decl => |decl| {
-            setLine(sh, decl.line);
-            const v = evalExpr(sh, arena, decl.value) catch |err| return statementFailed(sh, nativeError(sh, err));
-            if (sh.isReadonly(decl.name)) {
-                reportReadonly(sh, decl.name);
-                return statementFailed(sh, 1);
-            }
-            sh.bindNative(decl.name, v) catch return statementFailed(sh, 1);
-            return 0;
-        },
-
-        .env_assign => |assign| {
-            setLine(sh, assign.line);
-            const v = evalExpr(sh, arena, assign.value) catch |err| return statementFailed(sh, nativeError(sh, err));
-            const text = v.renderAlloc(arena) catch return 1;
-            const final = switch (assign.op) {
-                .set => text,
-                .append => blk: {
-                    const existing = sh.getEnv(assign.name) orelse "";
-                    break :blk std.fmt.allocPrint(arena, "{s}{s}", .{ existing, text }) catch return 1;
-                },
-            };
-            sh.assignEnv(assign.name, final) catch |err| {
-                if (err == error.ReadonlyVariable) reportReadonly(sh, assign.name);
-                return statementFailed(sh, 1);
-            };
-            return 0;
-        },
-
-        .fn_decl => |decl| {
-            setLine(sh, decl.line);
-            sh.defineFunc(decl.name, decl.source) catch |err| {
-                if (err == error.ReadonlyFunction) {
-                    const msg = std.fmt.allocPrint(arena, "wsh: {s}: readonly function\n", .{decl.name}) catch return 1;
-                    sys.writeStr(sh.default_err, msg);
-                }
-                return statementFailed(sh, 1);
-            };
-            sh.setFuncOrigin(decl.name, decl.line, sh.source_file) catch return 1;
-            return 0;
-        },
-
-        .return_ => |maybe_expr| {
-            if (maybe_expr) |e| {
-                const v = evalExpr(sh, arena, e) catch |err| return exprError(sh, err);
-                sh.return_code = statusFromValue(v);
-            } else {
-                sh.return_code = sh.last_status;
-            }
-            sh.return_pending = true;
-            return sh.return_code;
-        },
+        .var_decl => |decl| return runVarDecl(sh, decl),
+        .env_assign => |assign| return runEnvAssign(sh, assign),
+        .fn_decl => |decl| return runFnDecl(sh, decl),
+        .return_ => |maybe_expr| return runReturn(sh, maybe_expr),
 
         .break_ => |count| {
             sh.break_pending = true;
@@ -286,6 +236,60 @@ fn runStmt(sh: *Shell, stmt: ast.Stmt) u8 {
             return 0;
         },
     }
+}
+
+fn runVarDecl(sh: *Shell, decl: ast.VarDecl) u8 {
+    setLine(sh, decl.line);
+    const v = evalExpr(sh, sh.scratch(), decl.value) catch |err| return statementFailed(sh, nativeError(sh, err));
+    if (sh.isReadonly(decl.name)) {
+        reportReadonly(sh, decl.name);
+        return statementFailed(sh, 1);
+    }
+    sh.bindNative(decl.name, v) catch return statementFailed(sh, 1);
+    return 0;
+}
+
+fn runEnvAssign(sh: *Shell, assign: ast.EnvAssign) u8 {
+    const arena = sh.scratch();
+    setLine(sh, assign.line);
+    const v = evalExpr(sh, arena, assign.value) catch |err| return statementFailed(sh, nativeError(sh, err));
+    const text = v.renderAlloc(arena) catch return 1;
+    const final = switch (assign.op) {
+        .set => text,
+        .append => blk: {
+            const existing = sh.getEnv(assign.name) orelse "";
+            break :blk std.fmt.allocPrint(arena, "{s}{s}", .{ existing, text }) catch return 1;
+        },
+    };
+    sh.assignEnv(assign.name, final) catch |err| {
+        if (err == error.ReadonlyVariable) reportReadonly(sh, assign.name);
+        return statementFailed(sh, 1);
+    };
+    return 0;
+}
+
+fn runFnDecl(sh: *Shell, decl: ast.FnDecl) u8 {
+    setLine(sh, decl.line);
+    sh.defineFunc(decl.name, decl.source) catch |err| {
+        if (err == error.ReadonlyFunction) {
+            const msg = std.fmt.allocPrint(sh.scratch(), "wsh: {s}: readonly function\n", .{decl.name}) catch return 1;
+            sys.writeStr(sh.default_err, msg);
+        }
+        return statementFailed(sh, 1);
+    };
+    sh.setFuncOrigin(decl.name, decl.line, sh.source_file) catch return 1;
+    return 0;
+}
+
+fn runReturn(sh: *Shell, maybe_expr: ?*ast.Expr) u8 {
+    if (maybe_expr) |e| {
+        const v = evalExpr(sh, sh.scratch(), e) catch |err| return exprError(sh, err);
+        sh.return_code = statusFromValue(v);
+    } else {
+        sh.return_code = sh.last_status;
+    }
+    sh.return_pending = true;
+    return sh.return_code;
 }
 
 fn runIf(sh: *Shell, first: ast.If) u8 {
@@ -459,10 +463,6 @@ fn executeExpressionCall(sh: *Shell, arena: std.mem.Allocator, callee: []const u
     const message = std.fmt.bufPrint(&buf, "wsh: unknown function '{s}'\n", .{callee}) catch "wsh: unknown function\n";
     sys.writeStr(sh.default_err, message);
     return error.ExecutionFailed;
-}
-
-pub fn isExpressionFunction(name: []const u8) bool {
-    return expression.isFunction(name);
 }
 
 fn runChain(sh: *Shell, chain: ast.Pipeline) u8 {
