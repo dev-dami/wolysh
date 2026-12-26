@@ -377,10 +377,11 @@ class TrapTests(BashComparison):
         # Its programs must be able to stop, so Bash resets those three.
         ignored = (signal.SIGHUP, signal.SIGINT, signal.SIGQUIT, signal.SIGUSR1, signal.SIGPIPE, signal.SIGTERM,
                    signal.SIGTSTP, signal.SIGTTIN, signal.SIGTTOU)
-        look = "grep SigIgn /proc/self/status"
+        # Bash lists the signals that were ignored when it started.
+        look = f"{BASH} --norc --noprofile -c trap"
         for lines in ([look], [f"({look}; :)"], ["trap - INT USR1", look], ["trap 'echo hi' INT USR1", look, f"({look}; :)"]):
             with self.subTest(lines=lines):
-                masks = [re.findall(rb"SigIgn:\s+(\w+)", self.interactive(shell, lines, ignored))
+                masks = [re.findall(rb"trap -- '' (\w+)", self.interactive(shell, lines, ignored))
                          for shell in ([str(SHELL), "--no-config"], [BASH, "--norc", "--noprofile"])]
                 self.assertTrue(masks[0])
                 self.assertEqual(masks[0], masks[1])

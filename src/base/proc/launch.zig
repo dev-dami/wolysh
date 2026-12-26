@@ -233,12 +233,12 @@ pub fn childRun(child: *const Child) noreturn {
         _ = linux.write(2, msg.ptr, msg.len);
         linux.exit(127);
     };
-    linux.exit(tryExec(e, child.borrowed));
+    linux.exit(tryExec(e, true));
 }
 
 /// Replaces the forked child with `e`, reporting a failure the way bash does.
 pub fn execReplace(e: *const Exec) noreturn {
-    linux.exit(tryExec(e, false));
+    linux.exit(tryExec(e, true));
 }
 
 /// Runs the external command of `stage` in place of the shell, as Bash runs
@@ -254,7 +254,8 @@ pub fn execInPlace(stage: Stage) u8 {
     return tryExec(stage.exec.?, false);
 }
 
-fn tryExec(e: *const Exec, borrowed: bool) u8 {
+/// `in_child` says that the process ends when this returns.
+fn tryExec(e: *const Exec, in_child: bool) u8 {
     ignoreTrappedChld();
     const err = linux.errno(linux.execve(e.path, e.argv, e.envp));
     unignoreTrappedChld();
@@ -263,9 +264,10 @@ fn tryExec(e: *const Exec, borrowed: bool) u8 {
             if (e.shell_argv) |argv| _ = linux.execve(sh, argv, e.envp);
         }
     }
-    // Under `stty tostop` a background job's write raises SIGTTOU, which a
-    // borrowed child only notes: the write would fail and lose the message.
-    if (borrowed) signals.setHandlerUnrecorded(.TTOU, linux.SIG.IGN);
+    // Under `stty tostop` a background job's write raises SIGTTOU: it would
+    // stop a forked child, and fail in a borrowed one, which only notes the
+    // signal. Either way the message would be lost.
+    if (in_child) signals.setHandlerUnrecorded(.TTOU, linux.SIG.IGN);
     var buf: [linux.PATH_MAX + 512]u8 = undefined;
     const failure = describeExecFailure(&buf, std.mem.span(e.path), err);
     _ = linux.write(2, failure.text.ptr, failure.text.len);
