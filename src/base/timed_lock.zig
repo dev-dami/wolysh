@@ -126,13 +126,10 @@ fn pollUntil(fd: i32, deadline: u64, stop: ?StopCheck) Result {
     }
 }
 
-/// Null when the helper could not be started.
-fn waitWithHelper(fd: i32, deadline: u64, stop: ?StopCheck) ?Result {
-    // macOS has no `clone`: a child always raises SIGCHLD and shows up in
-    // `waitpid(-1)`, so the lock is polled there.
-    if (os.is_darwin) return null;
+/// Starts the helper that waits for the lock for us, with a pidfd in `pidfd`.
+/// Null when it could not be started.
+fn startHelper(fd: i32, pidfd: *i32) ?linux.pid_t {
     const arg: HelperArg = .{ .fd = fd, .parent = linux.getpid() };
-    var pidfd: i32 = -1;
     // Block every signal around the clone so the helper starts with all of
     // them blocked and no shell handler can run in it; the shell's own mask
     // is back right after, so a signal that came meanwhile is only delayed.
@@ -140,43 +137,51 @@ fn waitWithHelper(fd: i32, deadline: u64, stop: ?StopCheck) ?Result {
     var old_mask: linux.sigset_t = undefined;
     _ = linux.sigprocmask(linux.SIG.SETMASK, &all, &old_mask);
     const stack_top = @intFromPtr(&helper_stack) + helper_stack.len;
-    const rc = linux.clone(helper, stack_top, linux.CLONE.VM | linux.CLONE.PIDFD, @intFromPtr(&arg), &pidfd, 0, null);
+    const rc = linux.clone(helper, stack_top, linux.CLONE.VM | linux.CLONE.PIDFD, @intFromPtr(&arg), pidfd, 0, null);
     _ = linux.sigprocmask(linux.SIG.SETMASK, &old_mask, null);
     if (linux.errno(rc) != .SUCCESS) return null;
-    const pid: linux.pid_t = @intCast(rc);
-    defer _ = linux.close(pidfd);
+    return @intCast(rc);
+}
 
-    var exited = false;
-    var stopped = false;
-    // Signals stay blocked except inside `ppoll`, whose mask argument opens
-    // them atomically with the wait. A SIGINT that arrives between the stop
-    // check and the wait is then delivered by it (EINTR), not lost.
-    var wait_mask: linux.sigset_t = undefined;
-    _ = linux.sigprocmask(linux.SIG.SETMASK, &all, &wait_mask);
-    defer _ = linux.sigprocmask(linux.SIG.SETMASK, &wait_mask, null);
+const HelperWait = enum { exited, stopped, timeout };
+
+/// Waits for the helper behind `pidfd` to exit, a stop request or the deadline.
+fn awaitHelper(pidfd: i32, deadline: u64, stop: ?StopCheck, wait_mask: *const linux.sigset_t) HelperWait {
     while (true) {
-        if (stopRequested(stop)) {
-            stopped = true;
-            break;
-        }
+        if (stopRequested(stop)) return .stopped;
         const now = monotonicNs();
-        if (now >= deadline) break;
+        if (now >= deadline) return .timeout;
         const left = deadline - now;
         var ts: linux.timespec = .{ .sec = @intCast(left / std.time.ns_per_s), .nsec = @intCast(left % std.time.ns_per_s) };
         var fds = [_]linux.pollfd{.{ .fd = pidfd, .events = linux.POLL.IN, .revents = 0 }};
-        const prc = linux.ppoll(&fds, 1, &ts, &wait_mask);
+        const prc = linux.ppoll(&fds, 1, &ts, wait_mask);
         switch (linux.errno(prc)) {
-            .SUCCESS => if (prc > 0) {
-                exited = true;
-                break;
-            },
-            .INTR => if (stopRequested(stop)) {
-                stopped = true;
-                break;
-            },
-            else => break,
+            .SUCCESS => if (prc > 0) return .exited,
+            .INTR => if (stopRequested(stop)) return .stopped,
+            else => return .timeout,
         }
     }
+}
+
+/// Null when the helper could not be started.
+fn waitWithHelper(fd: i32, deadline: u64, stop: ?StopCheck) ?Result {
+    // macOS has no `clone`: a child always raises SIGCHLD and shows up in
+    // `waitpid(-1)`, so the lock is polled there.
+    if (os.is_darwin) return null;
+    var pidfd: i32 = -1;
+    const pid = startHelper(fd, &pidfd) orelse return null;
+    defer _ = linux.close(pidfd);
+
+    // Signals stay blocked except inside `ppoll`, whose mask argument opens
+    // them atomically with the wait. A SIGINT that arrives between the stop
+    // check and the wait is then delivered by it (EINTR), not lost.
+    const all = linux.sigfillset();
+    var wait_mask: linux.sigset_t = undefined;
+    _ = linux.sigprocmask(linux.SIG.SETMASK, &all, &wait_mask);
+    defer _ = linux.sigprocmask(linux.SIG.SETMASK, &wait_mask, null);
+    const waited = awaitHelper(pidfd, deadline, stop, &wait_mask);
+    const exited = waited == .exited;
+    const stopped = waited == .stopped;
     if (!exited) _ = linux.kill(pid, .KILL);
     var status: u32 = 0;
     while (true) switch (linux.errno(linux.wait4(pid, &status, WCLONE, null))) {
