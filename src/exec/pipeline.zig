@@ -415,21 +415,33 @@ fn runSingle(
     }
 
     const resolved = command.resolveAliases(sh, arena, cmd.words) catch return 1;
-    if (resolved.body != null) {
-        // It runs like `{ body args; }` in this command's place, so its
-        // redirections and assignments cover the whole body.
-        var grouped = cmd;
-        grouped.group = (command.aliasStatements(sh, arena, resolved) catch |err| return runtime.expression_error(sh, err)) orelse return 2;
-        grouped.words = &.{};
-        const mark = command.suppressAliases(resolved.names) catch return aliasTooDeep(sh);
-        defer command.restoreAliases(mark);
-        return runSingle(sh, arena, grouped, background, opened, runtime, outcome);
-    }
+    if (resolved.body == null) return runResolved(sh, arena, cmd, resolved.words, background, opened, runtime, outcome);
+    // It runs like `{ body args; }` in this command's place, so its
+    // redirections and assignments cover the whole body.
+    var grouped = cmd;
+    grouped.group = (command.aliasStatements(sh, arena, resolved) catch |err| return runtime.expression_error(sh, err)) orelse return 2;
+    grouped.words = &.{};
+    const mark = command.suppressAliases(resolved.names) catch return aliasTooDeep(sh);
+    defer command.restoreAliases(mark);
+    return runResolved(sh, arena, grouped, &.{}, background, opened, runtime, outcome);
+}
+
+/// Runs one command whose leading aliases are already expanded into `words`.
+fn runResolved(
+    sh: *Shell,
+    arena: std.mem.Allocator,
+    cmd: ast.Command,
+    words: []const []const u8,
+    background: bool,
+    opened: *std.ArrayList(i32),
+    runtime: Runtime,
+    outcome: *Outcome,
+) u8 {
     if (runsAsCommand(cmd)) strict.beforeCommand(sh, cmd.words);
 
     const substitutions = sh.substitutions;
     var argv: std.ArrayList([]const u8) = .empty;
-    expand_mod.expandCommand(sh, arena, resolved.words, &argv) catch |err| return runtime.expression_error(sh, err);
+    expand_mod.expandCommand(sh, arena, words, &argv) catch |err| return runtime.expression_error(sh, err);
 
     // `exec`'s redirections change the shell's own descriptors for good.
     if (!background and argv.items.len > 0 and std.mem.eql(u8, argv.items[0], "exec")) {
