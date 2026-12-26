@@ -97,35 +97,34 @@ pub fn programmable(sh: *Shell, arena: Allocator, line: []const u8, cursor: usiz
     return !opts.nosort;
 }
 
-/// The candidates a specification produces for `request.word`, in bash's
-/// order: actions, `-G`, `-W`, `-F`, `-C`, then the `-X` filter and the
-/// `-P`/`-S` affixes. Shared by Tab and `compgen`.
-pub fn generate(sh: *Shell, arena: Allocator, spec: Spec, request: Request, out: *std.ArrayList([]const u8)) !void {
-    const word = request.word;
-    const actions = spec.actions;
-    var generated: std.ArrayList([]const u8) = .empty;
+/// Builtins, plus the `.`, `eval` and `source` the builtin table lacks.
+fn builtinAndSourceNames(arena: Allocator, word: []const u8, generated: *std.ArrayList([]const u8)) !void {
+    for (builtins.all()) |b| if (std.mem.startsWith(u8, b.name, word)) try generated.append(arena, b.name);
+    for ([_][]const u8{ ".", "eval", "source" }) |name| if (std.mem.startsWith(u8, name, word)) try generated.append(arena, name);
+}
 
+/// The names `-A action` options ask for, in bash's order.
+fn actionCandidates(sh: *Shell, arena: Allocator, actions: compspec.Actions, word: []const u8, generated: *std.ArrayList([]const u8)) !void {
     if (actions.alias) {
         var it = sh.aliases.keyIterator();
         while (it.next()) |name| if (std.mem.startsWith(u8, name.*, word)) try generated.append(arena, try arena.dupe(u8, name.*));
     }
     if (actions.builtin) {
-        for (builtins.all()) |b| if (std.mem.startsWith(u8, b.name, word)) try generated.append(arena, b.name);
-        for ([_][]const u8{ ".", "eval", "source" }) |name| if (std.mem.startsWith(u8, name, word)) try generated.append(arena, name);
+        try builtinAndSourceNames(arena, word, generated);
     }
-    if (actions.command) try commandNames(sh, arena, word, &generated);
-    if (actions.directory) try pathNames(sh, arena, word, .dirs, &generated);
+    if (actions.command) try commandNames(sh, arena, word, generated);
+    if (actions.directory) try pathNames(sh, arena, word, .dirs, generated);
     if (actions.@"export") {
         var it = sh.env.keyIterator();
         while (it.next()) |name| if (std.mem.startsWith(u8, name.*, word)) try generated.append(arena, try arena.dupe(u8, name.*));
     }
-    if (actions.file) try pathNames(sh, arena, word, .all, &generated);
+    if (actions.file) try pathNames(sh, arena, word, .all, generated);
     if (actions.function) {
         var it = sh.funcs.keyIterator();
         while (it.next()) |name| if (std.mem.startsWith(u8, name.*, word)) try generated.append(arena, try arena.dupe(u8, name.*));
     }
-    if (actions.group) try accountNames(arena, .groups, word, &generated);
-    if (actions.hostname) try hostNames(sh, arena, word, &generated);
+    if (actions.group) try accountNames(arena, .groups, word, generated);
+    if (actions.hostname) try hostNames(sh, arena, word, generated);
     if (actions.job or actions.running or actions.stopped) {
         for (sh.jobs.jobs.items) |job| {
             if (job.state == .done) continue;
@@ -147,8 +146,8 @@ pub fn generate(sh: *Shell, arena: Allocator, spec: Spec, request: Request, out:
             if (std.mem.startsWith(u8, full, word)) try generated.append(arena, full);
         }
     }
-    if (actions.user) try accountNames(arena, .users, word, &generated);
-    if (actions.variable) try variableNames(sh, arena, word, &generated);
+    if (actions.user) try accountNames(arena, .users, word, generated);
+    if (actions.variable) try variableNames(sh, arena, word, generated);
     if (actions.arrayvar) {
         var it = sh.vars.iterator();
         while (it.next()) |entry| {
@@ -170,10 +169,9 @@ pub fn generate(sh: *Shell, arena: Allocator, spec: Spec, request: Request, out:
         }
     }
     if (actions.helptopic) {
-        for (builtins.all()) |b| if (std.mem.startsWith(u8, b.name, word)) try generated.append(arena, b.name);
-        for ([_][]const u8{ ".", "eval", "source" }) |name| if (std.mem.startsWith(u8, name, word)) try generated.append(arena, name);
+        try builtinAndSourceNames(arena, word, generated);
     }
-    if (actions.service) try serviceNames(arena, word, &generated);
+    if (actions.service) try serviceNames(arena, word, generated);
     if (actions.setopt) {
         var index: usize = 0;
         while (index < set_options.options.len) : (index += 1) {
@@ -184,6 +182,15 @@ pub fn generate(sh: *Shell, arena: Allocator, spec: Spec, request: Request, out:
     if (actions.shopt) {
         for (shopt_names.names) |name| if (std.mem.startsWith(u8, name, word)) try generated.append(arena, name);
     }
+}
+
+/// The candidates a specification produces for `request.word`, in bash's
+/// order: actions, `-G`, `-W`, `-F`, `-C`, then the `-X` filter and the
+/// `-P`/`-S` affixes. Shared by Tab and `compgen`.
+pub fn generate(sh: *Shell, arena: Allocator, spec: Spec, request: Request, out: *std.ArrayList([]const u8)) !void {
+    const word = request.word;
+    var generated: std.ArrayList([]const u8) = .empty;
+    try actionCandidates(sh, arena, spec.actions, word, &generated);
 
     if (spec.glob) |pattern| {
         var matches: std.ArrayList([]const u8) = .empty;
