@@ -67,6 +67,15 @@ pub const Cache = struct {
         return self.branch_buf[0..self.branch_len];
     }
 
+    /// The `HEAD` file of the repository `cwd` is in, or null when there is
+    /// none. Walks up only when `cwd` is not the directory last looked at, so
+    /// a caller that just ran `refresh` for it does not walk twice.
+    pub fn headFile(self: *Cache, cwd: []const u8) ?[:0]const u8 {
+        if (!self.valid or !std.mem.eql(u8, self.cwd_buf[0..self.cwd_len], cwd)) _ = self.refresh(cwd);
+        if (self.head_len == 0) return null;
+        return self.head_buf[0..self.head_len :0];
+    }
+
     /// `current` after walking up from `cwd` again, to notice a repository
     /// that appeared or moved.
     pub fn refresh(self: *Cache, cwd: []const u8) []const u8 {
@@ -225,6 +234,15 @@ test "the branch comes from HEAD: normal, switched, detached and outside a repos
     try put(head, "ref: refs/heads/main\n");
     try std.testing.expectEqualStrings("main", cache.current(real));
     try std.testing.expectEqualStrings("", cache.current("/proc/self/fd"));
+
+    // `headFile` names the file for the directory it was last asked about and
+    // walks again for another one.
+    var want_buf: [600]u8 = undefined;
+    const want = try std.fmt.bufPrint(&want_buf, "{s}/.git/HEAD", .{real});
+    try std.testing.expect(cache.headFile(real_sub).?.ptr == cache.head_buf[0..].ptr);
+    try std.testing.expectEqualStrings(want, cache.headFile(real_sub).?);
+    try std.testing.expect(cache.headFile("/proc/self/fd") == null);
+    try std.testing.expectEqualStrings(want, cache.headFile(real).?);
 }
 
 test "a linked worktree's .git file points at its own HEAD" {

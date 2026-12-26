@@ -22,6 +22,9 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
   a cancelled or older line back.
 - The source is organised in layers, one folder each, and the largest files are
   split. Nothing changes in how the shell behaves.
+- A command typed ahead of the first prompt, or pasted with several lines,
+  runs sooner: pressing Enter no longer builds the completion list for a line
+  that is about to run, and the shell starts with less set-up work.
 
 ### Fixed
 

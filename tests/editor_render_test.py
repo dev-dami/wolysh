@@ -237,7 +237,7 @@ class Screen:
 class Term:
     """wsh in a pty, with an empty config and the given history."""
 
-    def __init__(self, cols=20, rows=8, config="", history=None, reflow=False, files=()):
+    def __init__(self, cols=20, rows=8, config="", history=None, reflow=False, files=(), ready="$"):
         self.tmp = tempfile.TemporaryDirectory(prefix="wsh-render-")
         env = {k: v for k, v in os.environ.items() if not k.startswith("WSH")}
         env.update(TERM="xterm-256color", HOME=self.tmp.name, PS1="$ ",
@@ -265,7 +265,7 @@ class Term:
             os.execve(SHELL, ["wsh"], env)
             os._exit(127)
         fcntl.ioctl(self.fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
-        self.wait(lambda s: s.lines()[s.y].startswith("$"))
+        self.wait(lambda s: s.lines()[s.y].startswith(ready))
 
     def pump(self, timeout):
         r, _, _ = select.select([self.fd], [], [], timeout)
@@ -719,6 +719,23 @@ class EditorRenderTests(unittest.TestCase):
                     and (s.y, s.x) == (4, 2))
         self.assertTrue(t.wait(ran),
                         "the continued command prints both rows, then a new prompt\n" + t.screen.dump())
+        t.close()
+
+    def test_the_prompt_shows_a_repository_made_or_switched_by_the_last_command(self):
+        # The prompt and the history share one walk up to the repository, taken
+        # once per prompt; what the last command did must still show.
+        t = self.term(cols=70, config="unset PS1\n", ready="")
+        self.assertTrue(t.wait(lambda s: "\u276f" in s.lines()[s.y]), t.screen.dump())
+        t.type("mkdir -p sub && cd sub && mkdir ../.git && echo ref: refs/heads/al''pha > ../.git/HEAD")
+        t.send(b"\r")
+        self.assertTrue(t.wait(lambda s: "alpha" in s.lines()[s.y]), "git init shows\n" + t.screen.dump())
+        t.type("echo ref: refs/heads/be''ta > ../.git/HEAD")
+        t.send(b"\r")
+        self.assertTrue(t.wait(lambda s: "beta" in s.lines()[s.y]), "checkout shows\n" + t.screen.dump())
+        t.type("cd .. && rm -r .git")
+        t.send(b"\r")
+        self.assertTrue(t.wait(lambda s: "\u276f" in s.lines()[s.y] and "beta" not in s.lines()[s.y]),
+                        "leaving the repository clears it\n" + t.screen.dump())
         t.close()
 
 

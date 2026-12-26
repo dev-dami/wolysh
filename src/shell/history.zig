@@ -219,9 +219,9 @@ pub const History = struct {
         };
         const m = &self.meta.items[self.meta.items.len - 1];
         m.cwd = if (cwd.len == 0) "" else try allocator.dupe(u8, cwd);
-        // A fresh look at the repository: the command that was just entered
-        // may be the one that moved HEAD's directory or made the repository.
-        const branch = if (cwd.len == 0) "" else self.branches.refresh(cwd);
+        // The prompt walked up to the repository for this directory just
+        // before; only HEAD can have changed since, which `current` stats.
+        const branch = if (cwd.len == 0) "" else self.branches.current(cwd);
         m.branch = if (branch.len == 0) "" else allocator.dupe(u8, branch) catch "";
         m.prev = prev;
         self.last_seq +%= 1;

@@ -191,27 +191,18 @@ pub fn shortCwd(self: *const Shell, arena: std.mem.Allocator) ![]const u8 {
 }
 
 /// Name of the current git branch, or null when not inside a repository.
-/// Reads `.git/HEAD` directly so no `git` process is needed.
-pub fn gitBranch(self: *const Shell, arena: std.mem.Allocator) !?[]const u8 {
-    var current: []const u8 = self.cwd;
-
-    var levels: usize = 0;
-    while (levels < 32) : (levels += 1) {
-        const head = (try readGitHead(arena, current)) orelse {
-            // `dirname` returns a prefix of its argument, so no copy is needed.
-            const parent = std.fs.path.dirname(current) orelse return null;
-            if (parent.len == 0 or std.mem.eql(u8, parent, current)) return null;
-            current = parent;
-            continue;
-        };
-        const trimmed = std.mem.trim(u8, head, " \t\r\n");
-        const prefix = "ref: refs/heads/";
-        if (std.mem.startsWith(u8, trimmed, prefix)) {
-            return try arena.dupe(u8, trimmed[prefix.len..]);
-        }
-        if (trimmed.len >= 7) return try arena.dupe(u8, trimmed[0..7]);
-        return null;
+/// Reads `.git/HEAD` directly so no `git` process is needed. The walk up to
+/// the repository is the history's branch cache, shared with the suggestions:
+/// the prompt does not repeat it for the directory `beforePrompt` just saw.
+pub fn gitBranch(self: *Shell, arena: std.mem.Allocator) !?[]const u8 {
+    const head_path = self.hist.branches.headFile(self.cwd) orelse return null;
+    const head = (try fs.readFileAlloc(arena, head_path, 4096)) orelse return null;
+    const trimmed = std.mem.trim(u8, head, " \t\r\n");
+    const prefix = "ref: refs/heads/";
+    if (std.mem.startsWith(u8, trimmed, prefix)) {
+        return try arena.dupe(u8, trimmed[prefix.len..]);
     }
+    if (trimmed.len >= 7) return try arena.dupe(u8, trimmed[0..7]);
     return null;
 }
 
@@ -242,29 +233,6 @@ fn sameFile(a: [:0]const u8, b: [:0]const u8) bool {
     if (linux.errno(linux.statx(linux.AT.FDCWD, a.ptr, 0, .{ .INO = true }, &sa)) != .SUCCESS) return false;
     if (linux.errno(linux.statx(linux.AT.FDCWD, b.ptr, 0, .{ .INO = true }, &sb)) != .SUCCESS) return false;
     return sa.ino == sb.ino and sa.dev_major == sb.dev_major and sa.dev_minor == sb.dev_minor;
-}
-
-/// The HEAD file of the repository rooted at `dir`, following the `gitdir:`
-/// pointer a worktree or submodule keeps in a `.git` file.
-fn readGitHead(arena: std.mem.Allocator, dir: []const u8) !?[]const u8 {
-    // One look at `.git` settles it: most directories on the way up have none.
-    const dot_git = try std.fmt.allocPrintSentinel(arena, "{s}/.git", .{dir}, 0);
-    switch (fs.kind(dot_git) orelse return null) {
-        .dir => {
-            const head_path = try std.fmt.allocPrintSentinel(arena, "{s}/HEAD", .{dot_git}, 0);
-            return fs.readFileAlloc(arena, head_path, 4096);
-        },
-        .file => {},
-        else => return null,
-    }
-    const pointer = (try fs.readFileAlloc(arena, dot_git, 4096)) orelse return null;
-    const line = std.mem.trim(u8, pointer, " \t\r\n");
-    const marker = "gitdir: ";
-    if (!std.mem.startsWith(u8, line, marker)) return null;
-    const target = line[marker.len..];
-    const git_dir = if (std.fs.path.isAbsolute(target)) target else try std.fmt.allocPrint(arena, "{s}/{s}", .{ dir, target });
-    const worktree_head = try std.fmt.allocPrintSentinel(arena, "{s}/HEAD", .{git_dir}, 0);
-    return fs.readFileAlloc(arena, worktree_head, 4096);
 }
 
 test "shortenHome collapses the home prefix" {
