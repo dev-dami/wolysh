@@ -222,67 +222,80 @@ pub fn apply(
     opened: *std.ArrayList(i32),
     runner: Runner,
 ) Error!Prepared {
-    var map: Map = .{};
-    try map.set(arena, 0, sh.default_in);
-    try map.set(arena, 1, sh.default_out);
-    try map.set(arena, 2, sh.default_err);
+    var work: Work = .{ .opened = opened };
+    try work.map.set(arena, 0, sh.default_in);
+    try work.map.set(arena, 1, sh.default_out);
+    try work.map.set(arena, 2, sh.default_err);
     if (cmd.redirects.len == 0) return .{ .fds = .{ .in = sh.default_in, .out = sh.default_out, .err = sh.default_err }, .redirects = &.{} };
 
     const floor = tempFloor(cmd.redirects);
-    var actions: std.ArrayList(proc.Redirection) = .empty;
-    var named: std.ArrayList(Named) = .empty;
     // A later redirection may fail (`{v}>file <missing`): nothing is returned
     // for the caller to release, so give back what was allocated so far. Bash
     // forks first, so the shell keeps neither the descriptor nor `v`.
-    errdefer releaseNamed(sh, named.items);
+    errdefer releaseNamed(sh, work.named.items);
 
     for (cmd.redirects) |redirect| {
         if (redirect.fd_var.len != 0) {
-            const previous: ?value_mod.Value = if (sh.getVar(redirect.fd_var)) |v| try shellmod.cloneValue(arena, v) else null;
-            // Room first: once `openNamed` has allocated the descriptor, an
-            // allocation failure would abandon it.
-            try named.ensureUnusedCapacity(arena, 1);
-            var reopen: Reopen = .{ .runner = runner };
-            switch (try namedSource(sh, arena, redirect, &map, &reopen)) {
-                // Under a command the close belongs to that command, as Bash
-                // does it: the shell keeps its copy (`exec {v}>&-` closes it).
-                .close => |fd| try closeLogical(arena, fd, &map, &actions),
-                .open => |source| {
-                    defer if (source.owned) {
-                        _ = linux.close(source.fd);
-                    };
-                    const slot = try placeNamed(sh, arena, redirect.fd_var, source.fd, floor, &map, opened, &actions);
-                    named.appendAssumeCapacity(.{ .fd = if (slot.in_shell) slot.fd else -1, .name = redirect.fd_var, .previous = previous });
-                    // `{v}</dev/stdin` in a forked stage names the stream the
-                    // stage wires, which only the child sees: it reopens it
-                    // over `v`'s descriptor.
-                    if (reopen.dup >= 0) try actions.append(arena, .{ .target = slot.fd, .source = reopen.dup });
-                    if (reopen.fd >= 0) try actions.append(arena, .{ .target = slot.fd, .source = slot.fd, .reopen = reopen.fd, .reopen_flags = reopen.flags, .reopen_path = reopen.path });
-                    // Then `v`'s descriptor is one the child wires, so a later
-                    // copy of it (`{v}<&0 3<&$v`) or `/dev/fd/$v` names the
-                    // child's stream, not the parent's, as in Bash. Only a
-                    // forked stage runs these actions; `enter` never sees it.
-                    if (((runner == .stage and (reopen.dup >= 0 or reopen.fd >= 0)) or reopen.fd == proc.Redirection.named_path) and map.get(slot.fd) == null) try map.set(arena, slot.fd, slot.fd);
-                    if (source.moved) |moved| try closeLogical(arena, moved, &map, &actions);
-                },
-            }
+            try applyNamed(sh, arena, redirect, floor, runner, &work);
             continue;
         }
         const target_fd = redirect.targetFd();
         try checkTarget(sh, target_fd);
 
         if (redirect.kind.duplicates()) {
-            try duplicate(sh, arena, redirect, target_fd, floor, &map, opened, &actions, runner);
+            try duplicate(sh, arena, redirect, target_fd, floor, &work.map, opened, &work.actions, runner);
             continue;
         }
 
         var reopen: Reopen = .{ .runner = runner };
-        const source = try openTarget(sh, arena, redirect, floor, &map, &reopen);
+        const source = try openTarget(sh, arena, redirect, floor, &work.map, &reopen);
         try opened.append(arena, source);
-        try bind(arena, &map, &actions, target_fd, source, reopen);
+        try bind(arena, &work.map, &work.actions, target_fd, source, reopen);
     }
 
-    return .{ .fds = try current(sh, &map, floor, opened, arena), .redirects = try actions.toOwnedSlice(arena), .high = try map.high(arena), .named = try named.toOwnedSlice(arena) };
+    return .{ .fds = try current(sh, &work.map, floor, opened, arena), .redirects = try work.actions.toOwnedSlice(arena), .high = try work.map.high(arena), .named = try work.named.toOwnedSlice(arena) };
+}
+
+/// What `apply` builds up while it walks a command's redirections.
+const Work = struct {
+    map: Map = .{},
+    actions: std.ArrayList(proc.Redirection) = .empty,
+    named: std.ArrayList(Named) = .empty,
+    opened: *std.ArrayList(i32),
+};
+
+/// `{v}>file`, `{v}>&-`: a descriptor the shell picks and names in `v`.
+fn applyNamed(sh: *Shell, arena: std.mem.Allocator, redirect: ast.Redirect, floor: i32, runner: Runner, work: *Work) Error!void {
+    const map = &work.map;
+    const actions = &work.actions;
+    const previous: ?value_mod.Value = if (sh.getVar(redirect.fd_var)) |v| try shellmod.cloneValue(arena, v) else null;
+    // Room first: once `openNamed` has allocated the descriptor, an
+    // allocation failure would abandon it.
+    try work.named.ensureUnusedCapacity(arena, 1);
+    var reopen: Reopen = .{ .runner = runner };
+    switch (try namedSource(sh, arena, redirect, map, &reopen)) {
+        // Under a command the close belongs to that command, as Bash
+        // does it: the shell keeps its copy (`exec {v}>&-` closes it).
+        .close => |fd| try closeLogical(arena, fd, map, actions),
+        .open => |source| {
+            defer if (source.owned) {
+                _ = linux.close(source.fd);
+            };
+            const slot = try placeNamed(sh, arena, redirect.fd_var, source.fd, floor, map, work.opened, actions);
+            work.named.appendAssumeCapacity(.{ .fd = if (slot.in_shell) slot.fd else -1, .name = redirect.fd_var, .previous = previous });
+            // `{v}</dev/stdin` in a forked stage names the stream the
+            // stage wires, which only the child sees: it reopens it
+            // over `v`'s descriptor.
+            if (reopen.dup >= 0) try actions.append(arena, .{ .target = slot.fd, .source = reopen.dup });
+            if (reopen.fd >= 0) try actions.append(arena, .{ .target = slot.fd, .source = slot.fd, .reopen = reopen.fd, .reopen_flags = reopen.flags, .reopen_path = reopen.path });
+            // Then `v`'s descriptor is one the child wires, so a later
+            // copy of it (`{v}<&0 3<&$v`) or `/dev/fd/$v` names the
+            // child's stream, not the parent's, as in Bash. Only a
+            // forked stage runs these actions; `enter` never sees it.
+            if (((runner == .stage and (reopen.dup >= 0 or reopen.fd >= 0)) or reopen.fd == proc.Redirection.named_path) and map.get(slot.fd) == null) try map.set(arena, slot.fd, slot.fd);
+            if (source.moved) |moved| try closeLogical(arena, moved, map, actions);
+        },
+    }
 }
 
 /// Dups `source` onto `target_fd` in the child, then releases the temporary
