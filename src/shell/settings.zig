@@ -404,25 +404,8 @@ const LineState = struct {
         var i: usize = 0;
         while (i < line.len) {
             const c = line[i];
-            if (self.quote == '\'') {
-                if (c == '\'') self.quote = 0;
-                i += 1;
-                continue;
-            }
-            if (self.quote == '"') {
-                if (c == '\\') {
-                    if (i + 1 == line.len) self.continued = true;
-                    i += 2;
-                    continue;
-                }
-                if (c == '$' and i + 1 < line.len and (line[i + 1] == '(' or line[i + 1] == '{')) {
-                    // The text inside has its own quoting. One that does not
-                    // close on this line cannot be placed, so give up.
-                    i = skipExpansion(line, i) orelse return false;
-                    continue;
-                }
-                if (c == '"') self.quote = 0;
-                i += 1;
+            if (self.quote != 0) {
+                i = self.lexQuoted(line, i) orelse return false;
                 continue;
             }
             switch (c) {
@@ -464,48 +447,82 @@ const LineState = struct {
                 },
                 '<' => {
                     in_word = false;
-                    if (std.mem.startsWith(u8, line[i..], "<<<")) {
-                        i += 3;
-                    } else if (std.mem.startsWith(u8, line[i..], "<<")) {
-                        i += 2;
-                        const strip = i < line.len and line[i] == '-';
-                        if (strip) i += 1;
-                        while (i < line.len and (line[i] == ' ' or line[i] == '\t')) i += 1;
-                        const start = i;
-                        while (i < line.len and !isWordEnd(line[i])) i += 1;
-                        if (i > start) {
-                            if (self.here_len == max_heredocs) return false;
-                            self.here[self.here_len] = normaliseDelimiter(line[start..i], strip);
-                            self.here_len += 1;
-                        }
-                    } else i += 1;
+                    i = self.lexLess(line, i) orelse return false;
                 },
                 '>' => {
                     in_word = false;
                     i += 1;
                 },
                 else => {
-                    const start = i;
-                    // A quote or backslash inside a word starts a string or an
-                    // escape: stop so the loop above tracks it.
-                    while (i < line.len and !isWordEnd(line[i]) and line[i] != '\'' and line[i] != '"' and line[i] != '\\') i += 1;
-                    const word = line[start..i];
-                    if (i < line.len and !isWordEnd(line[i])) {
-                        cmd = false;
-                    } else if (cmd and !in_word) {
-                        // `then`/`do`/`case` open a Bash block and
-                        // `fi`/`done`/`esac` close it; `elif` closes the
-                        // branch its `then` reopens. Brace blocks (`if x {`)
-                        // count as brackets instead.
-                        if (isAny(word, &.{ "then", "do", "case" })) self.kw += 1;
-                        if (isAny(word, &.{ "fi", "done", "esac", "elif" })) self.kw = @max(0, self.kw - 1);
-                        cmd = isAny(word, &.{ "then", "do", "else", "elif", "if", "while", "until", "!", "time" });
-                    } else cmd = false;
+                    i = self.lexWord(line, i, &cmd, in_word);
                     in_word = true;
                 },
             }
         }
         return true;
+    }
+
+    /// Continues inside a quote that is open at `line[i]`; returns the index
+    /// to go on from, or null when an expansion cannot be placed.
+    fn lexQuoted(self: *LineState, line: []const u8, i: usize) ?usize {
+        const c = line[i];
+        if (self.quote == '\'') {
+            if (c == '\'') self.quote = 0;
+            return i + 1;
+        }
+        if (c == '\\') {
+            if (i + 1 == line.len) self.continued = true;
+            return i + 2;
+        }
+        if (c == '$' and i + 1 < line.len and (line[i + 1] == '(' or line[i + 1] == '{')) {
+            // The text inside has its own quoting. One that does not
+            // close on this line cannot be placed, so give up.
+            return skipExpansion(line, i);
+        }
+        if (c == '"') self.quote = 0;
+        return i + 1;
+    }
+
+    /// Reads a `<` at `line[i]`: a here-string, a heredoc (whose delimiter is
+    /// recorded) or a plain redirect. Null when too many heredocs are open.
+    fn lexLess(self: *LineState, line: []const u8, start_at: usize) ?usize {
+        var i = start_at;
+        if (std.mem.startsWith(u8, line[i..], "<<<")) return i + 3;
+        if (!std.mem.startsWith(u8, line[i..], "<<")) return i + 1;
+        i += 2;
+        const strip = i < line.len and line[i] == '-';
+        if (strip) i += 1;
+        while (i < line.len and (line[i] == ' ' or line[i] == '\t')) i += 1;
+        const start = i;
+        while (i < line.len and !isWordEnd(line[i])) i += 1;
+        if (i > start) {
+            if (self.here_len == max_heredocs) return null;
+            self.here[self.here_len] = normaliseDelimiter(line[start..i], strip);
+            self.here_len += 1;
+        }
+        return i;
+    }
+
+    /// Reads one word at `line[start]`, updating whether the next word is in
+    /// command position and counting the Bash block keywords it is.
+    fn lexWord(self: *LineState, line: []const u8, start: usize, cmd: *bool, in_word: bool) usize {
+        var i = start;
+        // A quote or backslash inside a word starts a string or an
+        // escape: stop so the loop in `lex` tracks it.
+        while (i < line.len and !isWordEnd(line[i]) and line[i] != '\'' and line[i] != '"' and line[i] != '\\') i += 1;
+        const word = line[start..i];
+        if (i < line.len and !isWordEnd(line[i])) {
+            cmd.* = false;
+        } else if (cmd.* and !in_word) {
+            // `then`/`do`/`case` open a Bash block and
+            // `fi`/`done`/`esac` close it; `elif` closes the
+            // branch its `then` reopens. Brace blocks (`if x {`)
+            // count as brackets instead.
+            if (isAny(word, &.{ "then", "do", "case" })) self.kw += 1;
+            if (isAny(word, &.{ "fi", "done", "esac", "elif" })) self.kw = @max(0, self.kw - 1);
+            cmd.* = isAny(word, &.{ "then", "do", "else", "elif", "if", "while", "until", "!", "time" });
+        } else cmd.* = false;
+        return i;
     }
 };
 
