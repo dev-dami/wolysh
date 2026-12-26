@@ -263,6 +263,8 @@ fn bareIdentifier(word: []const u8) ?[]const u8 {
     return word;
 }
 
+const max_param_depth = 400;
+
 pub const Expander = struct {
     sh: *shell.Shell,
     arena: std.mem.Allocator,
@@ -277,6 +279,8 @@ pub const Expander = struct {
     brace_words: usize = 0,
     /// The whole word is an assignment value: `~` expands after each `:`.
     assignment: bool = false,
+    /// How many `${...}` groups the scan is inside, against `max_param_depth`.
+    param_depth: u16 = 0,
     /// Holds integers and option letters, which have a small fixed bound.
     scratch: [256]u8 = undefined,
     flag_buf: [8]u8 = undefined,
@@ -522,6 +526,14 @@ pub const Expander = struct {
                     i.* = s.len;
                     return Error.UnterminatedSubstitution;
                 };
+                // Operands expand by recursion, so hostile nesting must stop
+                // short of the stack.
+                if (self.param_depth >= max_param_depth) {
+                    self.report("${}", "nested too deeply");
+                    return Error.BadSubstitution;
+                }
+                self.param_depth += 1;
+                defer self.param_depth -= 1;
                 try self.expandBraced(s[start + 2 .. close], quoted);
                 i.* = close + 1;
             },

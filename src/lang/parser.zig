@@ -69,10 +69,8 @@ pub const Parser = struct {
     /// Set while reading a native `if`/`while`/`until` condition, where a
     /// standalone `{` after a command opens the body instead of a group.
     cond_brace: bool = false,
-    /// How many recursive constructs (groups, parentheses, `elif` chains) are
-    /// open, so hostile input fails with a syntax error before it can
-    /// overflow the stack. Bash nests until it runs out of memory; no real
-    /// script comes near this.
+    /// Open groups and parentheses, against `max_depth`: hostile input fails
+    /// with a syntax error before it can overflow the stack.
     depth: u32 = 0,
 
     pub fn init(arena: std.mem.Allocator, src: []const u8) Parser {
@@ -1097,7 +1095,6 @@ test "deep nesting is a syntax error, not a stack overflow" {
     try expectTooDeep(try repeated(a, "let x = ", "not ", n));
     try expectTooDeep(try repeated(a, "[[ ", "( ", n));
     try expectTooDeep(try repeated(a, "[[ ", "! ", n));
-    try expectTooDeep(try repeated(a, "if a; then b; ", "elif a; then b; ", n));
 }
 
 test "nesting below the limit still parses" {
@@ -1105,6 +1102,15 @@ test "nesting below the limit still parses" {
     defer arena_state.deinit();
     const a = arena_state.allocator();
     const src = try std.mem.concat(a, u8, &.{ try repeated(a, "", "( ", 100), "true", try repeated(a, "", " )", 100) });
+    var p = Parser.init(a, src);
+    _ = try p.parseProgram();
+}
+
+test "a long elif chain is not nesting" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const src = try std.mem.concat(a, u8, &.{ "if a; then b; ", try repeated(a, "", "elif a; then b; ", 5000), "else c; fi" });
     var p = Parser.init(a, src);
     _ = try p.parseProgram();
 }

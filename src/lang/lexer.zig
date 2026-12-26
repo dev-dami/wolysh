@@ -360,18 +360,6 @@ pub const Lexer = struct {
             return t;
         }
 
-        if (self.scanOperator(c, start, depth_before)) |t| return t;
-
-        if (self.mode == .expr) return self.scanExprToken(c, start, depth_before);
-
-        // A bare command word. Quotes stay inside the token text so the expander
-        // can tell quoted text from unquoted text, and text adjacent to a quoted
-        // run joins the same word (`a"b c"d` is one word).
-        return self.scanWord(start, depth_before);
-    }
-
-    /// The punctuation and operator tokens. Null means `c` starts a word, a number or an identifier.
-    fn scanOperator(self: *Lexer, c: u8, start: usize, depth_before: u16) ?Token {
         switch (c) {
             '|' => {
                 self.pos += 1;
@@ -557,54 +545,54 @@ pub const Lexer = struct {
             },
             else => {},
         }
-        return null;
-    }
 
-    fn scanExprToken(self: *Lexer, c: u8, start: usize, depth_before: u16) Token {
-        if (isDigit(c)) return self.scanNumber(start, depth_before);
-        if (c == '$') if (self.scanExprDollar(start, depth_before)) |t| return t;
-        if (isIdentStart(c)) return self.scanIdent(start, depth_before);
-        if (c == '"') return self.scanQuoted(start, depth_before, .dquote);
-        if (c == '\'') return self.scanQuoted(start, depth_before, .squote);
-        self.pos += 1;
-        return self.tok(.invalid, start, depth_before);
-    }
-
-    /// A `$` in an expression. Null means it is none of the forms below, so the caller goes on.
-    fn scanExprDollar(self: *Lexer, start: usize, depth_before: u16) ?Token {
-        // `$(...)` is a command substitution wherever it appears; the
-        // expression parser turns the resulting word into a string.
-        if (self.pos + 1 < self.src.len and self.src[self.pos + 1] == '(') {
-            _ = self.skipExpansion();
-            return self.tok(.word, start, depth_before);
-        }
-        if (self.pos + 1 < self.src.len and self.src[self.pos + 1] == '{') {
-            _ = self.skipExpansion();
-            // `${name}` is a variable reference; anything else
-            // (`${#name}`, `${name:-x}`, `${1}`) is expanded as a word.
-            const closed = self.pos > start + 2 and self.src[self.pos - 1] == '}';
-            if (closed and isIdentifierText(self.src[start + 2 .. self.pos - 1])) {
-                var t = self.tok(.ident, start, depth_before);
-                t.text = self.src[start + 2 .. self.pos - 1];
-                return t;
+        if (self.mode == .expr) {
+            if (isDigit(c)) return self.scanNumber(start, depth_before);
+            if (c == '$') {
+                // `$(...)` is a command substitution wherever it appears; the
+                // expression parser turns the resulting word into a string.
+                if (self.pos + 1 < self.src.len and self.src[self.pos + 1] == '(') {
+                    _ = self.skipExpansion();
+                    return self.tok(.word, start, depth_before);
+                }
+                if (self.pos + 1 < self.src.len and self.src[self.pos + 1] == '{') {
+                    _ = self.skipExpansion();
+                    // `${name}` is a variable reference; anything else
+                    // (`${#name}`, `${name:-x}`, `${1}`) is expanded as a word.
+                    const closed = self.pos > start + 2 and self.src[self.pos - 1] == '}';
+                    if (closed and isIdentifierText(self.src[start + 2 .. self.pos - 1])) {
+                        var t = self.tok(.ident, start, depth_before);
+                        t.text = self.src[start + 2 .. self.pos - 1];
+                        return t;
+                    }
+                    return self.tok(.word, start, depth_before);
+                }
+                if (self.pos + 1 < self.src.len and isIdentStart(self.src[self.pos + 1])) {
+                    self.pos += 1;
+                    const name_start = self.pos;
+                    while (self.pos < self.src.len and isIdentChar(self.src[self.pos])) self.pos += 1;
+                    var t = self.tok(.ident, start, depth_before);
+                    t.text = self.src[name_start..self.pos];
+                    return t;
+                }
+                // `$?`, `$#`, `$1`, `$@` and friends become words, which the
+                // expression parser turns into expanded strings.
+                if (self.pos + 1 < self.src.len and isSpecialParam(self.src[self.pos + 1])) {
+                    self.pos += 2;
+                    return self.tok(.word, start, depth_before);
+                }
             }
-            return self.tok(.word, start, depth_before);
-        }
-        if (self.pos + 1 < self.src.len and isIdentStart(self.src[self.pos + 1])) {
+            if (isIdentStart(c)) return self.scanIdent(start, depth_before);
+            if (c == '"') return self.scanQuoted(start, depth_before, .dquote);
+            if (c == '\'') return self.scanQuoted(start, depth_before, .squote);
             self.pos += 1;
-            const name_start = self.pos;
-            while (self.pos < self.src.len and isIdentChar(self.src[self.pos])) self.pos += 1;
-            var t = self.tok(.ident, start, depth_before);
-            t.text = self.src[name_start..self.pos];
-            return t;
+            return self.tok(.invalid, start, depth_before);
         }
-        // `$?`, `$#`, `$1`, `$@` and friends become words, which the
-        // expression parser turns into expanded strings.
-        if (self.pos + 1 < self.src.len and isSpecialParam(self.src[self.pos + 1])) {
-            self.pos += 2;
-            return self.tok(.word, start, depth_before);
-        }
-        return null;
+
+        // A bare command word. Quotes stay inside the token text so the expander
+        // can tell quoted text from unquoted text, and text adjacent to a quoted
+        // run joins the same word (`a"b c"d` is one word).
+        return self.scanWord(start, depth_before);
     }
 
     fn scanNumber(self: *Lexer, start: usize, depth_before: u16) Token {

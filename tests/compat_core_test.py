@@ -91,6 +91,24 @@ class CoreCompatTests(unittest.TestCase):
         result = run_shell("unset -z x")
         self.assertEqual(result.returncode, 2)
 
+    def test_deep_nesting_is_a_syntax_error_not_a_crash(self):
+        # Bash has no such limit, but a shell that overflows its stack on
+        # hostile input is worse; real scripts nest a few dozen levels at most.
+        for opening, closing in (("(", ""), ("{ ", ""), ("if a; then ", ""), ("while a; do ", ""), ("case a in a) ", ""), ("f() { ", "")):
+            result = run_shell(opening * 100000 + closing)
+            self.assertEqual(result.returncode, 2, opening)
+            self.assertIn(b"nested too deeply", result.stderr)
+        for expression in ("(" * 100000, "-" * 100000 + "1", "not " * 100000 + "1"):
+            result = run_shell("let x = " + expression)
+            self.assertEqual(result.returncode, 2, expression[:4])
+        result = run_shell("echo " + "${a:-" * 100000 + "x" + "}" * 100000)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn(b"nested too deeply", result.stderr)
+        self.assert_output("echo " + "${a:-" * 50 + "x" + "}" * 50, "x\n")
+        # A long elif chain is a list, not nesting.
+        chain = "if false; then :; " + "".join(f"elif [ $x = {i} ]; then echo {i}; " for i in range(300)) + "fi"
+        self.assert_output("x=299; " + chain, "299\n")
+
     def test_function_can_unset_itself_while_running(self):
         self.assert_output("fn once() { unset -f once; echo still running }; once; once || echo gone", "still running\ngone\n")
 
