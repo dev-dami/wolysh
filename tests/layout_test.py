@@ -48,7 +48,7 @@ OVERSIZED = {
     "base/os/darwin": 1050,
     "lang/lexer": 950,
     "query/output_query/recognizer": 850,
-    "shell/arith": 850,
+    "shell/arith": 800,
     "shell/expand": 750,
     "exec/redirect": 850,
 }
