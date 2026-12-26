@@ -89,6 +89,43 @@ const Launch = struct {
     started_ms: i64,
 };
 
+const RunDir = struct { name: []const u8, dir: [:0]const u8 };
+
+/// Makes the run's directory: `name` if given (it must be new), else the
+/// next free `run-N`.
+fn createRunDir(ctx: Context, runs: [:0]const u8, given: ?[]const u8) ?RunDir {
+    const arena = ctx.arena;
+    var attempt: u64 = if (given == null) nextAutoNumber(runs) else 0;
+    while (true) : (attempt += 1) {
+        const name = given orelse (std.fmt.allocPrint(arena, "run-{d}", .{attempt}) catch return null);
+        const dir = std.fmt.allocPrintSentinel(arena, "{s}/{s}", .{ runs, name }, 0) catch return null;
+        switch (linux.errno(linux.mkdirat(linux.AT.FDCWD, dir.ptr, 0o700))) {
+            .SUCCESS => return .{ .name = name, .dir = dir },
+            .EXIST => if (given != null) {
+                ctx.errFmt("wsh: run: {s}: already exists\n", .{name});
+                return null;
+            },
+            else => {
+                ctx.errFmt("wsh: run: {s}: cannot create the run directory\n", .{dir});
+                return null;
+            },
+        }
+    }
+}
+
+/// Opens the run's `output.log` for appending; removes the run directory
+/// and reports when that fails.
+fn openLog(ctx: Context, dir: [:0]const u8) ?i32 {
+    const log_path = std.fmt.allocPrintSentinel(ctx.arena, "{s}/output.log", .{dir}, 0) catch return null;
+    const rc = linux.openat(linux.AT.FDCWD, log_path.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .APPEND = true, .CLOEXEC = true }, 0o600);
+    if (linux.errno(rc) != .SUCCESS) {
+        ctx.errFmt("wsh: run: {s}: cannot create the output log\n", .{log_path});
+        _ = fs.removeTree(ctx.arena, dir);
+        return null;
+    }
+    return @intCast(rc);
+}
+
 pub fn start(ctx: Context, args: []const []const u8) u8 {
     const options = parseStart(args) orelse return usageError(ctx);
     if (!options.detach) {
@@ -107,33 +144,10 @@ pub fn start(ctx: Context, args: []const []const u8) u8 {
     _ = sweep(arena, runs, ttlMs(ctx), true);
 
     const command_text = joinWords(arena, options.words) catch return 1;
-    var name: []const u8 = undefined;
-    var dir: [:0]const u8 = undefined;
-    var attempt: u64 = if (options.name == null) nextAutoNumber(runs) else 0;
-    while (true) : (attempt += 1) {
-        name = options.name orelse (std.fmt.allocPrint(arena, "run-{d}", .{attempt}) catch return 1);
-        dir = std.fmt.allocPrintSentinel(arena, "{s}/{s}", .{ runs, name }, 0) catch return 1;
-        switch (linux.errno(linux.mkdirat(linux.AT.FDCWD, dir.ptr, 0o700))) {
-            .SUCCESS => break,
-            .EXIST => if (options.name != null) {
-                ctx.errFmt("wsh: run: {s}: already exists\n", .{name});
-                return 1;
-            },
-            else => {
-                ctx.errFmt("wsh: run: {s}: cannot create the run directory\n", .{dir});
-                return 1;
-            },
-        }
-    }
-
-    const log_path = std.fmt.allocPrintSentinel(arena, "{s}/output.log", .{dir}, 0) catch return 1;
-    const log_rc = linux.openat(linux.AT.FDCWD, log_path.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .APPEND = true, .CLOEXEC = true }, 0o600);
-    if (linux.errno(log_rc) != .SUCCESS) {
-        ctx.errFmt("wsh: run: {s}: cannot create the output log\n", .{log_path});
-        _ = fs.removeTree(arena, dir);
-        return 1;
-    }
-    const log_fd: i32 = @intCast(log_rc);
+    const created = createRunDir(ctx, runs, options.name) orelse return 1;
+    const name = created.name;
+    const dir = created.dir;
+    const log_fd = openLog(ctx, dir) orelse return 1;
     defer _ = linux.close(log_fd);
     const dir_fd = state.openDirFd(dir) orelse return 1;
     defer _ = linux.close(dir_fd);
@@ -196,6 +210,18 @@ pub fn keepOnly(keep: []const i32) void {
         if (std.mem.indexOfScalar(i32, keep, fd) == null) _ = linux.close(fd);
     }
     _ = linux.close_range(highest + 1, std.math.maxInt(i32), .{ .UNSHARE = false, .CLOEXEC = false });
+}
+
+/// Fills in how the run ended; no status at all means it was lost.
+fn recordOutcome(meta: *Meta, outcome: ?proc.Status) void {
+    meta.ended_ms = clock.nowMs();
+    if (outcome) |st| {
+        meta.status = st.exitCode();
+        if (st.kind == .signaled) {
+            meta.signal = proc.signalName(st.sig);
+            meta.state = "killed";
+        } else meta.state = "exited";
+    } else meta.state = "lost";
 }
 
 fn supervise(launch: *const Launch) noreturn {
@@ -264,14 +290,7 @@ fn supervise(launch: *const Launch) noreturn {
     _ = linux.close(ready_fd);
 
     const outcome = if (pair) |p| relay(p.master, log_fd, pid) else proc.waitPid(pid, 0);
-    meta.ended_ms = clock.nowMs();
-    if (outcome) |st| {
-        meta.status = st.exitCode();
-        if (st.kind == .signaled) {
-            meta.signal = proc.signalName(st.sig);
-            meta.state = "killed";
-        } else meta.state = "exited";
-    } else meta.state = "lost";
+    recordOutcome(&meta, outcome);
     _ = writeMeta(arena, launch.dir, meta);
     linux.exit(0);
 }
