@@ -13,6 +13,7 @@ const shellmod = @import("../shell/shell.zig");
 const value = @import("../base/value.zig");
 const arrays = @import("../shell/arrays.zig");
 const compound = @import("../base/compound.zig");
+const sort = @import("../base/sort.zig");
 
 const Shell = shellmod.Shell;
 const Value = value.Value;
@@ -357,7 +358,7 @@ fn printVariables(ctx: Ctx, names: []const []const u8, opts: Options) u8 {
     while (env.next()) |entry| {
         if (!sh.vars.contains(entry.key_ptr.*)) all.append(arena, entry.key_ptr.*) catch return 1;
     }
-    std.mem.sort([]const u8, all.items, {}, lessThan);
+    sort.strings(all.items);
     for (all.items) |name| {
         if (opts.filters() and !matches(sh, name, opts)) continue;
         const line = (arrays.describe(sh, arena, name) catch return 1) orelse continue;
@@ -388,7 +389,7 @@ fn printFunctions(ctx: Ctx, names: []const []const u8, names_only: bool) u8 {
         var all: std.ArrayList([]const u8) = .empty;
         var it = sh.funcs.iterator();
         while (it.next()) |entry| all.append(sh.scratch(), entry.key_ptr.*) catch return 1;
-        std.mem.sort([]const u8, all.items, {}, lessThan);
+        sort.strings(all.items);
         for (all.items) |name| printFunction(ctx, name, names_only);
         return 0;
     }
@@ -411,10 +412,6 @@ fn printFunction(ctx: Ctx, name: []const u8, names_only: bool) void {
     const source = ctx.sh.getFunc(name) orelse return;
     ctx.out(source);
     if (source.len == 0 or source[source.len - 1] != '\n') ctx.out("\n");
-}
-
-fn lessThan(_: void, a: []const u8, b: []const u8) bool {
-    return std.mem.lessThan(u8, a, b);
 }
 
 const testing = std.testing;

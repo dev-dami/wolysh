@@ -31,6 +31,7 @@ test {
     _ = @import("shell/special_vars.zig");
     _ = @import("builtins/declare.zig");
     _ = @import("base/regex.zig");
+    _ = @import("base/sort.zig");
     _ = @import("builtins/builtins.zig");
     _ = @import("builtins/cd.zig");
     _ = @import("builtins/printf.zig");

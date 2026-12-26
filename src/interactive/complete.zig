@@ -35,6 +35,7 @@ const arguments = @import("complete/arguments.zig");
 const processes = @import("complete/processes.zig");
 const tools = @import("complete/tools.zig");
 const fixture = @import("complete/fixture.zig");
+const sort = @import("../base/sort.zig");
 
 const linux = os.linux;
 const Shell = shellmod.Shell;
@@ -181,7 +182,7 @@ fn completePass(sh: *Shell, arena: Allocator, line: []const u8, cursor: usize) !
     const ctx = try parseLine(arena, line, cursor);
     var items: std.ArrayList([]const u8) = .empty;
     var notes: Notes = .empty;
-    var sort = true;
+    var in_order = true;
     var kind: Kind = .other;
     var widen = ctx.word.len > 0 and match_mod.scan.helpers_allowed;
 
@@ -200,7 +201,7 @@ fn completePass(sh: *Shell, arena: Allocator, line: []const u8, cursor: usize) !
 
     if (initial_spec) |spec| {
         widen = false;
-        sort = try programmable(sh, arena, line, cursor, ctx, spec, &items);
+        in_order = try programmable(sh, arena, line, cursor, ctx, spec, &items);
     } else if (ctx.prefix_option) |prefix| {
         // `sudo -u <Tab>`, `sudo -g <Tab>`, `env -u <Tab>`.
         const option = prefix.option;
@@ -241,10 +242,10 @@ fn completePass(sh: *Shell, arena: Allocator, line: []const u8, cursor: usize) !
         }
         try completePaths(sh, arena, ctx.raw, .runnable, &items);
     } else {
-        sort = try completeArgument(sh, arena, line, cursor, ctx, &items, &notes, &kind, &widen);
+        in_order = try completeArgument(sh, arena, line, cursor, ctx, &items, &notes, &kind, &widen);
     }
 
-    if (sort) sortItems(items.items);
+    if (in_order) sortItems(items.items);
     const final = try dedupe(arena, items.items);
     var descriptions: []const []const u8 = &.{};
     if (notes.count() > 0) {
@@ -271,8 +272,8 @@ fn rankFuzzy(arena: Allocator, result: *Result, ctx: Context) !void {
             .score = (try matcher.match(shown, pattern, false, null)) orelse std.math.minInt(i32),
         };
     }
-    std.mem.sort(Scored, scored, {}, struct {
-        fn lt(_: void, a: Scored, b: Scored) bool {
+    try sort.stable(Scored, arena, scored, struct {
+        fn lt(a: Scored, b: Scored) bool {
             if (a.score != b.score) return a.score > b.score;
             return std.mem.lessThan(u8, a.item, b.item);
         }
@@ -288,11 +289,7 @@ fn rankFuzzy(arena: Allocator, result: *Result, ctx: Context) !void {
 }
 
 fn sortItems(items: [][]const u8) void {
-    std.mem.sort([]const u8, items, {}, struct {
-        fn lt(_: void, a: []const u8, b: []const u8) bool {
-            return std.mem.lessThan(u8, a, b);
-        }
-    }.lt);
+    sort.strings(items);
 }
 
 /// Drops repeated candidates, keeping the first of each.

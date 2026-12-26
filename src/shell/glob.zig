@@ -13,6 +13,7 @@
 const std = @import("std");
 const linux = @import("../base/os.zig").linux;
 const fs = @import("../base/fs.zig");
+const sort = @import("../base/sort.zig");
 
 const max_segments = 64;
 
@@ -621,11 +622,7 @@ pub fn globWith(arena: std.mem.Allocator, pattern: []const u8, out: *std.ArrayLi
     try walk(&ctx, if (absolute) "/" else "", segs.items, 0);
 
     if (out.items.len == start_index) return false;
-    std.mem.sort([]const u8, out.items[start_index..], {}, struct {
-        fn lt(_: void, a: []const u8, b: []const u8) bool {
-            return std.mem.lessThan(u8, a, b);
-        }
-    }.lt);
+    sort.strings(out.items[start_index..]);
     return true;
 }
 

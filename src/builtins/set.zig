@@ -11,6 +11,7 @@ const Options = shellmod.Options;
 const usage = "wsh: set: usage: set [-aefuxCEH] [-o option-name] [--] [-] [arg ...]\n";
 
 const option_table = @import("../shell/set_options.zig");
+const sort = @import("../base/sort.zig");
 const options = option_table.options;
 pub const get = option_table.get;
 pub const put = option_table.put;
@@ -109,10 +110,6 @@ fn listOptions(ctx: Ctx, table: bool) void {
     ctx.out(out.items);
 }
 
-fn lessThan(_: void, a: []const u8, b: []const u8) bool {
-    return std.mem.order(u8, a, b) == .lt;
-}
-
 /// Bare `set`: every shell and environment variable as `NAME=value`, sorted
 /// and quoted so the output can be read back.
 fn listVariables(ctx: Ctx) u8 {
@@ -124,7 +121,7 @@ fn listVariables(ctx: Ctx) u8 {
     while (env_it.next()) |entry| {
         if (!sh.hasVar(entry.key_ptr.*)) names.append(sh.gpa, entry.key_ptr.*) catch return outOfMemory(ctx);
     }
-    std.mem.sort([]const u8, names.items, {}, lessThan);
+    sort.strings(names.items);
 
     var out: std.ArrayList(u8) = .empty;
     defer out.deinit(sh.gpa);
