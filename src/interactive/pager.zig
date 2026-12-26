@@ -185,15 +185,11 @@ fn columnWidth(labels: []const usize, descriptions: ?[]const usize, first: usize
     return .{ .label = label, .total = @max(plain, label + gap + description) };
 }
 
-/// Lays `cells` (display widths) out column-major in as many columns as fit
-/// in `avail` columns of screen, with `gap` between columns.
-pub fn layout(cells: []const usize, avail: usize) Layout {
-    return layoutDescribed(cells, null, avail);
-}
-
-/// `layout` for cells of a label and a description (widths parallel to
-/// `labels`, zero for none), aligned within each column.
-pub fn layoutDescribed(labels: []const usize, descriptions: ?[]const usize, avail: usize) Layout {
+/// Lays cells (display widths) out column-major in as many columns as fit
+/// in `avail` columns of screen, with `gap` between columns. Each cell is a
+/// label and a description (widths parallel to `labels`, zero for none, or
+/// null for none at all), aligned within each column.
+pub fn layout(labels: []const usize, descriptions: ?[]const usize, avail: usize) Layout {
     var result: Layout = .{ .columns = 1, .rows = labels.len, .widths = undefined, .labels = undefined };
     const n = labels.len;
     const all = columnWidth(labels, descriptions, 0, n);
@@ -315,7 +311,7 @@ fn plan(menu: *const Menu, width: usize, cells: []usize) Plan {
     // would leave them too little room: names matter more.
     const described = widest_description > 0 and
         (widest_label + gap + widest_description <= avail or widest_label + gap + 2 + min_description <= avail);
-    return .{ .lay = layoutDescribed(labels, if (described) descriptions else null, avail), .described = described, .avail = avail };
+    return .{ .lay = layout(labels, if (described) descriptions else null, avail), .described = described, .avail = avail };
 }
 
 /// Rows the menu needs to list every item on `width` columns.
@@ -416,30 +412,30 @@ const testing = std.testing;
 test "layout fills as many columns as fit, column-major" {
     const cells = [_]usize{ 5, 7, 7, 3, 4 };
     // 5+2+7+2+... : three columns of two rows need 7 + 2 + 7 + 2 + 4 = 22.
-    const wide = layout(&cells, 40);
+    const wide = layout(&cells, null, 40);
     try testing.expectEqual(@as(usize, 5), wide.columns);
     try testing.expectEqual(@as(usize, 1), wide.rows);
-    const mid = layout(&cells, 22);
+    const mid = layout(&cells, null, 22);
     try testing.expectEqual(@as(usize, 3), mid.columns);
     try testing.expectEqual(@as(usize, 2), mid.rows);
     try testing.expectEqual(@as(usize, 7), mid.widths[0]);
     try testing.expectEqual(@as(usize, 7), mid.widths[1]);
     try testing.expectEqual(@as(usize, 4), mid.widths[2]);
-    const narrow = layout(&cells, 8);
+    const narrow = layout(&cells, null, 8);
     try testing.expectEqual(@as(usize, 1), narrow.columns);
     try testing.expectEqual(@as(usize, 5), narrow.rows);
 }
 
 test "layout caps a single over-wide column at the screen width" {
     const cells = [_]usize{ 3, 90 };
-    const lay = layout(&cells, 29);
+    const lay = layout(&cells, null, 29);
     try testing.expectEqual(@as(usize, 1), lay.columns);
     try testing.expectEqual(@as(usize, 29), lay.widths[0]);
 }
 
 test "layout of no or one cell" {
-    try testing.expectEqual(@as(usize, 0), layout(&.{}, 10).rows);
-    const one = layout(&.{4}, 10);
+    try testing.expectEqual(@as(usize, 0), layout(&.{}, null, 10).rows);
+    const one = layout(&.{4}, null, 10);
     try testing.expectEqual(@as(usize, 1), one.rows);
     try testing.expectEqual(@as(usize, 4), one.widths[0]);
 }
@@ -522,7 +518,7 @@ test "layout aligns descriptions within each column" {
     // Labels 3 and 5 wide; only the first has a description (9 with parens).
     const labels = [_]usize{ 3, 5, 4 };
     const descriptions = [_]usize{ 9, 0, 0 };
-    const two = layoutDescribed(&labels, &descriptions, 24);
+    const two = layout(&labels, &descriptions, 24);
     try testing.expectEqual(@as(usize, 2), two.columns);
     try testing.expectEqual(@as(usize, 2), two.rows);
     // The description lines up after the described label; the plain one
@@ -532,8 +528,8 @@ test "layout aligns descriptions within each column" {
     try testing.expectEqual(@as(usize, 4), two.labels[1]);
     try testing.expectEqual(@as(usize, 4), two.widths[1]);
     // Descriptions make cells wider, so fewer columns fit than without.
-    try testing.expectEqual(@as(usize, 3), layout(&labels, 24).columns);
-    const one = layoutDescribed(&labels, &descriptions, 12);
+    try testing.expectEqual(@as(usize, 3), layout(&labels, null, 24).columns);
+    const one = layout(&labels, &descriptions, 12);
     try testing.expectEqual(@as(usize, 1), one.columns);
     try testing.expectEqual(@as(usize, 3), one.labels[0]);
     try testing.expectEqual(@as(usize, 12), one.widths[0]);

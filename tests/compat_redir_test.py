@@ -605,16 +605,19 @@ class FifoRedirectTests(unittest.TestCase):
         self.same_as_bash("x=1 | cat; echo $?")
 
     def test_stage_whose_redirection_fails_does_not_end_the_pipeline(self):
+        # The message starts with the shell's own name, so it is left out. The
+        # stage before a failed one writes nothing: whether a write gets
+        # SIGPIPE there is a race, in Bash too.
         for script in [
-            '>/nodir/f | cat; echo "${PIPESTATUS[*]}"',
-            'echo a >/nodir/f | cat; echo "${PIPESTATUS[*]}"',
-            'cat </nodir/f | wc -c; echo "${PIPESTATUS[*]}"',
-            'echo m | cat >/nodir/f | cat; echo "${PIPESTATUS[*]}"',
-            'echo l | cat >/nodir/f; echo "${PIPESTATUS[*]}"',
-            'echo h | cat </nodir/f | wc -c; echo "${PIPESTATUS[*]}"',
+            '>nodir/f | cat; echo "${PIPESTATUS[*]}"',
+            'echo a >nodir/f | cat; echo "${PIPESTATUS[*]}"',
+            'cat <nodir/f | wc -c; echo "${PIPESTATUS[*]}"',
+            ': | cat >nodir/f | cat; echo "${PIPESTATUS[*]}"',
+            ': | cat >nodir/f; echo "${PIPESTATUS[*]}"',
+            ': | cat <nodir/f | wc -c; echo "${PIPESTATUS[*]}"',
         ]:
             with self.subTest(script=script):
-                self.same_as_bash(script.replace("/nodir/f", "nodir/f"))
+                self.same_as_bash("exec 2>/dev/null; " + script)
 
     def test_regular_file_is_still_opened_by_the_shell(self):
         self.same_as_bash("echo hi > out & wait; cat out")

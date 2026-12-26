@@ -178,6 +178,42 @@ const Pass = struct {
     widen: bool,
 };
 
+/// The value after `sudo -u <Tab>`, `sudo -g <Tab>`, `env -u <Tab>`.
+fn completeOptionValue(sh: *Shell, arena: Allocator, ctx: Context, option: []const u8, command: []const u8, items: *std.ArrayList([]const u8)) !Kind {
+    if (eql(option, "-u") and eql(command, "env")) {
+        var names: std.ArrayList([]const u8) = .empty;
+        try variableNames(sh, arena, ctx.word, &names);
+        for (names.items) |name| try items.append(arena, try std.mem.concat(arena, u8, &.{ name, " " }));
+        return .other;
+    }
+    const value_kind: ArgumentKind = if (eql(option, "-u") or eql(option, "--user") or eql(option, "-U"))
+        .user
+    else if (eql(option, "-g") or eql(option, "--group"))
+        .group
+    else if (eql(option, "-C") or eql(option, "-D") or eql(option, "--chdir"))
+        .directory
+    else
+        .path;
+    try completeArgumentValue(sh, arena, value_kind, "", ctx.raw, items);
+    return if (value_kind == .directory or value_kind == .path) .paths else .other;
+}
+
+/// The first word of a command: names from `PATH`, or typo corrections.
+fn completeCommandWord(sh: *Shell, arena: Allocator, word: []const u8, items: *std.ArrayList([]const u8)) !void {
+    if (match_mod.scan.match_mode != .subsequence) {
+        try completeCommands(sh, arena, word, items);
+    } else if (word.len >= 2 and std.mem.indexOfScalar(u8, word, '/') == null) {
+        // Typo corrections stand in for a fuzzy match of every name on
+        // PATH, which would offer too much.
+        if (sh.command_cache.lookup(word)) |cached| {
+            for (cached.matches) |match| try items.append(arena, try std.fmt.allocPrint(arena, "{s} ", .{match.name}));
+        } else {
+            const matches_found = try command_suggest.find(sh, arena, word);
+            for (matches_found) |match| try items.append(arena, try std.fmt.allocPrint(arena, "{s} ", .{match.name}));
+        }
+    }
+}
+
 fn completePass(sh: *Shell, arena: Allocator, line: []const u8, cursor: usize) !Pass {
     const ctx = try parseLine(arena, line, cursor);
     var items: std.ArrayList([]const u8) = .empty;
@@ -189,7 +225,7 @@ fn completePass(sh: *Shell, arena: Allocator, line: []const u8, cursor: usize) !
     if (variableReference(ctx.raw)) |dollar| {
         const at_start = dollar == 0;
         try completeVariables(sh, arena, ctx.raw[dollar + 1 ..], if (at_start) " " else "", &items);
-        sortItems(items.items);
+        sort.strings(items.items);
         return .{ .result = .{ .start = ctx.start + dollar, .items = try dedupe(arena, items.items), .kind = .variables }, .widen = widen };
     }
 
@@ -203,49 +239,20 @@ fn completePass(sh: *Shell, arena: Allocator, line: []const u8, cursor: usize) !
         widen = false;
         in_order = try programmable(sh, arena, line, cursor, ctx, spec, &items);
     } else if (ctx.prefix_option) |prefix| {
-        // `sudo -u <Tab>`, `sudo -g <Tab>`, `env -u <Tab>`.
-        const option = prefix.option;
-        if (eql(option, "-u") and eql(prefix.prefix, "env")) {
-            var names: std.ArrayList([]const u8) = .empty;
-            try variableNames(sh, arena, ctx.word, &names);
-            for (names.items) |name| try items.append(arena, try std.mem.concat(arena, u8, &.{ name, " " }));
-        } else {
-            const value_kind: ArgumentKind = if (eql(option, "-u") or eql(option, "--user") or eql(option, "-U"))
-                .user
-            else if (eql(option, "-g") or eql(option, "--group"))
-                .group
-            else if (eql(option, "-C") or eql(option, "-D") or eql(option, "--chdir"))
-                .directory
-            else
-                .path;
-            if (value_kind == .directory or value_kind == .path) kind = .paths;
-            try completeArgumentValue(sh, arena, value_kind, "", ctx.raw, &items);
-        }
+        kind = try completeOptionValue(sh, arena, ctx, prefix.option, prefix.prefix, &items);
     } else if (ctx.command_index == null and !ctx.redirect and isAssignment(ctx.word)) {
         // `NAME=value` before a command: the value is usually a path.
         kind = .paths;
         try completeValue(sh, arena, ctx.raw, &items);
     } else if (ctx.command_index == null and !ctx.redirect) {
         kind = .commands;
-        const word = ctx.raw;
-        if (match_mod.scan.match_mode != .subsequence) {
-            try completeCommands(sh, arena, word, &items);
-        } else if (word.len >= 2 and std.mem.indexOfScalar(u8, word, '/') == null) {
-            // Typo corrections stand in for a fuzzy match of every name on
-            // PATH, which would offer too much.
-            if (sh.command_cache.lookup(word)) |cached| {
-                for (cached.matches) |match| try items.append(arena, try std.fmt.allocPrint(arena, "{s} ", .{match.name}));
-            } else {
-                const matches_found = try command_suggest.find(sh, arena, word);
-                for (matches_found) |match| try items.append(arena, try std.fmt.allocPrint(arena, "{s} ", .{match.name}));
-            }
-        }
+        try completeCommandWord(sh, arena, ctx.raw, &items);
         try completePaths(sh, arena, ctx.raw, .runnable, &items);
     } else {
         in_order = try completeArgument(sh, arena, line, cursor, ctx, &items, &notes, &kind, &widen);
     }
 
-    if (in_order) sortItems(items.items);
+    if (in_order) sort.strings(items.items);
     const final = try dedupe(arena, items.items);
     var descriptions: []const []const u8 = &.{};
     if (notes.count() > 0) {
@@ -286,10 +293,6 @@ fn rankFuzzy(arena: Allocator, result: *Result, ctx: Context) !void {
         for (scored, descriptions) |slot, *description| description.* = slot.description;
         result.descriptions = descriptions;
     }
-}
-
-fn sortItems(items: [][]const u8) void {
-    sort.strings(items);
 }
 
 /// Drops repeated candidates, keeping the first of each.

@@ -256,29 +256,8 @@ pub const Editor = struct {
         self.live_changed = false;
     }
 
-    /// Reads one line, with editing when stdin is a terminal. Returns null at
-    /// end of input. The slice stays valid until the next call.
-    pub fn readLine(self: *Editor, prompt_text: []const u8) ?[]const u8 {
-        return self.edit(prompt_text, null, null);
-    }
-
-    /// Reads a whole command, continuing on further lines while `is_complete`
-    /// says the input is unfinished.
-    pub fn readCommand(
-        self: *Editor,
-        prompt_text: []const u8,
-        is_complete: IsComplete,
-        write_continuation: WriteContinuationPrompt,
-    ) ?[]const u8 {
-        return self.edit(prompt_text, is_complete, write_continuation);
-    }
-
-    fn edit(
-        self: *Editor,
-        prompt_text: []const u8,
-        is_complete: ?IsComplete,
-        write_continuation: ?WriteContinuationPrompt,
-    ) ?[]const u8 {
+    /// Starts a fresh line, or restores the one a request interrupted.
+    fn beginLine(self: *Editor) void {
         const gpa = self.sh.gpa;
         var kept: std.ArrayList(u8) = .empty;
         defer kept.deinit(gpa);
@@ -294,6 +273,54 @@ pub const Editor = struct {
             self.cursor = @min(kept_cursor, self.buf.items.len);
             self.vi = kept_vi;
         }
+    }
+
+    const Finished = enum { done, more, failed };
+
+    /// Enter: draws the finished line, then either hands it back or, when
+    /// `is_complete` says it is unfinished, starts a continuation line.
+    fn finishLine(self: *Editor, is_complete: ?IsComplete) Finished {
+        self.cursor = self.buf.items.len;
+        self.hints = false;
+        self.render();
+        self.hints = true;
+        // A line that filled the last row already moved the
+        // cursor to a fresh row; another newline would leave a
+        // blank line before the output.
+        const below: usize = if (self.end_fresh) 0 else 1;
+        if (below == 1) self.write("\r\n");
+        if (is_complete) |check| {
+            if (!check(self.buf.items)) {
+                // Each continuation line starts in vi insert mode.
+                self.vi.reset();
+                self.buf.append(self.sh.gpa, '\n') catch return .failed;
+                self.cursor = self.buf.items.len;
+                self.hist_index = null;
+                self.command_cursor_row = self.command_end_row + below;
+                self.command_frame_active = true;
+                self.hint_hist = null;
+                self.hint_taken = false;
+                self.render();
+                return .more;
+            }
+        }
+        // Running a command lets the abandoned line go.
+        if (self.buf.items.len > 0) self.cancelled.clearRetainingCapacity();
+        self.noteSuggestionRun();
+        return .done;
+    }
+
+    /// Reads a whole command, with editing when stdin is a terminal and
+    /// continuing on further lines while `is_complete` says the input is
+    /// unfinished. Returns null at end of input; the slice stays valid until
+    /// the next call.
+    pub fn readCommand(
+        self: *Editor,
+        prompt_text: []const u8,
+        is_complete: ?IsComplete,
+        write_continuation: ?WriteContinuationPrompt,
+    ) ?[]const u8 {
+        self.beginLine();
         self.prompt_text = prompt_text;
         self.write_continuation = write_continuation;
         // The head belongs to this prompt only; `read -e` has none.
@@ -324,35 +351,10 @@ pub const Editor = struct {
             const key = self.nextKey();
             switch (self.handleKey(key)) {
                 .handled => {},
-                .accept => {
-                    self.cursor = self.buf.items.len;
-                    self.hints = false;
-                    self.render();
-                    self.hints = true;
-                    // A line that filled the last row already moved the
-                    // cursor to a fresh row; another newline would leave a
-                    // blank line before the output.
-                    const below: usize = if (self.end_fresh) 0 else 1;
-                    if (below == 1) self.write("\r\n");
-                    if (is_complete) |check| {
-                        if (!check(self.buf.items)) {
-                            // Each continuation line starts in vi insert mode.
-                            self.vi.reset();
-                            self.buf.append(self.sh.gpa, '\n') catch return null;
-                            self.cursor = self.buf.items.len;
-                            self.hist_index = null;
-                            self.command_cursor_row = self.command_end_row + below;
-                            self.command_frame_active = true;
-                            self.hint_hist = null;
-                            self.hint_taken = false;
-                            self.render();
-                            continue;
-                        }
-                    }
-                    // Running a command lets the abandoned line go.
-                    if (self.buf.items.len > 0) self.cancelled.clearRetainingCapacity();
-                    self.noteSuggestionRun();
-                    return self.buf.items;
+                .accept => switch (self.finishLine(is_complete)) {
+                    .more => continue,
+                    .done => return self.buf.items,
+                    .failed => return null,
                 },
                 .cancel => return self.buf.items,
                 .eof => return null,

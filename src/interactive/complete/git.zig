@@ -55,23 +55,25 @@ fn gitSubcommands(sh: *Shell, arena: Allocator) ![]const []const u8 {
     return helper.cache.git_commands.?;
 }
 
-pub fn completeGit(sh: *Shell, arena: Allocator, ctx: Context, items: *std.ArrayList([]const u8), notes: *Notes) !void {
-    const words = ctx.words;
-    const word = ctx.word;
-    var subcommand_index: ?usize = null;
+/// Where the subcommand stands, after the global options that take a value.
+fn subcommandIndex(ctx: Context) ?usize {
     var i = ctx.command_index.? + 1;
     while (i < ctx.cword) : (i += 1) {
-        const arg = words[i];
+        const arg = ctx.words[i];
         if (eql(arg, "-C") or eql(arg, "-c") or eql(arg, "--git-dir") or eql(arg, "--work-tree") or eql(arg, "--namespace")) {
             i += 1;
             continue;
         }
         if (arg.len > 0 and arg[0] == '-') continue;
-        subcommand_index = i;
-        break;
+        return i;
     }
+    return null;
+}
 
-    const sub_index = subcommand_index orelse {
+pub fn completeGit(sh: *Shell, arena: Allocator, ctx: Context, items: *std.ArrayList([]const u8), notes: *Notes) !void {
+    const words = ctx.words;
+    const word = ctx.word;
+    const sub_index = subcommandIndex(ctx) orelse {
         if (std.mem.startsWith(u8, word, "-")) return;
         const descriptions = try cachedHelper(sh, arena, "git help -a", &.{ "git", "help", "-a" }, parseNameList);
         for (try gitSubcommands(sh, arena)) |name| {

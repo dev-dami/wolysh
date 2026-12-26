@@ -124,49 +124,81 @@ pub fn completeArgument(sh: *Shell, arena: Allocator, line: []const u8, cursor: 
     // `docker run --help`.
     const help = if (external) try helpTarget(sh, arena, ctx, command) else HelpTarget{ .key = command, .argv = &.{ command, "--help" } };
 
-    // `--name=value`, `if=value`: the value is usually a path; the help may
-    // say it is a directory, a user, a group or a host.
-    if (word.len > 1 and std.mem.indexOfScalar(u8, word, '=') != null and (word[0] == '-' or isAssignment(word))) {
+    var from: HelpSource = .{ .sh = sh, .arena = arena, .ctx = ctx, .command = command, .previous = previous, .external = external, .help = help, .items = items, .notes = notes, .kind = kind };
+    if (try from.assignedValue()) return true;
+    if (try from.listedOptions()) return false;
+    if (try from.subcommandsAndValues()) return true;
+    kind.* = .paths;
+    try completePaths(sh, arena, ctx.raw, .all, items);
+    return true;
+}
+
+/// What the `--help` output of an external command says about the word being
+/// completed.
+const HelpSource = struct {
+    sh: *Shell,
+    arena: Allocator,
+    ctx: Context,
+    command: []const u8,
+    previous: []const u8,
+    external: bool,
+    help: HelpTarget,
+    items: *std.ArrayList([]const u8),
+    notes: *Notes,
+    kind: *Kind,
+
+    /// `--name=value`, `if=value`: the value is usually a path; the help may
+    /// say it is a directory, a user, a group or a host. True when done.
+    fn assignedValue(self: *HelpSource) !bool {
+        const ctx = self.ctx;
+        const word = ctx.word;
+        if (!(word.len > 1 and std.mem.indexOfScalar(u8, word, '=') != null and (word[0] == '-' or isAssignment(word)))) return false;
         const eq = std.mem.indexOfScalar(u8, ctx.raw, '=') orelse 0;
         var argument: []const u8 = "";
-        if (external and word[0] == '-' and helpSafe(sh, command)) {
-            if (findOption(try commandOptions(sh, arena, help.key, help.argv), ctx.raw[0 .. eq + 1])) |option| argument = option.argument;
+        if (self.external and word[0] == '-' and helpSafe(self.sh, self.command)) {
+            if (findOption(try commandOptions(self.sh, self.arena, self.help.key, self.help.argv), ctx.raw[0 .. eq + 1])) |option| argument = option.argument;
         }
-        kind.* = .paths;
-        try completeArgumentValue(sh, arena, argumentKind(argument), ctx.raw[0 .. eq + 1], ctx.raw[eq + 1 ..], items);
-        if (items.items.len > 0 or word[0] == '-') return true;
+        self.kind.* = .paths;
+        try completeArgumentValue(self.sh, self.arena, argumentKind(argument), ctx.raw[0 .. eq + 1], ctx.raw[eq + 1 ..], self.items);
+        return self.items.items.len > 0 or word[0] == '-';
     }
-    if (external and word.len > 0 and word[0] == '-') {
-        const options = try commandOptions(sh, arena, help.key, help.argv);
-        try appendOptions(arena, items, notes, options, word, ctx);
-        // In the order the help lists them, so `-a` stays beside `--all`.
-        if (items.items.len > 0) return false;
+
+    /// The options the help lists. True when some matched, to be kept in the
+    /// order the help lists them, so `-a` stays beside `--all`.
+    fn listedOptions(self: *HelpSource) !bool {
+        if (!(self.external and self.ctx.word.len > 0 and self.ctx.word[0] == '-')) return false;
+        const options = try commandOptions(self.sh, self.arena, self.help.key, self.help.argv);
+        try appendOptions(self.arena, self.items, self.notes, options, self.ctx.word, self.ctx);
+        return self.items.items.len > 0;
     }
-    if (external and helpSafe(sh, command)) {
+
+    /// The value of the option before the word, or the subcommands the help
+    /// lists. True when it offered some.
+    fn subcommandsAndValues(self: *HelpSource) !bool {
+        if (!(self.external and helpSafe(self.sh, self.command))) return false;
+        const previous = self.previous;
         // The value of the option before the word: `tar -C <Tab>` takes a
         // directory, `--user <Tab>` a user.
         if (previous.len > 1 and previous[0] == '-' and std.mem.indexOfScalar(u8, previous, '=') == null) {
-            if (findOption(try commandOptions(sh, arena, help.key, help.argv), previous)) |option| {
+            if (findOption(try commandOptions(self.sh, self.arena, self.help.key, self.help.argv), previous)) |option| {
                 if (option.argument.len > 0) {
-                    kind.* = .paths;
-                    try completeArgumentValue(sh, arena, argumentKind(option.argument), "", ctx.raw, items);
+                    self.kind.* = .paths;
+                    try completeArgumentValue(self.sh, self.arena, argumentKind(option.argument), "", self.ctx.raw, self.items);
                     return true;
                 }
             }
         }
         // Subcommands that `--help` lists under a "Commands:" heading, and
         // theirs in turn: `docker <Tab>`, `docker container <Tab>`.
-        if (std.mem.indexOfScalar(u8, word, '/') == null) {
-            if (try subcommandsAt(sh, arena, ctx, command)) |subcommands| {
-                try appendNamed(arena, items, notes, subcommands, word);
-                if (items.items.len > 0) return true;
+        if (std.mem.indexOfScalar(u8, self.ctx.word, '/') == null) {
+            if (try subcommandsAt(self.sh, self.arena, self.ctx, self.command)) |subcommands| {
+                try appendNamed(self.arena, self.items, self.notes, subcommands, self.ctx.word);
+                if (self.items.items.len > 0) return true;
             }
         }
+        return false;
     }
-    kind.* = .paths;
-    try completePaths(sh, arena, ctx.raw, .all, items);
-    return true;
-}
+};
 
 /// Whether the command being completed is `zig build` while running it is
 /// not allowed.
@@ -185,7 +217,7 @@ const HelpTarget = struct { key: []const u8, argv: []const []const u8 };
 fn helpTarget(sh: *Shell, arena: Allocator, ctx: Context, command: []const u8) !HelpTarget {
     if (firstPositional(ctx)) |sub| {
         if (helpSafe(sh, command)) {
-            for (try commandSubcommands(sh, arena, command, &.{ command, "--help" })) |entry| {
+            for (try cachedHelper(sh, arena, try std.mem.concat(arena, u8, &.{ "subcommands ", command }), &.{ command, "--help" }, parseSubcommands)) |entry| {
                 if (!eql(entry.name, sub)) continue;
                 return .{ .key = try std.fmt.allocPrint(arena, "{s} {s}", .{ command, sub }), .argv = try arena.dupe([]const u8, &.{ command, sub, "--help" }) };
             }
@@ -202,7 +234,7 @@ fn subcommandsAt(sh: *Shell, arena: Allocator, ctx: Context, command: []const u8
     for (positionals(ctx)) |arg| {
         if (arg.len > 0 and arg[0] != '-') try before.append(arena, arg);
     }
-    const top = try commandSubcommands(sh, arena, command, &.{ command, "--help" });
+    const top = try cachedHelper(sh, arena, try std.mem.concat(arena, u8, &.{ "subcommands ", command }), &.{ command, "--help" }, parseSubcommands);
     if (before.items.len == 0) return top;
     if (before.items.len > 1) return null;
     for (top) |entry| {
@@ -211,10 +243,6 @@ fn subcommandsAt(sh: *Shell, arena: Allocator, ctx: Context, command: []const u8
         return try cachedHelper(sh, arena, try std.mem.concat(arena, u8, &.{ "subcommands ", key }), &.{ command, entry.name, "--help" }, parseSubcommands);
     }
     return null;
-}
-
-fn commandSubcommands(sh: *Shell, arena: Allocator, command: []const u8, argv: []const []const u8) ![]const Option {
-    return cachedHelper(sh, arena, try std.mem.concat(arena, u8, &.{ "subcommands ", command }), argv, parseSubcommands);
 }
 
 /// Whether `command --help` may run on a plain Tab. A program installed in
@@ -302,13 +330,7 @@ fn completeKnownSorted(sh: *Shell, arena: Allocator, ctx: Context, name: []const
         return true;
     }
     if ((eql(name, "make") or eql(name, "gmake")) and !dash) {
-        var targets: std.ArrayList([]const u8) = .empty;
-        try makeTargets(sh, arena, ctx, &targets);
-        try appendWithSuffix(arena, items, targets.items, word, " ");
-        if (items.items.len == 0) {
-            kind.* = .paths;
-            try completePaths(sh, arena, ctx.raw, .all, items);
-        }
+        try completeMake(sh, arena, ctx, items, kind);
         return true;
     }
     if ((eql(name, "ssh") or eql(name, "sftp") or eql(name, "scp") or eql(name, "rsync")) and !dash) {
@@ -332,46 +354,19 @@ fn completeKnownSorted(sh: *Shell, arena: Allocator, ctx: Context, name: []const
         return true;
     }
     if ((eql(name, "chown") or eql(name, "chgrp")) and !dash and firstPositional(ctx) == null) {
-        // `chown user:group`: users, then the groups after the colon.
-        if (eql(name, "chown")) {
-            if (std.mem.indexOfScalar(u8, ctx.raw, ':')) |colon| {
-                try completeArgumentValue(sh, arena, .group, ctx.raw[0 .. colon + 1], ctx.raw[colon + 1 ..], items);
-            } else {
-                try completeArgumentValue(sh, arena, .user, "", ctx.raw, items);
-            }
-        } else {
-            try completeArgumentValue(sh, arena, .group, "", ctx.raw, items);
-        }
+        try completeOwner(sh, arena, ctx, eql(name, "chown"), items);
         return true;
     }
     if (isVariableCommand(name) and !dash and std.mem.indexOfScalar(u8, word, '=') == null) {
-        var names: std.ArrayList([]const u8) = .empty;
-        try variableNames(sh, arena, word, &names);
-        for (names.items) |variable| {
-            const text = try std.mem.concat(arena, u8, &.{ variable, " " });
-            try items.append(arena, text);
-            try note(arena, notes, text, try variableValue(sh, arena, variable));
-        }
+        try completeVariables(sh, arena, word, items, notes);
         return true;
     }
     if ((eql(name, "alias") or eql(name, "unalias")) and !dash and std.mem.indexOfScalar(u8, word, '=') == null) {
-        var it = sh.aliases.iterator();
-        while (it.next()) |entry| {
-            if (!wordMatches(entry.key_ptr.*, word)) continue;
-            const suffix: []const u8 = if (eql(name, "alias")) "=" else " ";
-            const text = try std.mem.concat(arena, u8, &.{ entry.key_ptr.*, suffix });
-            try items.append(arena, text);
-            try note(arena, notes, text, try visible(arena, entry.value_ptr.*));
-        }
+        try completeAliases(sh, arena, word, if (eql(name, "alias")) "=" else " ", items, notes);
         return true;
     }
     if (eql(name, "help") and !dash) {
-        for (builtins.all()) |b| {
-            if (!wordMatches(b.name, word)) continue;
-            const text = try std.mem.concat(arena, u8, &.{ b.name, " " });
-            try items.append(arena, text);
-            try note(arena, notes, text, b.summary);
-        }
+        try completeBuiltinNames(arena, word, items, notes);
         return true;
     }
     if ((eql(name, "which") or eql(name, "type") or eql(name, "whereis") or eql(name, "hash")) and !dash) {
@@ -394,6 +389,56 @@ fn completeKnownSorted(sh: *Shell, arena: Allocator, ctx: Context, name: []const
     }
     if (eql(name, "systemctl")) return completeSystemctl(sh, arena, ctx, items, notes);
     return false;
+}
+
+fn completeMake(sh: *Shell, arena: Allocator, ctx: Context, items: *std.ArrayList([]const u8), kind: *Kind) !void {
+    var targets: std.ArrayList([]const u8) = .empty;
+    try makeTargets(sh, arena, ctx, &targets);
+    try appendWithSuffix(arena, items, targets.items, ctx.word, " ");
+    if (items.items.len == 0) {
+        kind.* = .paths;
+        try completePaths(sh, arena, ctx.raw, .all, items);
+    }
+}
+
+/// `chown user:group`: users, then the groups after the colon. `chgrp` takes
+/// groups only.
+fn completeOwner(sh: *Shell, arena: Allocator, ctx: Context, with_user: bool, items: *std.ArrayList([]const u8)) !void {
+    if (!with_user) return completeArgumentValue(sh, arena, .group, "", ctx.raw, items);
+    if (std.mem.indexOfScalar(u8, ctx.raw, ':')) |colon| {
+        try completeArgumentValue(sh, arena, .group, ctx.raw[0 .. colon + 1], ctx.raw[colon + 1 ..], items);
+    } else {
+        try completeArgumentValue(sh, arena, .user, "", ctx.raw, items);
+    }
+}
+
+fn completeVariables(sh: *Shell, arena: Allocator, word: []const u8, items: *std.ArrayList([]const u8), notes: *Notes) !void {
+    var names: std.ArrayList([]const u8) = .empty;
+    try variableNames(sh, arena, word, &names);
+    for (names.items) |variable| {
+        const text = try std.mem.concat(arena, u8, &.{ variable, " " });
+        try items.append(arena, text);
+        try note(arena, notes, text, try variableValue(sh, arena, variable));
+    }
+}
+
+fn completeAliases(sh: *Shell, arena: Allocator, word: []const u8, suffix: []const u8, items: *std.ArrayList([]const u8), notes: *Notes) !void {
+    var it = sh.aliases.iterator();
+    while (it.next()) |entry| {
+        if (!wordMatches(entry.key_ptr.*, word)) continue;
+        const text = try std.mem.concat(arena, u8, &.{ entry.key_ptr.*, suffix });
+        try items.append(arena, text);
+        try note(arena, notes, text, try visible(arena, entry.value_ptr.*));
+    }
+}
+
+fn completeBuiltinNames(arena: Allocator, word: []const u8, items: *std.ArrayList([]const u8), notes: *Notes) !void {
+    for (builtins.all()) |b| {
+        if (!wordMatches(b.name, word)) continue;
+        const text = try std.mem.concat(arena, u8, &.{ b.name, " " });
+        try items.append(arena, text);
+        try note(arena, notes, text, b.summary);
+    }
 }
 
 fn isVariableCommand(name: []const u8) bool {
