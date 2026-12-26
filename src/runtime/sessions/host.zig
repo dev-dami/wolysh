@@ -53,6 +53,19 @@ pub var prompt: ?Prompt = null;
 /// runs `exit`. `ctl` is its end of the daemon's socket pair. After the
 /// first attach it also keeps a terminal and a prompt on it for the rest of
 /// its life; requests from the daemon interrupt the prompt.
+/// The session's environment: the caller's, with `WSH_SESSION` set to the
+/// session's own name.
+fn sessionEnviron(arena: std.mem.Allocator, name: []const u8, env: []const []const u8) ?[:null]const ?[*:0]const u8 {
+    var entries: std.ArrayList(?[*:0]const u8) = .empty;
+    for (env) |entry| {
+        if (std.mem.startsWith(u8, entry, "WSH_SESSION=")) continue;
+        entries.append(arena, (arena.dupeZ(u8, entry) catch return null).ptr) catch return null;
+    }
+    entries.append(arena, (std.fmt.allocPrintSentinel(arena, "WSH_SESSION={s}", .{name}, 0) catch return null).ptr) catch return null;
+    entries.append(arena, null) catch return null;
+    return entries.items[0 .. entries.items.len - 1 :null];
+}
+
 pub fn host(gpa: std.mem.Allocator, ctl: i32, name: []const u8, cwd: []const u8, env: []const []const u8) noreturn {
     const editing = prompt orelse linux.exit(1);
     _ = sys.setsid();
@@ -62,14 +75,7 @@ pub fn host(gpa: std.mem.Allocator, ctl: i32, name: []const u8, cwd: []const u8,
     const cwd_z = setup.dupeZ(u8, cwd) catch linux.exit(1);
     _ = fs.chdir(cwd_z);
 
-    var entries: std.ArrayList(?[*:0]const u8) = .empty;
-    for (env) |entry| {
-        if (std.mem.startsWith(u8, entry, "WSH_SESSION=")) continue;
-        entries.append(setup, (setup.dupeZ(u8, entry) catch linux.exit(1)).ptr) catch linux.exit(1);
-    }
-    entries.append(setup, (std.fmt.allocPrintSentinel(setup, "WSH_SESSION={s}", .{name}, 0) catch linux.exit(1)).ptr) catch linux.exit(1);
-    entries.append(setup, null) catch linux.exit(1);
-    const block: [:null]const ?[*:0]const u8 = entries.items[0 .. entries.items.len - 1 :null];
+    const block = sessionEnviron(setup, name, env) orelse linux.exit(1);
 
     var sh = Shell.init(gpa, .{ .environ = .{ .block = .{ .slice = block } }, .args = .{ .vector = &.{} } }) catch linux.exit(1);
     exec.install(&sh);
