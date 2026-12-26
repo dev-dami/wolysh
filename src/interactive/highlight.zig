@@ -172,185 +172,208 @@ const Open = struct {
 pub fn renderCarry(out: *std.Io.Writer, sh: *Shell, src: []const u8, checks_left: *u8, carry: *Carry) !void {
     if (!colorEnabled(sh)) return out.writeAll(src);
 
-    var ctx: Ctx = .{ .sh = sh, .theme = &sh.config.theme, .checks_left = checks_left };
-    var open = carry.open;
-    // `case` blocks whose `)` pattern terminators are not unmatched.
-    var case_depth: u8 = carry.case_depth;
-    var pattern_pos = carry.pattern_pos;
-    var lx = lexer.Lexer.init(src);
-    lx.depth = carry.depth;
-    lx.group_depth = carry.group_depth;
-    lx.case_pattern = carry.case_pattern;
-    defer {
-        carry.depth = lx.depth;
-        carry.group_depth = lx.group_depth;
-        carry.case_pattern = lx.case_pattern;
-        carry.case_depth = case_depth;
+    var w: Walk = .{
+        .out = out,
+        .ctx = .{ .sh = sh, .theme = &sh.config.theme, .checks_left = checks_left },
+        .src = src,
+        .lx = lexer.Lexer.init(src),
+        .open = carry.open,
+        .case_depth = carry.case_depth,
+        .pattern_pos = carry.pattern_pos,
+    };
+    w.lx.depth = carry.depth;
+    w.lx.group_depth = carry.group_depth;
+    w.lx.case_pattern = carry.case_pattern;
+    defer w.saveTo(carry);
+
+    if (w.open.inText()) {
+        // The line starts inside a string: that part is text, so its brackets
+        // neither open nor close anything.
+        try w.resume_();
+        w.expect_command = false;
+    }
+    while (try w.step()) {}
+    if (w.prev_end < src.len) try writeGap(out, &w.ctx, src[w.prev_end..]);
+}
+
+/// What a lone `/` means here: the root directory, or a division in a wsh
+/// expression. `if` and `while` take either an expression or a command, so
+/// there it divides only when an operand follows: not in `if test -d /;`.
+const Slash = enum { path, divides, divides_before_operand };
+
+/// The state of colouring one line, between tokens.
+const Walk = struct {
+    out: *std.Io.Writer,
+    ctx: Ctx,
+    src: []const u8,
+    lx: lexer.Lexer,
+    open: Open,
+    /// `case` blocks whose `)` pattern terminators are not unmatched.
+    case_depth: u8,
+    pattern_pos: bool,
+    prev_end: usize = 0,
+    expect_command: bool = true,
+    expect_filename: bool = false,
+    /// Counts down the words of `for NAME in`, `case WORD in`.
+    in_countdown: u8 = 0,
+    /// The pending countdown belongs to a `case`, so its `in` opens patterns.
+    countdown_is_case: bool = false,
+    slash: Slash = .path,
+
+    fn saveTo(self: *Walk, carry: *Carry) void {
+        carry.depth = self.lx.depth;
+        carry.group_depth = self.lx.group_depth;
+        carry.case_pattern = self.lx.case_pattern;
+        carry.case_depth = self.case_depth;
         // A backtick command is not followed across lines.
-        for (open.items[0..open.len], 0..) |kind, n| {
+        for (self.open.items[0..self.open.len], 0..) |kind, n| {
             if (kind == '`') {
-                open.len = @intCast(n);
+                self.open.len = @intCast(n);
                 break;
             }
         }
-        carry.open = open;
-        carry.pattern_pos = pattern_pos;
-    }
-    var prev_end: usize = 0;
-    var expect_command = true;
-    var expect_filename = false;
-    // Counts down the words of `for NAME in`, `case WORD in`.
-    var in_countdown: u8 = 0;
-    // The pending countdown belongs to a `case`, so its `in` opens patterns.
-    var countdown_is_case = false;
-    // What a lone `/` means here: the root directory, or a division in a wsh
-    // expression. `if` and `while` take either an expression or a command, so
-    // there it divides only when an operand follows: not in `if test -d /;`.
-    var slash: enum { path, divides, divides_before_operand } = .path;
-
-    if (open.inText()) {
-        // The line starts inside a string: that part is text, so its brackets
-        // neither open nor close anything.
-        try resumeWord(out, &ctx, &lx, &open);
-        prev_end = lx.pos;
-        expect_command = false;
+        carry.open = self.open;
+        carry.pattern_pos = self.pattern_pos;
     }
 
-    while (true) {
+    /// Writes the unfinished word an earlier line or a closed `$(...)` left,
+    /// and moves past it.
+    fn resume_(self: *Walk) !void {
+        try resumeWord(self.out, &self.ctx, &self.lx, &self.open);
+        self.prev_end = self.lx.pos;
+    }
+
+    /// Colours the next token. False at the end of the line.
+    fn step(self: *Walk) !bool {
+        const out = self.out;
         // A `)` is unmatched only when the lexer holds no open group for it.
-        const stray_paren = lx.group_depth == 0 and !lx.case_pattern and case_depth == 0 and open.len == 0 and !open.lost;
+        const stray_paren = self.lx.group_depth == 0 and !self.lx.case_pattern and self.case_depth == 0 and self.open.len == 0 and !self.open.lost;
         // In a pattern list the lexer must end a word at `)`, as it does for
         // the parser.
-        lx.case_pattern = pattern_pos;
-        const tok = lx.next();
-        if (tok.tag == .eof) break;
+        self.lx.case_pattern = self.pattern_pos;
+        const tok = self.lx.next();
+        if (tok.tag == .eof) return false;
 
         // Copy the whitespace and comments the lexer skipped.
-        if (tok.start > prev_end) try writeGap(out, &ctx, src[prev_end..tok.start]);
-        prev_end = @min(tok.start + tok.text.len, src.len);
+        if (tok.start > self.prev_end) try writeGap(out, &self.ctx, self.src[self.prev_end..tok.start]);
+        self.prev_end = @min(tok.start + tok.text.len, self.src.len);
 
         switch (tok.tag) {
-            .word => {
-                const before = open.subs();
-                _ = scanOpen(tok.text, 0, &open, open.len, .end);
-                lx.group_depth +|= open.subs() - before;
-                if (expect_filename) {
-                    try out.writeAll(yellow);
-                    try out.writeAll(tok.text);
-                    try out.writeAll(reset);
-                    expect_filename = false;
-                    continue;
-                }
-                if (pattern_pos and !std.mem.eql(u8, tok.text, "esac")) {
-                    // A pattern is a word to match, never a command to look up.
-                    try out.writeAll(tok.text);
-                    continue;
-                }
-                if (expect_command) {
-                    if (keywordKind(tok.text)) |kind| {
-                        if (std.mem.eql(u8, tok.text, "case")) case_depth +|= 1;
-                        if (std.mem.eql(u8, tok.text, "esac") and case_depth > 0) case_depth -= 1;
-                        if (std.mem.eql(u8, tok.text, "esac")) pattern_pos = false;
-                        countdown_is_case = std.mem.eql(u8, tok.text, "case");
-                        try out.writeAll(keyword);
-                        try out.writeAll(tok.text);
-                        try out.writeAll(reset);
-                        expect_command = kind == .command;
-                        slash = if (std.mem.eql(u8, tok.text, "let") or std.mem.eql(u8, tok.text, "return"))
-                            .divides
-                        else if (kind == .argument)
-                            .divides_before_operand
-                        else
-                            .path;
-                        in_countdown = if (kind == .name_then_in) 2 else 0;
-                        continue;
-                    }
-                    if (std.mem.eql(u8, tok.text, "}") and lx.depth == 0) {
-                        try paint(out, ctx.err(), tok.text);
-                        continue;
-                    }
-                    try writeCommandWord(out, &ctx, tok.text);
-                    expect_command = false;
-                    slash = .path;
-                } else if (in_countdown == 1 and std.mem.eql(u8, tok.text, "in")) {
-                    try out.writeAll(keyword);
-                    try out.writeAll(tok.text);
-                    try out.writeAll(reset);
-                    in_countdown = 0;
-                    if (countdown_is_case) pattern_pos = true;
-                } else {
-                    const divides = std.mem.eql(u8, tok.text, "/") and switch (slash) {
-                        .path => false,
-                        .divides => true,
-                        .divides_before_operand => operandFollows(src[prev_end..]),
-                    };
-                    try writeArgument(out, &ctx, tok.text, !divides);
-                    if (in_countdown > 0) in_countdown -= 1;
-                }
-            },
+            .word => try self.word(tok.text),
             .out, .out_append, .in => {
-                try paint(out, ctx.op(), tok.text);
-                expect_filename = true;
+                try paint(out, self.ctx.op(), tok.text);
+                self.expect_filename = true;
             },
             .dsemi, .semi_amp, .dsemi_amp => {
-                try paint(out, ctx.op(), tok.text);
-                expect_command = true;
-                in_countdown = 0;
-                if (case_depth > 0) pattern_pos = true;
+                try self.separator(tok.text);
+                if (self.case_depth > 0) self.pattern_pos = true;
             },
             .pipe => {
-                try paint(out, ctx.op(), tok.text);
+                try paint(out, self.ctx.op(), tok.text);
                 // `a|b)` keeps matching patterns.
-                if (!pattern_pos) expect_command = true;
-                in_countdown = 0;
+                if (!self.pattern_pos) self.expect_command = true;
+                self.in_countdown = 0;
             },
-            .pipepipe, .semi, .amp, .ampamp => {
-                try paint(out, ctx.op(), tok.text);
-                expect_command = true;
-                in_countdown = 0;
-            },
-            .lbrace, .rbrace => {
-                try paint(out, ctx.op(), tok.text);
-                expect_command = true;
-                in_countdown = 0;
-            },
+            .pipepipe, .semi, .amp, .ampamp, .lbrace, .rbrace => try self.separator(tok.text),
             .lparen => {
-                if (open.len > 0) open.push('g');
+                if (self.open.len > 0) self.open.push('g');
                 try out.writeAll(tok.text);
             },
-            .rparen => if (pattern_pos) {
-                // The `)` ends the pattern list; a command follows it.
-                if (open.top() == 'g') open.len -= 1;
-                pattern_pos = false;
-                expect_command = true;
-                try out.writeAll(tok.text);
-            } else if (open.top() == 'g') {
-                open.len -= 1;
-                try out.writeAll(tok.text);
-            } else if (open.top() == '(') {
-                // Back in the word that held the `$(`.
-                open.len -= 1;
-                try out.writeAll(tok.text);
-                try resumeWord(out, &ctx, &lx, &open);
-                prev_end = lx.pos;
-                expect_command = false;
-            } else if (stray_paren) {
-                try paint(out, ctx.err(), tok.text);
-            } else {
-                try out.writeAll(tok.text);
-            },
+            .rparen => try self.rparen(tok.text, stray_paren),
             .newline => {
                 try out.writeAll("\n");
-                expect_command = true;
-                in_countdown = 0;
+                self.expect_command = true;
+                self.in_countdown = 0;
             },
-            .invalid => try paint(out, ctx.err(), tok.text),
+            .invalid => try paint(out, self.ctx.err(), tok.text),
             else => try out.writeAll(tok.text),
+        }
+        return true;
+    }
+
+    /// An operator after which a command starts.
+    fn separator(self: *Walk, text: []const u8) !void {
+        try paint(self.out, self.ctx.op(), text);
+        self.expect_command = true;
+        self.in_countdown = 0;
+    }
+
+    fn rparen(self: *Walk, text: []const u8, stray_paren: bool) !void {
+        if (self.pattern_pos) {
+            // The `)` ends the pattern list; a command follows it.
+            if (self.open.top() == 'g') self.open.len -= 1;
+            self.pattern_pos = false;
+            self.expect_command = true;
+            try self.out.writeAll(text);
+        } else if (self.open.top() == 'g') {
+            self.open.len -= 1;
+            try self.out.writeAll(text);
+        } else if (self.open.top() == '(') {
+            // Back in the word that held the `$(`.
+            self.open.len -= 1;
+            try self.out.writeAll(text);
+            try self.resume_();
+            self.expect_command = false;
+        } else if (stray_paren) {
+            try paint(self.out, self.ctx.err(), text);
+        } else {
+            try self.out.writeAll(text);
         }
     }
 
-    if (prev_end < src.len) try writeGap(out, &ctx, src[prev_end..]);
-}
+    fn word(self: *Walk, text: []const u8) !void {
+        const out = self.out;
+        const before = self.open.subs();
+        _ = scanOpen(text, 0, &self.open, self.open.len, .end);
+        self.lx.group_depth +|= self.open.subs() - before;
+        if (self.expect_filename) {
+            try paint(out, yellow, text);
+            self.expect_filename = false;
+        } else if (self.pattern_pos and !std.mem.eql(u8, text, "esac")) {
+            // A pattern is a word to match, never a command to look up.
+            try out.writeAll(text);
+        } else if (self.expect_command) {
+            try self.commandWord(text);
+        } else if (self.in_countdown == 1 and std.mem.eql(u8, text, "in")) {
+            try paint(out, keyword, text);
+            self.in_countdown = 0;
+            if (self.countdown_is_case) self.pattern_pos = true;
+        } else {
+            const divides = std.mem.eql(u8, text, "/") and switch (self.slash) {
+                .path => false,
+                .divides => true,
+                .divides_before_operand => operandFollows(self.src[self.prev_end..]),
+            };
+            try writeArgument(out, &self.ctx, text, !divides);
+            if (self.in_countdown > 0) self.in_countdown -= 1;
+        }
+    }
+
+    /// A word where a command may start: a keyword, a stray `}` or a command name.
+    fn commandWord(self: *Walk, text: []const u8) !void {
+        if (keywordKind(text)) |kind| {
+            const is_esac = std.mem.eql(u8, text, "esac");
+            if (std.mem.eql(u8, text, "case")) self.case_depth +|= 1;
+            if (is_esac and self.case_depth > 0) self.case_depth -= 1;
+            if (is_esac) self.pattern_pos = false;
+            self.countdown_is_case = std.mem.eql(u8, text, "case");
+            try paint(self.out, keyword, text);
+            self.expect_command = kind == .command;
+            self.slash = if (std.mem.eql(u8, text, "let") or std.mem.eql(u8, text, "return"))
+                .divides
+            else if (kind == .argument)
+                .divides_before_operand
+            else
+                .path;
+            self.in_countdown = if (kind == .name_then_in) 2 else 0;
+            return;
+        }
+        if (std.mem.eql(u8, text, "}") and self.lx.depth == 0) return paint(self.out, self.ctx.err(), text);
+        try writeCommandWord(self.out, &self.ctx, text);
+        self.expect_command = false;
+        self.slash = .path;
+    }
+};
 
 /// Writes the rest of a word that an earlier line, or a `$(...)` that just
 /// closed, left unfinished at `lx.pos`, and moves the lexer past it. Without
