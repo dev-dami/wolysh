@@ -256,24 +256,11 @@ pub const Editor = struct {
         self.live_changed = false;
     }
 
-    /// Reads one line, with editing when stdin is a terminal. Returns null at
-    /// end of input. The slice stays valid until the next call.
-    pub fn readLine(self: *Editor, prompt_text: []const u8) ?[]const u8 {
-        return self.edit(prompt_text, null, null);
-    }
-
-    /// Reads a whole command, continuing on further lines while `is_complete`
-    /// says the input is unfinished.
+    /// Reads a whole command, with editing when stdin is a terminal and
+    /// continuing on further lines while `is_complete` says the input is
+    /// unfinished. Returns null at end of input; the slice stays valid until
+    /// the next call.
     pub fn readCommand(
-        self: *Editor,
-        prompt_text: []const u8,
-        is_complete: IsComplete,
-        write_continuation: WriteContinuationPrompt,
-    ) ?[]const u8 {
-        return self.edit(prompt_text, is_complete, write_continuation);
-    }
-
-    fn edit(
         self: *Editor,
         prompt_text: []const u8,
         is_complete: ?IsComplete,

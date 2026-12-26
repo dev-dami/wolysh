@@ -189,7 +189,7 @@ fn completePass(sh: *Shell, arena: Allocator, line: []const u8, cursor: usize) !
     if (variableReference(ctx.raw)) |dollar| {
         const at_start = dollar == 0;
         try completeVariables(sh, arena, ctx.raw[dollar + 1 ..], if (at_start) " " else "", &items);
-        sortItems(items.items);
+        sort.strings(items.items);
         return .{ .result = .{ .start = ctx.start + dollar, .items = try dedupe(arena, items.items), .kind = .variables }, .widen = widen };
     }
 
@@ -245,7 +245,7 @@ fn completePass(sh: *Shell, arena: Allocator, line: []const u8, cursor: usize) !
         in_order = try completeArgument(sh, arena, line, cursor, ctx, &items, &notes, &kind, &widen);
     }
 
-    if (in_order) sortItems(items.items);
+    if (in_order) sort.strings(items.items);
     const final = try dedupe(arena, items.items);
     var descriptions: []const []const u8 = &.{};
     if (notes.count() > 0) {
@@ -286,10 +286,6 @@ fn rankFuzzy(arena: Allocator, result: *Result, ctx: Context) !void {
         for (scored, descriptions) |slot, *description| description.* = slot.description;
         result.descriptions = descriptions;
     }
-}
-
-fn sortItems(items: [][]const u8) void {
-    sort.strings(items);
 }
 
 /// Drops repeated candidates, keeping the first of each.

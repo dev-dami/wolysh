@@ -620,14 +620,10 @@ const Fixture = struct {
     }
 
     fn collect(self: *Fixture, ctx: Context) ![]const Hint {
-        return recoverCollect(&self.sh, self.arena(), ctx);
+        // The file's own `collect`, not this method.
+        return @import("recover.zig").collect(&self.sh, self.arena(), ctx);
     }
 };
-
-/// `collect`, named apart so a test reads without the module prefix in the way.
-fn recoverCollect(sh: *Shell, arena: std.mem.Allocator, ctx: Context) ![]const Hint {
-    return collect(sh, arena, ctx);
-}
 
 /// Fails unless one of `hints` contains `needle`.
 fn expectHint(hints: []const Hint, needle: []const u8) !void {

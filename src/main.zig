@@ -25,7 +25,6 @@ const Shell = shellmod.Shell;
 const version_text = args.version_text;
 const help_text = args.help_text;
 const Options = args.Options;
-const eql = args.eql;
 const isConfigCommand = args.isConfigCommand;
 const parseArgs = args.parseArgs;
 const bumpShellLevel = startup.bumpShellLevel;
@@ -93,9 +92,9 @@ pub fn main(init: std.process.Init.Minimal) u8 {
 /// Null when `argv` is not one of them.
 fn runSubcommand(gpa: std.mem.Allocator, argv: []const [:0]const u8, environ: [*:null]const ?[*:0]const u8) ?u8 {
     if (argv.len < 2) return null;
-    if (agent.isCommand(argv[1]) or eql(argv[1], "--daemon")) return agent.main(gpa, argv[1..], environ);
-    if (eql(argv[1], "update")) return update.main(gpa, argv[2..], environ);
-    if (eql(argv[1], "config") and isConfigCommand(argv)) return config_cmd.main(gpa, argv[2..], environ);
+    if (agent.isCommand(argv[1]) or std.mem.eql(u8, argv[1], "--daemon")) return agent.main(gpa, argv[1..], environ);
+    if (std.mem.eql(u8, argv[1], "update")) return update.main(gpa, argv[2..], environ);
+    if (std.mem.eql(u8, argv[1], "config") and isConfigCommand(argv)) return config_cmd.main(gpa, argv[2..], environ);
     return null;
 }
 

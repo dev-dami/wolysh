@@ -90,10 +90,6 @@ const ParsedArgs = struct {
     stop: bool = false,
 };
 
-pub fn eql(a: []const u8, b: []const u8) bool {
-    return std.mem.eql(u8, a, b);
-}
-
 /// Whether `wsh config ...` is the subcommand rather than a script named
 /// `config`. Bash runs any script file given by name, so `wsh config arg1`
 /// runs `./config` with `arg1` when that file is there; a word `config`
@@ -117,28 +113,28 @@ pub fn parseArgs(argv: []const [:0]const u8, options: *Options) ?ParsedArgs {
 
     while (i < argv.len) : (i += 1) {
         const arg = argv[i];
-        if (eql(arg, "--") or eql(arg, "-")) {
+        if (std.mem.eql(u8, arg, "--") or std.mem.eql(u8, arg, "-")) {
             i += 1;
             break;
         }
         if (std.mem.startsWith(u8, arg, "--")) {
-            if (eql(arg, "--check")) {
+            if (std.mem.eql(u8, arg, "--check")) {
                 options.check = true;
-            } else if (eql(arg, "--login")) {
+            } else if (std.mem.eql(u8, arg, "--login")) {
                 options.login = true;
-            } else if (eql(arg, "--no-config") or eql(arg, "--norc")) {
+            } else if (std.mem.eql(u8, arg, "--no-config") or std.mem.eql(u8, arg, "--norc")) {
                 options.no_config = true;
-            } else if (eql(arg, "--noprofile")) {
+            } else if (std.mem.eql(u8, arg, "--noprofile")) {
                 options.no_profile = true;
-            } else if (eql(arg, "--rcfile")) {
+            } else if (std.mem.eql(u8, arg, "--rcfile")) {
                 i += 1;
                 if (i >= argv.len) return missingArgument(arg);
                 options.rcfile = argv[i];
-            } else if (eql(arg, "--help")) {
+            } else if (std.mem.eql(u8, arg, "--help")) {
                 result.show_help = true;
                 result.stop = true;
                 return result;
-            } else if (eql(arg, "--version")) {
+            } else if (std.mem.eql(u8, arg, "--version")) {
                 result.show_version = true;
                 result.stop = true;
                 return result;
@@ -148,12 +144,12 @@ pub fn parseArgs(argv: []const [:0]const u8, options: *Options) ?ParsedArgs {
             continue;
         }
         // `-h` and `-v` only stand alone; `-v` is the version, not bash's verbose.
-        if (eql(arg, "-h")) {
+        if (std.mem.eql(u8, arg, "-h")) {
             result.show_help = true;
             result.stop = true;
             return result;
         }
-        if (eql(arg, "-v")) {
+        if (std.mem.eql(u8, arg, "-v")) {
             result.show_version = true;
             result.stop = true;
             return result;
@@ -165,7 +161,7 @@ pub fn parseArgs(argv: []const [:0]const u8, options: *Options) ?ParsedArgs {
             if (letter == 'o') {
                 i += 1;
                 if (i >= argv.len) return missingArgument(if (on) "-o" else "+o");
-                if (!setNamedOption(&options.shell, argv[i], on)) {
+                if (!set_builtin.setByName(&options.shell, argv[i], on)) {
                     var buf: [256]u8 = undefined;
                     const msg = std.fmt.bufPrint(&buf, "wsh: {s}: invalid option name\n", .{argv[i]}) catch return null;
                     sys.writeStr(2, msg);
@@ -212,11 +208,6 @@ fn setFlag(options: *Options, letter: u8, on: bool) bool {
         else => return false,
     }
     return true;
-}
-
-/// `-o NAME`: the names `set -o` takes.
-fn setNamedOption(shell: *shellmod.Options, name: []const u8, on: bool) bool {
-    return set_builtin.setByName(shell, name, on);
 }
 
 fn unknownOption(arg: []const u8) ?ParsedArgs {

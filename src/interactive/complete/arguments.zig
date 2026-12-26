@@ -217,7 +217,7 @@ const HelpTarget = struct { key: []const u8, argv: []const []const u8 };
 fn helpTarget(sh: *Shell, arena: Allocator, ctx: Context, command: []const u8) !HelpTarget {
     if (firstPositional(ctx)) |sub| {
         if (helpSafe(sh, command)) {
-            for (try commandSubcommands(sh, arena, command, &.{ command, "--help" })) |entry| {
+            for (try cachedHelper(sh, arena, try std.mem.concat(arena, u8, &.{ "subcommands ", command }), &.{ command, "--help" }, parseSubcommands)) |entry| {
                 if (!eql(entry.name, sub)) continue;
                 return .{ .key = try std.fmt.allocPrint(arena, "{s} {s}", .{ command, sub }), .argv = try arena.dupe([]const u8, &.{ command, sub, "--help" }) };
             }
@@ -234,7 +234,7 @@ fn subcommandsAt(sh: *Shell, arena: Allocator, ctx: Context, command: []const u8
     for (positionals(ctx)) |arg| {
         if (arg.len > 0 and arg[0] != '-') try before.append(arena, arg);
     }
-    const top = try commandSubcommands(sh, arena, command, &.{ command, "--help" });
+    const top = try cachedHelper(sh, arena, try std.mem.concat(arena, u8, &.{ "subcommands ", command }), &.{ command, "--help" }, parseSubcommands);
     if (before.items.len == 0) return top;
     if (before.items.len > 1) return null;
     for (top) |entry| {
@@ -243,10 +243,6 @@ fn subcommandsAt(sh: *Shell, arena: Allocator, ctx: Context, command: []const u8
         return try cachedHelper(sh, arena, try std.mem.concat(arena, u8, &.{ "subcommands ", key }), &.{ command, entry.name, "--help" }, parseSubcommands);
     }
     return null;
-}
-
-fn commandSubcommands(sh: *Shell, arena: Allocator, command: []const u8, argv: []const []const u8) ![]const Option {
-    return cachedHelper(sh, arena, try std.mem.concat(arena, u8, &.{ "subcommands ", command }), argv, parseSubcommands);
 }
 
 /// Whether `command --help` may run on a plain Tab. A program installed in
