@@ -35,6 +35,8 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ### Fixed
 
+- Closing the terminal ends a shell in vi mode that had text on the line or a
+  search open. It kept running, using a whole CPU core, until it was killed.
 - A variable that a function or builtin assigns under a prefix assignment
   (`x=1 f`, `x=1 eval 'x=2'`) no longer outlives the call when it was unset
   before it, as in Bash.

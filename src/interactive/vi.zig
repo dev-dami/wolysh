@@ -105,7 +105,6 @@ pub fn handleNormal(ed: *Editor, key: Key) Outcome {
             st.clearPending();
             return .handled;
         },
-        .eof => return ed.endOfInput(),
         .paste_start => {
             ed.readPaste();
             return .handled;
