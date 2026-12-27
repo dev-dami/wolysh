@@ -221,6 +221,21 @@ class SessionTests(unittest.TestCase):
         os.kill(s.pid, signal.SIGHUP)
         self.assertEqual(s.wait_exit(), 129)
 
+    def test_sighup_ends_the_shell_in_every_vi_state(self):
+        for name, keys in (
+            ("normal mode with text", b"echo never-run\x1b"),
+            ("cursor inside the text", b"echo never-run\x1b0"),
+            ("search", b"\x1b/never"),
+            ("replace", b"echo never-run\x1br"),
+        ):
+            with self.subTest(name):
+                s = self.start()
+                s.run("set -o vi")
+                s.send(keys)
+                time.sleep(0.4)
+                os.kill(s.pid, signal.SIGHUP)
+                self.assertEqual(s.wait_exit(), 129)
+
     def test_sigterm_is_ignored(self):
         s = self.start()
         os.kill(s.pid, signal.SIGTERM)

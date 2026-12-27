@@ -47,10 +47,14 @@ pub fn handleKey(self: *Editor, key: Key) Outcome {
         self.reportJobs();
         return .handled;
     }
-    // A session request ended the key wait: leave the line exactly as it
-    // is (vi's normal mode would otherwise treat the end as a key).
-    if (key == .eof and self.woken) {
+    // The terminal is gone, the shell got SIGHUP or a session request ended
+    // the key wait. No more keys will come, even with text on the line (Ctrl-D
+    // arrives as a byte), so no mode may take this for a key: vi's search and
+    // normal mode did, and the shell read the same end for ever.
+    if (key == .eof) {
         if (self.menu != null) _ = self.dismissMenu();
+        // A wake keeps the line on screen; the next edit redraws it.
+        if (!self.woken) self.write("\r\n");
         return .eof;
     }
     // Keys that read the live list or the hint need them current.
@@ -136,13 +140,6 @@ pub fn handleInsertKey(self: *Editor, key: Key) Outcome {
     }
 
     switch (key) {
-        // The terminal is gone or the shell got SIGHUP: no more keys will
-        // come, even with text on the line (Ctrl-D arrives as a byte).
-        .eof => {
-            // A wake keeps the line on screen; the next edit redraws it.
-            if (!self.woken) self.write("\r\n");
-            return .eof;
-        },
         .byte => |b| return self.handleControlOrByte(b),
         .utf8 => |sequence| {
             self.insertSlice(sequence.bytes[0..sequence.len]);
@@ -169,7 +166,7 @@ pub fn handleInsertKey(self: *Editor, key: Key) Outcome {
         .down => self.moveVertical(1),
         .paste_start => self.readPaste(),
         .redo => self.redo(),
-        .page_up, .page_down, .back_tab, .resize, .child, .unknown => {},
+        .page_up, .page_down, .back_tab, .resize, .child, .eof, .unknown => {},
     }
     return .handled;
 }
