@@ -15,6 +15,10 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ### Changed
 
+- `wsh run -d` no longer waits while old runs are read and expired ones deleted:
+  that happens in a separate process, so starting a run takes the same time
+  however many runs are stored. Automatic names may skip past a run that was
+  just deleted.
 - The README has badges, an install command that picks the build for your
   machine, and benchmark charts of all four shells in milliseconds, for Linux
   and for a Mac, instead of wolysh as a percentage of Bash.

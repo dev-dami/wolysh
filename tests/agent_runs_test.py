@@ -334,6 +334,28 @@ class RunTests(AgentTestCase):
         self.assertIn("live", listing)
         self.assertFalse((self.state / "runs" / "old").exists())
 
+    def test_starting_a_run_does_not_wait_for_the_sweep(self):
+        self.ok("run", "-d", "--name", "old", "true")
+        self.assertEqual(self.wsh("run", "wait", "old").returncode, 0)
+        env = dict(self.env, WSH_RUN_TTL="0")
+        # The sweep needs this lock to delete a run, so a start that swept
+        # first would block here.
+        lock = os.open(self.state / "runs", os.O_RDONLY)
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            self.ok("run", "-d", "--name", "new", "sleep 30", env=env, timeout=5)
+            self.assertTrue((self.state / "runs" / "old").exists())
+        finally:
+            os.close(lock)
+        self.assertTrue(wait_until(lambda: not (self.state / "runs" / "old").exists()))
+
+    def test_the_name_of_an_expired_run_can_be_reused(self):
+        self.ok("run", "-d", "--name", "old", "exit 3")
+        self.assertEqual(self.wsh("run", "wait", "old").returncode, 3)
+        env = dict(self.env, WSH_RUN_TTL="0")
+        self.ok("run", "-d", "--name", "old", "sleep 30", env=env)
+        self.assertEqual(self.status("old")["state"], "running")
+
     def test_daemon_restart_keeps_runs(self):
         self.ok("session", "new", "w")
         daemon = self.daemon_pid()
