@@ -238,7 +238,9 @@ user:
 holds an exclusive `flock` on the run directory. If the supervisor dies, the
 run shows as `lost`. The run sweep writes `"state":"lost"` and the time it
 noticed as `ended_ms` into `meta.json`; it runs on `run -d`, on `run status`
-with no name, and on the daemon's housekeeping pass. `run status NAME`,
+with no name, and on the daemon's housekeeping pass. `run -d` sweeps in a
+separate process and returns without waiting for it, unless the name it was
+given is taken. `run status NAME`,
 `run wait NAME` and the other commands that name one run report it as
 `lost` without writing `state` or `ended_ms`. Finished runs are deleted by
 the sweep `WSH_RUN_TTL` seconds (default 24 hours) after their `ended_ms`.

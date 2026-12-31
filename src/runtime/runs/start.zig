@@ -95,12 +95,19 @@ const RunDir = struct { name: []const u8, dir: [:0]const u8 };
 fn createRunDir(ctx: Context, runs: [:0]const u8, given: ?[]const u8) ?RunDir {
     const arena = ctx.arena;
     var attempt: u64 = if (given == null) nextAutoNumber(runs) else 0;
+    var swept = false;
     while (true) : (attempt += 1) {
         const name = given orelse (std.fmt.allocPrint(arena, "run-{d}", .{attempt}) catch return null);
         const dir = std.fmt.allocPrintSentinel(arena, "{s}/{s}", .{ runs, name }, 0) catch return null;
         switch (linux.errno(linux.mkdirat(linux.AT.FDCWD, dir.ptr, 0o700))) {
             .SUCCESS => return .{ .name = name, .dir = dir },
             .EXIST => if (given != null) {
+                // The name may belong to a run that has expired.
+                if (!swept) {
+                    _ = sweep(arena, runs, ttlMs(ctx), true);
+                    swept = true;
+                    continue;
+                }
                 ctx.errFmt("wsh: run: {s}: already exists\n", .{name});
                 return null;
             },
@@ -140,8 +147,6 @@ pub fn start(ctx: Context, args: []const []const u8) u8 {
     const arena = ctx.arena;
     const root = state.ensureDir(ctx, "run") orelse return 1;
     const runs = state.ensureSubdir(ctx, root, "runs", "run") orelse return 1;
-    _ = sweep(arena, runs, ttlMs(ctx), true);
-
     const command_text = joinWords(arena, options.words) catch return 1;
     const created = createRunDir(ctx, runs, options.name) orelse return 1;
     const name = created.name;
@@ -185,7 +190,28 @@ pub fn start(ctx: Context, args: []const []const u8) u8 {
         return 1;
     }
     ctx.outFmt("{s}\n", .{name});
+    sweepAside(ctx, runs);
     return 0;
+}
+
+/// Sweeps expired runs in a process of its own, so `run -d` does not wait
+/// while every stored run is read. A sweep that cannot fork is skipped: a
+/// later one does the same work.
+fn sweepAside(ctx: Context, runs: [:0]const u8) void {
+    const rc = linux.fork();
+    if (linux.errno(rc) != .SUCCESS) return;
+    if (rc != 0) {
+        _ = proc.waitPid(@intCast(rc), 0);
+        return;
+    }
+    _ = sys.setsid();
+    const second = linux.fork();
+    if (linux.errno(second) != .SUCCESS or second != 0) linux.exit(0);
+    proc.defaultSignals();
+    state.nullStdio();
+    keepOnly(&.{});
+    _ = sweep(ctx.arena, runs, ttlMs(ctx), true);
+    linux.exit(0);
 }
 
 /// The first child: leaves the caller's session so terminal hangups and
